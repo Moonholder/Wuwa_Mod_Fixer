@@ -28,7 +28,10 @@ pub use crate::domain::sections::expand_dh_specs;
 
 use analyze::{ModAnalysis, analyze_mod_document_with_context};
 use pattern_a::{QueuedComponentBinding, materialize_pattern_a, stage_pattern_a};
-use pattern_b::{PatternBSectionPlan, PatternBSiblingPropagation, materialize_pattern_b, stage_pattern_b};
+use pattern_b::{
+    PatternBSectionPlan, PatternBSiblingPropagation, materialize_pattern_b, parse_convertible_slot_line,
+    stage_pattern_b,
+};
 use rabbitfx::{RabbitFxSectionPlan, materialize_rabbitfx, stage_rabbitfx};
 
 pub struct DHashConvertFixer;
@@ -304,15 +307,23 @@ fn build_conversion_plan(
 
     let (rabbitfx_sections, mut per_component_queue) =
         materialize_rabbitfx(staged_rfx.by_section, staged_rfx.drop_set_textures_lines, filter_reg);
-    let (pattern_b_sections, propagations) = match staged_b {
+    let (mut pattern_b_sections, propagations) = match staged_b {
         Some(b) => (materialize_pattern_b(b.by_section, filter_reg), b.propagations),
         None => (HashMap::new(), Vec::new()),
     };
-    let pattern_a_queue =
+    let materialized_a =
         materialize_pattern_a(staged_a.overrides, &prior_owned_slots, &prior_owned_filters, filter_reg);
-    for (cid, items) in pattern_a_queue {
+    for (cid, items) in materialized_a.queue {
         per_component_queue.entry(cid).or_default().extend(items);
     }
+
+    prune_pattern_a_shadowed_slot_lines(
+        ini,
+        analysis,
+        &rabbitfx_sections,
+        &materialized_a.owned_slot_resources,
+        &mut pattern_b_sections,
+    );
 
     propagate_pattern_b_to_active_siblings(
         &propagations,
@@ -334,6 +345,59 @@ fn build_conversion_plan(
         cids_needing_active: staged_a.cids_needing_active,
         keep_slots: staged_a.keep_slots,
         preserve_all_ps_t: staged_a.preserve_all_ps_t,
+    }
+}
+
+fn prune_pattern_a_shadowed_slot_lines(
+    ini: &IniCstDocument,
+    analysis: &ModAnalysis,
+    rabbitfx_sections: &HashMap<String, RabbitFxSectionPlan>,
+    pattern_a_owned_slot_resources: &HashSet<(u32, u32, String)>,
+    pattern_b_sections: &mut HashMap<String, PatternBSectionPlan>,
+) {
+    if pattern_a_owned_slot_resources.is_empty() {
+        return;
+    }
+    for sec in &ini.sections {
+        let Some(cid) = sec.component_id() else {
+            continue;
+        };
+        if !analysis.active_components.contains(&cid) {
+            continue;
+        }
+        let sec_low = sec.name.to_ascii_lowercase();
+        let rfx_plan = rabbitfx_sections.get(&sec_low);
+        for (idx, line) in sec.lines.iter().enumerate() {
+            if rfx_plan.is_some_and(|p| p.line_replacements.contains_key(&idx) || p.drop_lines.contains(&idx)) {
+                continue;
+            }
+            if pattern_b_sections
+                .get(&sec_low)
+                .is_some_and(|p| p.line_replacements.contains_key(&idx) || p.drop_lines.contains(&idx))
+            {
+                continue;
+            }
+            let Some((slot_id, _, res_name, _)) = parse_convertible_slot_line(line) else {
+                continue;
+            };
+            if pattern_a_owned_slot_resources.contains(&(cid, slot_id, res_name.to_ascii_lowercase())) {
+                let pb_plan = pattern_b_sections
+                    .entry(sec_low.clone())
+                    .or_insert_with(|| PatternBSectionPlan {
+                        line_replacements: HashMap::new(),
+                        drop_lines: HashSet::new(),
+                    });
+                pb_plan.drop_lines.insert(idx);
+                if idx > 0
+                    && sec.lines[idx - 1]
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("; @wmf(")
+                {
+                    pb_plan.drop_lines.insert(idx - 1);
+                }
+            }
+        }
     }
 }
 

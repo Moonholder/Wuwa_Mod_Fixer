@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use wuwa_mod_core::{
     config::{CharacterConfig, DHashEntry, SharedTextureNode, TextureMeta, TextureNode},
-    domain::cst::IniCstDocument,
+    domain::{cst::IniCstDocument, invariant_verifier::InvariantVerifier},
     fixers::dhash_convert::{
         DHashConvertOptions, convert_document, convert_document_with_dir, convert_document_with_options,
         convert_document_with_path,
@@ -1572,4 +1572,263 @@ filename = Textures/ChargedCustom.dds
     // without Pattern B injecting a duplicate 5555666677778888 binding using `ResourceDiff3`.
     assert!(!out2.contains("ps-t[FilterChargedCustom] = ref ResourceDiff3"));
     assert!(out2.contains("ResourceChargedCustom"));
+}
+
+#[test]
+fn conditional_multi_candidate_pattern_b_falls_back_to_pattern_a_and_prunes_shadowed_slots() {
+    let dir = std::env::temp_dir().join("wmf_test_pattern_b_fallback_a");
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in [
+        "T2.dds",
+        "T3.dds",
+        "T4.dds",
+        "T5.dds",
+        "T6.dds",
+        "T7.dds",
+        "T8.dds",
+        "T9.dds",
+        "T10.dds",
+        "T11.dds",
+        "Custom.dds",
+    ] {
+        write_test_dx10_dds(&dir.join("Textures").join(name), 99);
+    }
+
+    let mut textures = HashMap::new();
+    for (h, slot, typ, dh) in [
+        ("11e01fe8", 0, "N", "6c53d6a51315f5c7:7u"),
+        ("af2d362b", 0, "N", "6c65c9e69684a58d:7u"),
+        ("4124fa59", 1, "L", "d0ce5d8d65354b30:3u"),
+        ("e6652153", 1, "L", "b39e149525324bb0:3u"),
+        ("d835bd5b", 2, "M", "380c089564204158:r8"),
+        ("88cf890d", 2, "M", "3808129524204198:r8"),
+        ("0b71b442", 3, "D", "152747b686823422:7s"),
+        ("1cf10f04", 3, "D", "13932b368e83b422:7s"),
+        ("44f6cee1", 7, "", "0000200000000000:7s"),
+        ("5d109d68", 8, "", "fb78746151495a7a:3u"),
+    ] {
+        textures.insert(
+            h.to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![3],
+                    type_: typ.to_string(),
+                    slot: Some(vec![slot]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse(dh).unwrap()],
+                derive: if h == "11e01fe8" {
+                    HashMap::from([("LOD".to_string(), vec!["5012612e".to_string()])])
+                } else {
+                    HashMap::new()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t1
+CheckTextureOverride = ps-t2
+CheckTextureOverride = ps-t3
+CheckTextureOverride = ps-t7
+CheckTextureOverride = ps-t8
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent3]
+hash = 91cff509
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandListOverrideSharedResources
+    if $body == 1
+        ps-t1 = ResourceTexture5
+        ps-t2 = ResourceTexture9
+        ps-t3 = ResourceTexture10
+        ps-t7 = ResourceTexture7
+    else
+        ps-t0 = ResourceTexture8
+        ps-t1 = ResourceTexture3
+        ps-t2 = ResourceTexture6
+        ps-t3 = ResourceTexture2
+    endif
+    if $custom_override == 1
+        ps-t3 = ResourceCustomNoPatternA
+    else
+        ps-t3 = ResourceTexture2
+    endif
+    ps-t8 = ResourceTexture11
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideTexture2]
+hash = 1cf10f04
+if $object_detected
+    this = ResourceTexture2
+endif
+
+[TextureOverrideTexture3]
+hash = e6652153
+if $object_detected
+    this = ResourceTexture3
+endif
+
+[TextureOverrideTexture4]
+$body = 1
+hash = 11e01fe8
+if $object_detected
+    this = ResourceTexture4
+endif
+
+[TextureOverrideTexture4_LOD]
+$body = 1
+hash = 5012612e
+if $object_detected
+    this = ResourceTexture4
+endif
+
+[TextureOverrideTexture5]
+hash = 4124fa59
+if $object_detected
+    this = ResourceTexture5
+endif
+
+[TextureOverrideTexture6]
+hash = 88cf890d
+if $object_detected
+    this = ResourceTexture6
+endif
+
+[TextureOverrideTexture7]
+hash = 44f6cee1
+if $object_detected
+    this = ResourceTexture7
+endif
+
+[TextureOverrideTexture8]
+hash = af2d362b
+if $object_detected
+    this = ResourceTexture8
+endif
+
+[TextureOverrideTexture9]
+hash = d835bd5b
+if $object_detected
+    this = ResourceTexture9
+endif
+
+[TextureOverrideTexture10]
+hash = 0b71b442
+if $object_detected
+    this = ResourceTexture10
+endif
+
+[TextureOverrideTexture11]
+hash = 5d109d68
+if $object_detected
+    this = ResourceTexture11
+endif
+
+[ResourceTexture2]
+filename = Textures/T2.dds
+[ResourceTexture3]
+filename = Textures/T3.dds
+[ResourceTexture4]
+filename = Textures/T4.dds
+[ResourceTexture5]
+filename = Textures/T5.dds
+[ResourceTexture6]
+filename = Textures/T6.dds
+[ResourceTexture7]
+filename = Textures/T7.dds
+[ResourceTexture8]
+filename = Textures/T8.dds
+[ResourceTexture9]
+filename = Textures/T9.dds
+[ResourceTexture10]
+filename = Textures/T10.dds
+[ResourceTexture11]
+filename = Textures/T11.dds
+[ResourceCustomNoPatternA]
+filename = Textures/Custom.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    // Texture4 (`$body = 1`) MUST produce [FilterTexture4] + Component3 binding while preserving `$body = 1`
+    // and `CheckTextureOverride = ps-t0`, with zero duplicate FilterTexture4 injections from LOD section.
+    assert!(out.contains("[FilterTexture4]"));
+    assert_eq!(out.matches("ps-t[FilterTexture4] = ref ResourceTexture4").count(), 1);
+    assert!(out.contains("[TextureOverrideTexture4]\n$body = 1\nhash = 11e01fe8"));
+    assert!(out.contains("[TextureOverrideTexture4_LOD]\n$body = 1\nhash = 5012612e"));
+    assert!(out.contains("CheckTextureOverride = ps-t0"));
+
+    // All remaining Component3 textures convert to [Filter*] bindings, not suppressed by skipped conditional Pattern B.
+    for tex in [
+        "FilterTexture2",
+        "FilterTexture3",
+        "FilterTexture5",
+        "FilterTexture6",
+        "FilterTexture7",
+        "FilterTexture8",
+        "FilterTexture9",
+        "FilterTexture10",
+        "FilterTexture11",
+    ] {
+        assert!(
+            out.contains(&format!("ps-t[{}] = ref Resource{}", tex, &tex[6..])),
+            "missing {}",
+            tex
+        );
+    }
+
+    // Shadowed conditional `ps-t0..3` bindings matching converted Pattern A resources are pruned,
+    // while non-Pattern-A `ps-t3 = ResourceCustomNoPatternA` and Pattern-B `FilterTexture7` remain intact.
+    assert!(!out.contains("ps-t0 = ResourceTexture8"));
+    assert!(!out.contains("ps-t1 = ResourceTexture5"));
+    assert!(!out.contains("ps-t1 = ResourceTexture3"));
+    assert!(!out.contains("ps-t2 = ResourceTexture9"));
+    assert!(!out.contains("ps-t2 = ResourceTexture6"));
+    assert!(!out.contains("ps-t3 = ResourceTexture10"));
+    assert!(!out.contains("ps-t3 = ResourceTexture2"));
+    assert!(out.contains("ps-t3 = ResourceCustomNoPatternA"));
+    assert!(out.contains("if $body == 1\n        ps-t[FilterTexture7] = ref ResourceTexture7\n    endif"));
+
+    // Trigger prunes obsolete ps-t1..ps-t8 checks cleanly.
+    for slot in ["ps-t1", "ps-t2", "ps-t3", "ps-t7", "ps-t8"] {
+        assert!(!out.contains(&format!("CheckTextureOverride = {}", slot)));
+    }
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(
+        report.is_clean(),
+        "unexpected invariant violations: {}",
+        report.format_summary()
+    );
+
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }

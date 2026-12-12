@@ -376,15 +376,15 @@ pub(super) fn stage_pattern_b(
 
         for (idx, line) in sec.lines.iter().enumerate() {
             if let Some(null_slot) = parse_direct_ps_slot_unbind(line) {
-                owned_slots.insert((cid, null_slot));
+                if scope.is_unconditional_at(idx) {
+                    owned_slots.insert((cid, null_slot));
+                }
                 continue;
             }
 
             let Some((slot_id, indent, res_name, comment)) = parse_convertible_slot_line(line) else {
                 continue;
             };
-            // Every active Pattern B slot inside a component takes precedence over Pattern A.
-            owned_slots.insert((cid, slot_id));
 
             let slot_key = format!("ps-t{}", slot_id);
             if pending_slots.contains(&(sec_name_low.clone(), slot_key)) {
@@ -521,6 +521,10 @@ pub(super) fn stage_pattern_b(
                     );
                 }
             } else {
+                // Claim Pattern A precedence only when Pattern B actually converts this slot line,
+                // so skipped conditional multi-candidate `ps-tN` slots fall back to Pattern A instead
+                // of suppressing both Pattern B and Pattern A.
+                owned_slots.insert((cid, slot_id));
                 let drop_prev_wmf = idx > 0
                     && sec.lines[idx - 1]
                         .trim_start()

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     config::{CharacterConfig, CharacterDHashIndex, DHashEntry, ResolvedDHashTarget, expand_dxgi_format_code},
     domain::{
-        control_flow::ControlFlowBlock,
+        control_flow::{ControlFlowBlock, Statement},
         cst::IniCstDocument,
         dhash_lifecycle::{OverridePlan, classify_override_section, transform_this_for_filter},
         filter_registry::FilterRegistry,
@@ -290,15 +290,41 @@ pub(super) fn stage_pattern_a(
     }
 }
 
+pub(super) struct MaterializedPatternA {
+    pub(super) queue: HashMap<u32, Vec<QueuedComponentBinding>>,
+    pub(super) owned_slot_resources: HashSet<(u32, u32, String)>,
+}
+
+fn collect_unconditional_this_resources(cf: &ControlFlowBlock) -> Vec<String> {
+    cf.statements
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Statement::KeyValue { key, value, .. } if key.eq_ignore_ascii_case("this") => {
+                let clean = value.trim().trim_matches('"');
+                let res = clean.strip_prefix("ref ").unwrap_or(clean).trim();
+                res.split_whitespace()
+                    .next()
+                    .filter(|tok| {
+                        !tok.is_empty() && !tok.eq_ignore_ascii_case("null") && !tok.eq_ignore_ascii_case("none")
+                    })
+                    .map(|tok| tok.to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub(super) fn materialize_pattern_a(
     overrides: Vec<StagedPatternAOverride>,
     pattern_b_owned_slots: &HashSet<(u32, u32)>,
     pattern_b_owned_filters: &HashSet<(u32, String, String)>,
     filter_reg: &mut FilterRegistry,
-) -> HashMap<u32, Vec<QueuedComponentBinding>> {
+) -> MaterializedPatternA {
     let mut per_component_queue: HashMap<u32, Vec<QueuedComponentBinding>> = HashMap::new();
+    let mut owned_slot_resources: HashSet<(u32, u32, String)> = HashSet::new();
 
     for ov in overrides {
+        let uncond_resources = collect_unconditional_this_resources(&ov.binding_cf);
         for se in ov.entries {
             let filter_name = filter_reg.ensure_filter_with_hint(
                 &se.entry,
@@ -321,6 +347,15 @@ pub(super) fn materialize_pattern_a(
                 ) {
                     continue;
                 }
+                if !uncond_resources.is_empty() {
+                    if let Some(slots) = ov.comp_slots.as_ref().and_then(|m| m.get(&cid)) {
+                        for &slot_id in slots {
+                            for res_low in &uncond_resources {
+                                owned_slot_resources.insert((cid, slot_id, res_low.clone()));
+                            }
+                        }
+                    }
+                }
                 per_component_queue
                     .entry(cid)
                     .or_default()
@@ -329,5 +364,8 @@ pub(super) fn materialize_pattern_a(
         }
     }
 
-    per_component_queue
+    MaterializedPatternA {
+        queue: per_component_queue,
+        owned_slot_resources,
+    }
 }
