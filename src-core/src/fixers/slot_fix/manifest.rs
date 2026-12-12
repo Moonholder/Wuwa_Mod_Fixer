@@ -1,7 +1,7 @@
 // src-core/src/slot_fix/manifest.rs
 
-use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 use super::session::AmbiguousSlotItem;
 

@@ -1,13 +1,14 @@
 import { defineStore } from 'pinia'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { formatIpcError } from '../utils/errorFormat'
 
 export interface UpdateManifest {
   version:              string
-  notes:                Record<string, string>
+  notes:                string | Record<string, string>
   pub_date:             string
   min_required_version: string
-  platforms?:           Record<string, any>
+  platforms?:           Record<string, unknown>
 }
 
 export interface UpdateCheck {
@@ -95,21 +96,8 @@ export const useUpdateStore = defineStore('update', {
           proxyNode: this.proxyNode,
         })
       } catch (e) {
-        let errMsg = String(e)
-        if (e && typeof e === 'object') {
-          const errObj = e as Record<string, any>
-          if ('kind' in errObj && 'message' in errObj) {
-            errMsg = `${errObj.kind}: ${errObj.message}`
-          } else {
-            const keys = Object.keys(e)
-            if (keys.length > 0) {
-              errMsg = `${keys[0]}: ${(e as any)[keys[0]]}`
-            } else {
-              errMsg = JSON.stringify(e)
-            }
-          }
-        }
-        
+        const errMsg = formatIpcError(e)
+
         console.error('Update apply error:', errMsg)
         alert(`Update Failed / 更新失败:\n${errMsg}`)
       } finally {

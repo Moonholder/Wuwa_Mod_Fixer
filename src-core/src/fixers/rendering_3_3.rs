@@ -1,8 +1,10 @@
 use log::{debug, info};
 
 use crate::{
-    collector,
-    domain::pipeline::{PipelineFixer, PipelineStage},
+    domain::{
+        mesh_buffer::{BufferType, get_byte_range_in_buffer},
+        pipeline::{PipelineFixer, PipelineStage},
+    },
     errors::FixerError,
     fixers::traits::FixerContext,
 };
@@ -19,8 +21,8 @@ impl PipelineFixer for Rendering33Fixer {
     }
 
     fn run(&self, ctx: &mut FixerContext) -> Result<bool, FixerError> {
-        let texcoord_buffers = ctx.collect_resource_buffers(collector::BufferType::TexCoord);
-        let index_buffers = ctx.collect_resource_buffers(collector::BufferType::Index);
+        let texcoord_buffers = ctx.collect_resource_buffers(BufferType::TexCoord);
+        let index_buffers = ctx.collect_resource_buffers(BufferType::Index);
 
         if texcoord_buffers.is_empty() || index_buffers.is_empty() {
             return Ok(false);
@@ -45,7 +47,7 @@ impl PipelineFixer for Rendering33Fixer {
 
         let default_skip: Vec<u8> = vec![5];
         let skip_components = ctx.config.skip_components.clone().unwrap_or(default_skip);
-        let enable_r33 = ctx.mod_ctx.enable_rendering33_fix;
+        let enable_r33 = ctx.options().enable_rendering33_fix;
 
         let index_data = ctx.read_buffer(index_path)?.to_vec();
 
@@ -57,11 +59,10 @@ impl PipelineFixer for Rendering33Fixer {
             .iter()
             .filter(|(comp_id, _)| !skip_components.contains(comp_id))
         {
-            let (start_byte, end_byte) =
-                match collector::get_byte_range_in_buffer(count, offset, &index_data, tc_stride) {
-                    Ok(range) => range,
-                    Err(_) => continue,
-                };
+            let (start_byte, end_byte) = match get_byte_range_in_buffer(count, offset, &index_data, tc_stride) {
+                Ok(range) => range,
+                Err(_) => continue,
+            };
 
             if end_byte > read_tc.len() {
                 continue;
@@ -102,11 +103,10 @@ impl PipelineFixer for Rendering33Fixer {
             .iter()
             .filter(|(comp_id, _)| !skip_components.contains(comp_id))
         {
-            let (start_byte, end_byte) =
-                match collector::get_byte_range_in_buffer(count, offset, &index_data, tc_stride) {
-                    Ok(range) => range,
-                    Err(_) => continue,
-                };
+            let (start_byte, end_byte) = match get_byte_range_in_buffer(count, offset, &index_data, tc_stride) {
+                Ok(range) => range,
+                Err(_) => continue,
+            };
 
             if end_byte > texcoord_data.len() {
                 continue;

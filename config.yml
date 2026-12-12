@@ -32,37 +32,43 @@ lang:
       version.
   intro:
     zh: |+
-      修复更新: 请将XXMI更新至最新版本
+      修复更新: 请将 XXMI 更新至最新版本（推荐 XXMI-DLL v1.4.6+ 与最新 WWMI Package）
+      * 默认开启 dHash 新版体系转换：自动迁移旧版 Hash、硬编码 ps-t 槽位及旧版 RabbitFX 纹理替换，跨版本/画质/LOD 自动适配
       * 修复主角/皮肤及其表情
       * 为绯雪(Hiyuki)添加槽位更新修复
       * 更新白芷(Baizhi)C3和C4的Normalmap hash
     en: |+
-      Fix Update: Please update XXMI to the latest version.
+      Fix Update: Please update XXMI to the latest version (XXMI-DLL v1.4.6+ & latest WWMI Package recommended).
+      * dHash conversion enabled by default: migrates legacy hashes, hardcoded ps-t slots, and RabbitFX texture swaps into cross-patch, quality-agnostic, and LOD-invariant Filters
       * Fixed Rover / skins and their facial expressions
       * Added slot update fix for Hiyuki
       * Updated Baizhi C3 and C4 Normalmap hashes
 
   intro_note:
     zh: |+
-      **游戏资源与 Engine.ini 设置说明：**
-      1. **客户端资源质量**：游戏 3.7 版本起将包体资源质量划分为 `SD` / `HD` / `UHD`，当前 Mod 基本运行在 `HD` 下。请在 XXMI「设置/通用/游戏设置/客户端资源质量」中将其设为 **HD**（无需再手动添加启动项 `-krqlv=hd`）。
-      2. **Engine.ini 配置**：请在 `Engine.ini` 的 `[SystemSettings]` 下添加以下配置以保证 Mod 贴图正常流送加载：
+      **推荐运行环境与传统模式回退说明：**
+      1. **dHash 体系（默认推荐）**：请保持 XXMI-DLL（v1.4.6+，最低 v1.3.3+）与 WWMI Package 为最新版本。默认迁移至 dHash 视觉匹配后，Mod 不再受客户端资源质量（`SD` / `HD` / `UHD`）与传统 LOD Hash 变动限制。
+      2. **关闭 dHash 回退传统模式 / 少数未迁移或流送延迟场景**：
+         - 在 XXMI「设置/通用/游戏设置/客户端资源质量」中将其设为 **HD**（无需再手动添加启动项 `-krqlv=hd`）。
+         - 在 `Engine.ini` 的 `[SystemSettings]` 下添加以下配置：
          ```ini
          [SystemSettings]
          r.Streaming.UsingNewKuroStreaming=0
          r.Streaming.HiddenPrimitiveScale=25
          ```
-         *注：若切人时遇到贴图延迟加载，可酌情尝试追加 `r.Streaming.FramesForFullUpdate=0`（非必须项，可能带来额外性能损失或副作用，请按需权衡）。*
+         *注：若切人时遇到贴图延迟加载，可酌情追加 `r.Streaming.FramesForFullUpdate=0`（非必须项，可能带来额外性能损失或副作用，请按需权衡）。*
     en: |+
-      **Game Resources & Engine.ini Settings Requirements:**
-      1. **Client Resource Quality**: Starting from game version 3.7, package resource quality is divided into `SD` / `HD` / `UHD`. Currently, mods basically run under `HD`. Please set "Settings / General / Game Settings / Client Resource Quality" to **HD** in XXMI (no longer need to manually add launch parameter `-krqlv=hd`).
-      2. **Engine.ini Configuration**: Please add the following configuration under `[SystemSettings]` in `Engine.ini` to ensure normal texture streaming:
+      **Recommended Environment & Legacy Fallback Requirements:**
+      1. **dHash System (Default & Recommended)**: Keep XXMI-DLL (v1.4.6+, min v1.3.3+) and WWMI Package up to date. Once migrated to visual dHash Filter matching, mods are resilient across client resource quality tiers (`SD` / `HD` / `UHD`) and LOD updates without manually chasing LOD hashes.
+      2. **Legacy Mode (dHash Off) / Unmigrated Mods / Streaming Delays**:
+         - Set "Settings / General / Game Settings / Client Resource Quality" to **HD** in XXMI (no longer need launch parameter `-krqlv=hd`).
+         - Add the following under `[SystemSettings]` in `Engine.ini`:
          ```ini
          [SystemSettings]
          r.Streaming.UsingNewKuroStreaming=0
          r.Streaming.HiddenPrimitiveScale=25
          ```
-         *Note: If you experience texture streaming delays during character switching, you may optionally try adding `r.Streaming.FramesForFullUpdate=0` (not required, may introduce extra performance overhead or side effects, use at your discretion).*
+         *Note: If you experience texture streaming delays when swapping characters, you may optionally add `r.Streaming.FramesForFullUpdate=0` (not required; may add performance overhead, use at your discretion).*
   compatibility_note:
     zh: |+
       > **兼容模式提示**：WWMI 0.6x 版本的旧 Mod 在 WWMI 0.7.0 之后需开启兼容模式才能加载（游戏内快捷键 `Alt + F12`）。
@@ -146,6 +152,24 @@ lang:
 settings:
   state_texture_removers: [Aemeath,Camellya,Carlotta,Chisa]
   enable_aero_rover_fix: false
+  shared_textures:
+    031bd594: {dh: c49b2cca30d8a5c1:b8}
+    12bfce6f: {dh: 65e6a6d5d145397c:b8}
+    19beda7b: {replace: [ecfa79d1, db167ce9], dh: [181818e8e8f08808:b8s, 18f8e01010e88808:b8s]}
+    30bf03f4: {dh: 0000000000420000:r8}
+    3e171584: {replace: [c27adc04], dh: 83c242a080908080:b8}
+    4153da70: {dh: a4b294d6a3cb5bbc:b8}
+    4bee4070: {dh: 1a237358dd296387:7s}
+    4eaa9816: {replace: [8112b174], dh: 4c4c4c4c4ccc4ccc:b8}
+    5e57f594: {replace: [5b587436], dh: 000080a03c34e0e0:b8}
+    742c5c7b: {replace: [21f813ba], dh: 0010101010101000:7s}
+    7a9915c5: {dh: 0000000000020000:r8}
+    7ed83a67: {dh: 8040400000010000:3u}
+    8383cbbf: {}
+    99527ecc: {dh: f22e9ae4b2821ad5:7u}
+    a506a70d: {dh: 0056c60b0f0f5448:3s}
+    b0f668d2: {dh: 4440400000010000:1s}
+    ea3b578e: {replace: [8a1d2f74]}
 characters:
   Aalto:
     main_hashes:
@@ -904,6 +928,7 @@ characters:
       trigger_hash: [82ed6a64, 55089a35, aa9d9edb, 5ad6ac5d, c2dc3697]
       offset_stride: 12
       reference_asset: "resources/shapekey/FRoverSkin1.skref"
+      face_partition_components: [2, 5]
       channel_transplant: "22,23,87,88,103,104,106,110,126,131,132,146"
       channel_transplant_force: "111,113-116"
       channel_transplant_force_legacy: ""
@@ -1028,53 +1053,53 @@ characters:
             ps-t7: ps-t8
             ps-t9: ps-t10
     textures:
-      5e804060: {replace: [88a0bbcb], derive: {LOD: [83dfde47,5d07dc8f,11f9008a,b28054bb]}}
-      00ad3de9: {replace: [bf508060], derive: {LOD: [ddf2a3ce,f3db3fa2,4fd47d03,87c9e488]}}
-      179fe07e: {replace: [4048c74d], derive: {LOD: [cac07e59,5c98c58a]}}
-      fc6b51c6: {replace: [883bcfe6], derive: {LOD: [7a3d94c2,31401677]}}
-      d6f8159b: {replace: [c5cca911], derive: {LOD: [0ba78bbc,e40762e9]}}
-      d683f054: {derive: {LOD: [0bdc6e73,cd9b76c1]}}
-      d74a92b4: {derive: {LOD: [0a150c93,7c3db8f1]}}
-      e6652153: {replace: [4b9655be, 5edbaac9], derive: {LOD: [3b3abf74,3c89a49b]}}
-      259b7976: {replace: [4f63b006], derive: {LOD: [f8c4e751,61a9da09]}}
-      1cf10f04: {replace: [5d60bf24], derive: {LOD: [c1ae9123,827f36d2,53884fee,f204c527]}}
-      0b71b442: {replace: [ef4a0b26], derive: {LOD: [d62e2a65,136e8f0e]}}
-      ba2d3319: {replace: [fa6e9670], derive: {LOD: [3c7bf61d,bfd61c09]}}
-      e856d57c: {replace: [a28fa422], derive: {LOD: [35094b5b,0d684ea1,a72f9596,65212889]}}
-      320d17d8: {replace: [3a0b68fd], derive: {LOD: [ef5289ff,61ff4600]}}
-      22f7e214: {replace: [42a39385], derive: {LOD: [ffa87c33,4c498150,6d8ea2fe,65d863d0]}}
-      4aa60446: {replace: [350ff32b], derive: {LOD: [97f99a61,7d99ed6f]}}
-      63ec1998: {replace: [61b6e6af], derive: {LOD: [f1cac755,529db395]}}
-      c72f568c: {replace: [d03b18fb], derive: {LOD: [55098841,90ce7404]}}
-      88cf890d: {derive: {LOD: [5590172a,b19fedb7]}}
-      66d1e065: {replace: [228d4004], derive: {LOD: [bb8e7e42,e78c6537]}}
-      d4555e5a: {replace: [aa093336], derive: {LOD: [090ac07d,6dec1ea8]}}
-      af2d362b: {replace: [bf052424], derive: {LOD: [7272a80c,7040d092]}}
-      b416f91f: {replace: [df70a717], derive: {LOD: [69496738,8b6d29ae]}}
-      0e13b9ce: {replace: [e6f611fe], derive: {LOD: [9c356703,8b4965bf]}}
-      41894a0f: {replace: [393f43ad], derive: {LOD: [9cd6d428,a660e1b6]}}
-      11d33f73: {replace: [14b477dd], derive: {LOD: [cc8ca154,018aae2f]}}
-      11e01fe8: {replace: [750c7901], derive: {LOD: [ccbf81cf,5012612e]}}
-      d91e371b: {derive: {LOD: [0441a93c,7023c179]}}
-      e983299a: {derive: {LOD: [34dcb7bd,793f3802]}}
-      d835bd5b: {derive: {LOD: [056a237c,787c71b4]}}
-      d4c3878d: {replace: [84b5387b], derive: {LOD: [46e55940,8d2ea939]}}
-      13b693db: {replace: [522e7cb9], derive: {LOD: [cee90dfc,12217efe]}}
-      349e8273: {replace: [a4fb9b89], derive: {LOD: [e9c11c54,0d02a36e]}}
-      4124fa59: {replace: [82c11611, 123f0570], derive: {LOD: [9c7b647e,ecd48ce4]}}
-      5d109d68: {meta: {slot: [8]}, replace: [2d8bbdd2, 28f11209], derive: {LOD: [b522140b]}}
-      16518037: {replace: [dbbc5a9a]}
-      834f5389: {replace: [fad93ee6]}
-      44f6cee1: {replace: [97f11e2e]}
-      2f9c1d22: {replace: [7e5ca42d]}
-      77bceda6: {replace: [9e43c7d0], derive: {LOD: [416b3c2f]}}
-      c6721b16: {replace: [ad8f79aa]}
-      c1d892eb: {replace: [386bcc45]}
-      2745d170: {replace: [67d1ba1b]}
-      6bf7a371: {replace: [40b7b42f]}
-      feb4d9c5: {replace: [41558879]}
-      8c3518c5: {replace: [b9414ce7], derive: {LOD: [d6f82799]}}
-      2d7c5726: {replace: [481123ae]}
+      fc6b51c6: {meta: {id: 0, type: L, slot: 0}, replace: [883bcfe6], derive: {LOD: [7a3d94c2,31401677]}, dh: e5a4d6076808698b:3u}
+      179fe07e: {meta: {id: 0, type: D, slot: 1}, replace: [4048c74d], derive: {LOD: [cac07e59,5c98c58a]}, dh: 31a85eca389999f2:7s}
+      5e804060: {meta: {id: 0, type: D, slot: 1}, replace: [88a0bbcb], derive: {LOD: [83dfde47,5d07dc8f,11f9008a,b28054bb]}, dh: 31a856ca3a9999f2:7s}
+      16518037: {meta: {id: 0, type: N, slot: 5}, replace: [dbbc5a9a], dh: b04ca63c5a8a9a68:7u}
+      ba2d3319: {meta: {id: 1, type: L, slot: 0}, replace: [fa6e9670], derive: {LOD: [3c7bf61d,bfd61c09]}, dh: 5002136801002000:3u}
+      00ad3de9: {meta: {id: 1, type: D, slot: 1}, replace: [bf508060], derive: {LOD: [ddf2a3ce,f3db3fa2,4fd47d03,87c9e488]}, dh: ac4ead2bcabbefa2:7s}
+      d6f8159b: {meta: {id: 1, type: D, slot: 1}, replace: [c5cca911], derive: {LOD: [0ba78bbc,e40762e9]}, dh: aa9aad39baabeba2:7s}
+      834f5389: {meta: {id: 1, type: N, slot: 5}, replace: [fad93ee6], dh: 2ee7a5eb6b88a6a2:7u}
+      2745d170: {meta: {id: 1, slot: 8}, replace: [67d1ba1b], dh: 12abae66eb5d1210:7s}
+      0e13b9ce: {meta: {id: 2, type: D, slot: 1}, replace: [e6f611fe], derive: {LOD: [9c356703,8b4965bf]}, dh: 33aaaaf0e0b2f080:7s}
+      d4c3878d: {meta: {id: 2, type: D, slot: 1}, replace: [84b5387b], derive: {LOD: [46e55940,8d2ea939]}, dh: 338eaaf0e0b2f080:7s}
+      11e01fe8: {meta: {id: 3, type: N, slot: 0}, replace: [750c7901], derive: {LOD: [ccbf81cf,5012612e]}, dh: 6c53d6a51315f5c7:7u}
+      af2d362b: {meta: {id: 3, type: N, slot: 0}, replace: [bf052424], derive: {LOD: [7272a80c,7040d092]}, dh: 6c65c9e69684a58d:7u}
+      4124fa59: {meta: {id: 3, type: L, slot: 1}, replace: [82c11611, 123f0570], derive: {LOD: [9c7b647e,ecd48ce4]}, dh: d0ce5d8d65354b30:3u}
+      e6652153: {meta: {id: 3, type: L, slot: 1}, replace: [4b9655be, 5edbaac9], derive: {LOD: [3b3abf74,3c89a49b]}, dh: b39e149525324bb0:3u}
+      88cf890d: {meta: {id: 3, type: M, slot: 2}, derive: {LOD: [5590172a,b19fedb7]}, dh: 3808129524204198:r8}
+      d835bd5b: {meta: {id: 3, type: M, slot: 2}, derive: {LOD: [056a237c,787c71b4]}, dh: 380c089564204158:r8}
+      0b71b442: {meta: {id: 3, type: D, slot: 3}, replace: [ef4a0b26], derive: {LOD: [d62e2a65,136e8f0e]}, dh: 152747b686823422:7s}
+      1cf10f04: {meta: {id: 3, type: D, slot: 3}, replace: [5d60bf24], derive: {LOD: [c1ae9123,827f36d2,53884fee,f204c527]}, dh: 13932b368e83b422:7s}
+      c1d892eb: {meta: {binds: {3: 5, 4: 8}}, replace: [386bcc45], dh: 5a237278d9296b87:7s}
+      44f6cee1: {meta: {id: 3, slot: 7}, replace: [97f11e2e], dh: 0000200000000000:7s}
+      5d109d68: {meta: {binds: {3: 8, 4: 11, 5: 8}}, replace: [2d8bbdd2, 28f11209], derive: {LOD: [b522140b]}, dh: fb78746151495a7a:3u}
+      c6721b16: {meta: {id: [3, 5], slot: 9}, replace: [ad8f79aa], dh: 74ecac5159ace874:7s}
+      259b7976: {meta: {id: 4, type: N, slot: 0}, replace: [4f63b006], derive: {LOD: [f8c4e751,61a9da09]}, dh: ae76b1cf565eda85:7u}
+      41894a0f: {meta: {id: 4, type: N, slot: 0}, replace: [393f43ad], derive: {LOD: [9cd6d428,a660e1b6]}, dh: eef6f159549fca85:7u}
+      13b693db: {meta: {id: 4, type: L, slot: 1}, replace: [522e7cb9], derive: {LOD: [cee90dfc,12217efe]}, dh: aa5149a5e3724b58:3u}
+      d4555e5a: {meta: {id: 4, type: L, slot: 1}, replace: [aa093336], derive: {LOD: [090ac07d,6dec1ea8]}, dh: aa51cf65ea404858:3u}
+      d683f054: {meta: {id: 4, type: M, slot: 2}, derive: {LOD: [0bdc6e73,cd9b76c1]}, dh: aa01892000404050:r8}
+      d91e371b: {meta: {id: 4, type: M, slot: 2}, derive: {LOD: [0441a93c,7023c179]}, dh: aa11092000404050:r8}
+      320d17d8: {meta: {id: 4, type: D, slot: 3}, replace: [3a0b68fd], derive: {LOD: [ef5289ff,61ff4600]}, dh: d5fc34e5d5b2a5a5:7s}
+      e856d57c: {meta: {id: 4, type: D, slot: 3}, replace: [a28fa422], derive: {LOD: [35094b5b,0d684ea1,a72f9596,65212889]}, dh: d4f834ed6dad89bd:7s}
+      2f9c1d22: {meta: {id: 4, slot: 10, no_dhash: true, legacy_slots: [0]}, replace: [7e5ca42d], dh: 404040d604000000:7s}
+      11d33f73: {meta: {id: 5, type: N, slot: 0}, replace: [14b477dd], derive: {LOD: [cc8ca154,018aae2f]}, dh: 3255c8e9d2d96a0a:7u}
+      b416f91f: {meta: {id: 5, type: N, slot: 0}, replace: [df70a717], derive: {LOD: [69496738,8b6d29ae]}, dh: 5a3ac245d4d1c272:7u}
+      349e8273: {meta: {id: 5, type: L, slot: 1}, replace: [a4fb9b89], derive: {LOD: [e9c11c54,0d02a36e]}, dh: 292d4b2baca6b5a1:3u}
+      66d1e065: {meta: {id: 5, type: L, slot: 1}, replace: [228d4004], derive: {LOD: [bb8e7e42,e78c6537]}, dh: ce72a9abaa26b4f1:3u}
+      d74a92b4: {meta: {id: 5, type: M, slot: 2}, derive: {LOD: [0a150c93,7c3db8f1]}, dh: 2a305126a223a028:r8}
+      e983299a: {meta: {id: 5, type: M, slot: 2}, derive: {LOD: [34dcb7bd,793f3802]}, dh: 202149269612f028:r8}
+      22f7e214: {meta: {id: 5, type: D, slot: 3}, replace: [42a39385], derive: {LOD: [ffa87c33,4c498150,6d8ea2fe,65d863d0]}, dh: 43c7ad9a2bae2f1e:7s}
+      4aa60446: {meta: {id: 5, type: D, slot: 3}, replace: [350ff32b], derive: {LOD: [97f99a61,7d99ed6f]}, dh: f313e9aa2eae2916:7s}
+      77bceda6: {meta: {id: 5, slot: 7}, replace: [9e43c7d0], derive: {LOD: [416b3c2f]}, dh: 0000004100000000:7s}
+      2d7c5726: {meta: {id: 6, slot: 0}, replace: [481123ae], dh: 38f0f8d4b254b040:7s}
+      6bf7a371: {meta: {id: 6, slot: [0, 1]}, replace: [40b7b42f], dh: 00102040c080c000:1u}
+      8c3518c5: {meta: {id: 6, slot: 1}, replace: [b9414ce7], derive: {LOD: [d6f82799]}, dh: 4000000000000040:1s}
+      feb4d9c5: {meta: {id: 6, slot: 1}, replace: [41558879], dh: 006ac40b0f2e4c48:3s}
+      c72f568c: {meta: {id: 6, type: D, slot: 2}, replace: [d03b18fb], derive: {LOD: [55098841,90ce7404]}, dh: 1471e89686653b08:7s}
+      63ec1998: {meta: {id: 6, type: D, slot: 3}, replace: [61b6e6af], derive: {LOD: [f1cac755,529db395]}, dh: 1c71f894a2552310:7s}
   Hsin:
     main_hashes:
       - {old: [48f26bb5], new: 4705b82b}
@@ -1265,7 +1290,6 @@ characters:
       7ea35de6: {derive: {LOD: [7d12a758]}}
       71994cc3: {replace: [c02e63b4], derive: {LOD: [68c70281]}}
       475e2ef0: {replace: [dbd7ca37], derive: {LOD: [82b730bd]}}
-      ea3b578e: {replace: [8a1d2f74], derive: {LOD: [b0f668d2]}}
       336ca740: {replace: [067db31a]}
   LucillaHead:
     main_hashes:
@@ -1401,7 +1425,7 @@ characters:
     vg_remaps:
       - {trigger_hash: [0c33d628], component_remap: [{component_index: '3', indices: '26:27,27:28,28:29,29:30,30:31,31:32,32:33,33:34,34:35,35:36,36:26,48:49,49:50,50:51,51:52,52:53,53:54,54:55,55:56,56:57,57:58,58:59,59:60,60:61,61:62,62:63,63:64,64:66,65:67,66:68,67:69,68:70,69:71,70:72,71:73,72:74,73:75,74:76,75:77,76:78,77:79,78:80,79:81,80:82,81:83,82:84,83:85,84:86,85:87,86:88,87:89,88:90,89:91,90:92,91:93,92:94,93:95,94:96,95:97,96:98,97:99,98:100,99:101,100:102,101:103,102:104,103:105,104:106,105:107,106:65,107:108,108:48'}]}
     fallback_masks:
-      - hash: "d63a624a"
+      - hash: "b14d9c17"
     # materialmap_adapt:
     #   - material_hash: "c5784ddf"
     #     component_id: 3
@@ -1436,7 +1460,7 @@ characters:
       a004a399: {meta: {id: 7, type: D}, replace: [cb04a3d7, c84b599c], derive: {LOD: [32227d54,3a054ed9], Gacha: [47700ba0, be16f064, bc4c1d22, c62d648, '61138305']}}
       8e20c909: {replace: [347a41a2], derive: {LOD: [537f572e, 2d50f344]}}
       47df9d42: {replace: [f45cea79], derive: {LOD: [9a800365, eccd0754]}}
-      d63a624a: {meta: {slot: [8]}, replace: [7f91ca3e], derive: {LOD: [994322a0, 241abdb6]}}
+      b14d9c17: {meta: {slot: [8, 9]}, replace: [d63a624a, 7f91ca3e], derive: {LOD: [994322a0, 241abdb6]}}
   LynaeSkin1:
     main_hashes:
       - {old: [96644717], new: ebbfa346}
@@ -1589,6 +1613,7 @@ characters:
       trigger_hash: [5c3a5000, c698c02f, c8bde3d3, a93b8d36]
       offset_stride: 12
       reference_asset: "resources/shapekey/MRoverSkin1.skref"
+      face_partition_components: [1, 4]
       channel_transplant: ""
       channel_transplant_force: "111,113-116"
       channel_transplant_force_legacy: "103-116,127-146"
@@ -1790,6 +1815,7 @@ characters:
       trigger_hash: [ac681fc1, a0a808af, 3877f0da, 2330a489, a38211d3, cfd1b528]
       offset_stride: 12
       reference_asset: "resources/shapekey/RoverFemale.skref"
+      face_partition_components: [2, 5]
       channel_transplant: "22,23,87,88,103,104,105,106,110,126,131,132,146"
       channel_transplant_force: "111,113-116"
       channel_transplant_force_legacy: ""
@@ -1824,6 +1850,14 @@ characters:
             run = CommandList\WWMIv1\LoadShapeKeysBatch
     hair_fix:
       trigger_hash: [6aac203f, 04192868]
+    aero_fix:
+      component_id: 5
+      target_hash: "a856c4f2"
+      resource_name: "ResourceTextureFRoverAeroEyes"
+      override_name: "TextureOverrideTextureFRoverAeroEyes"
+      texture_filename: "Textures/FRoverAeroEyes.dds"
+      texture_asset_id: "frover_aero_eyes_dds"
+      texcoord_asset_id: "frover_c5_texcoord_buf"
     rules:
       - {line_prefix: 'run', replacements: [{old: ['CommandListSetupShapeKeys'], new: 'CommandListSetupShapeKeysBatch'}]}
       - {line_prefix: 'run', replacements: [{old: ['CommandListLoadShapeKeys'], new: 'CommandListLoadShapeKeysBatch'}]}
@@ -1877,6 +1911,14 @@ characters:
       match_index_count: '32112'
       vg_offset: 139
       vg_count: 24
+      source_component: 0
+      target_component: 6
+      fallback_texture:
+        asset_id: "mrover_hair_c6d"
+        filename: "Textures/RoverMaleHair_D.dds"
+        resource_name: "ResourceTextureRoverMaleHair"
+        override_name: "TextureOverrideTextureRoverMaleHair"
+        base_hash: "e8349ade"
     materialmap_adapt:
       - material_hash: "faf5e483"
         component_id: 2
@@ -1888,6 +1930,7 @@ characters:
       trigger_hash: [3ab7c4d1, f8375eb4, ec747460, 67650e1c, b8b24b6c, b4d222d6]
       offset_stride: 12
       reference_asset: "resources/shapekey/RoverMale.skref"
+      face_partition_components: [1, 4]
       channel_transplant: ""
       channel_transplant_force: "111,113-116"
       channel_transplant_force_legacy: "103-116,127-146"
@@ -2383,7 +2426,6 @@ characters:
       6e30fa73: {meta: {id: 2, type: N}, replace: [3624cd00, 34774f22], derive: {LOD: [c6452fb0]}}
       ebe927d8: {replace: [3c1567ae]}
       1d87721d: {replace: [5261a986]}
-      742c5c7b: {replace: [21f813ba]}
       89164754: {replace: [de0e0858, 6070986d]}
   Zani_Lower:
     main_hashes:

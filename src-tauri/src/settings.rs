@@ -87,4 +87,37 @@ mod tests {
         assert!(reserialized.contains("light_theme"));
         assert!(reserialized.contains("1280.0"));
     }
+
+    #[test]
+    fn test_settings_preferences_and_safe_defaults() {
+        // Missing or invalid values must safely default to dHash enabled and OverlapPolicy::Ask.
+        let empty: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(empty.is_dhash_convert_enabled());
+        assert_eq!(empty.slot_overlap_policy(), wuwa_mod_core::slot_fix::OverlapPolicy::Ask);
+
+        let invalid: AppSettings =
+            serde_json::from_str(r#"{"enable_dhash_convert": false, "slot_overlap_policy": "unknown_mode"}"#).unwrap();
+        assert!(!invalid.is_dhash_convert_enabled());
+        assert_eq!(
+            invalid.slot_overlap_policy(),
+            wuwa_mod_core::slot_fix::OverlapPolicy::Ask
+        );
+
+        let configured: AppSettings = serde_json::from_str(
+            r#"{
+                "enable_dhash_convert": true,
+                "slot_overlap_policy": "shift",
+                "light_theme": false
+            }"#,
+        )
+        .unwrap();
+        assert!(configured.is_dhash_convert_enabled());
+        assert_eq!(
+            configured.slot_overlap_policy(),
+            wuwa_mod_core::slot_fix::OverlapPolicy::ShiftAll
+        );
+        let serialized = serde_json::to_string(&configured).unwrap();
+        assert!(serialized.contains("slot_overlap_policy"));
+        assert!(serialized.contains("shift"));
+    }
 }

@@ -22,26 +22,96 @@ impl PipelineFixer for ResourceOverrideFixer {
     }
 
     fn run(&self, ctx: &mut FixerContext) -> Result<bool, FixerError> {
+        let has_trigger_section = ctx.ini().has_section("CommandListTriggerResourceOverrides");
+        let calls_trigger_section = ctx.ini().sections.iter().any(|sec| {
+            sec.lines.iter().any(|line| {
+                let (k, v, _) = crate::infra::ini_syntax::parse_line_ref(line);
+                matches!(
+                    (k, v),
+                    (Some(key), Some(val))
+                        if key.eq_ignore_ascii_case("run")
+                            && val.trim().eq_ignore_ascii_case("CommandListTriggerResourceOverrides")
+                )
+            })
+        });
+        if !has_trigger_section && !calls_trigger_section {
+            return Ok(false);
+        }
+
+        let dhash_guard = if ctx.options().enable_dhash_convert {
+            let index = ctx.dhash_index();
+            let missing = ctx.inspect_resource_inventory(false).missing_resources;
+            Some((index, missing))
+        } else {
+            None
+        };
+
+        let mut active_override_hashes = HashSet::new();
+        for sec in ctx.ini().iter_texture_overrides() {
+            let Some(h) = sec.get_value_ref("hash") else {
+                continue;
+            };
+            let cf = sec.to_control_flow();
+            if !cf.has_non_metadata_statements() {
+                continue;
+            }
+            if let Some((index, missing)) = &dhash_guard {
+                if crate::domain::dhash_lifecycle::is_ignored_pure_this_override(h, &cf, index.as_ref(), missing) {
+                    continue;
+                }
+            }
+            active_override_hashes.insert(h.trim().to_ascii_lowercase());
+        }
+
         let mut required_slots = HashSet::new();
+        let enable_dhash_convert = ctx.options().enable_dhash_convert;
+        let symbol_graph = ctx.symbol_graph();
+        let current_file = Some(ctx.file_path());
 
         for (hash_key, node) in &ctx.config.textures {
-            let in_original = ctx.original_hashes().contains(&hash_key.to_lowercase())
+            let allow_original = !enable_dhash_convert || node.dh.is_empty();
+            let in_original = allow_original
+                && (ctx.original_hashes().contains(&hash_key.to_lowercase())
+                    || node
+                        .replace
+                        .iter()
+                        .any(|h| ctx.original_hashes().contains(&h.to_lowercase())));
+
+            let in_ini = active_override_hashes.contains(&hash_key.to_ascii_lowercase())
                 || node
                     .replace
                     .iter()
-                    .any(|h| ctx.original_hashes().contains(&h.to_lowercase()));
+                    .any(|r| active_override_hashes.contains(&r.trim().to_ascii_lowercase()))
+                || (enable_dhash_convert
+                    && node
+                        .derive
+                        .values()
+                        .flatten()
+                        .any(|d| active_override_hashes.contains(&d.trim().to_ascii_lowercase())));
 
-            let in_ini = ctx.ini().iter_texture_overrides().any(|sec| {
-                sec.matches_texture_hash(hash_key) || node.replace.iter().any(|r| sec.matches_texture_hash(r))
-            });
-
-            if in_original || in_ini {
-                if let Some(meta) = &node.meta {
-                    if let Some(slots) = &meta.slot {
-                        for &slot in slots {
-                            required_slots.insert(slot);
+            let in_sibling_ini = if !in_original && !in_ini {
+                if let Some(graph) = symbol_graph {
+                    let mut node_hashes = HashSet::new();
+                    node_hashes.insert(hash_key.trim().to_ascii_lowercase());
+                    for r in &node.replace {
+                        node_hashes.insert(r.trim().to_ascii_lowercase());
+                    }
+                    if enable_dhash_convert {
+                        for d in node.derive.values().flatten() {
+                            node_hashes.insert(d.trim().to_ascii_lowercase());
                         }
                     }
+                    graph.has_package_override_for_hashes(&node_hashes, current_file)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if in_original || in_ini || in_sibling_ini {
+                if let Some(meta) = &node.meta {
+                    required_slots.extend(meta.legacy_check_slots());
                 }
             }
         }

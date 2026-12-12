@@ -6,8 +6,8 @@ use std::{
 };
 
 use wuwa_mod_core::{
-    config_loader::{CharacterConfig, TextureMeta, TextureNode},
-    domain::{context::ModContext, pipeline::PipelineFixer},
+    config::{CharacterConfig, TextureMeta, TextureNode},
+    domain::{context::ModContext, options::FixerOptions, pipeline::PipelineFixer},
     fixers::{rabbit_fx::RabbitFxFixer, traits::FixerContext},
 };
 
@@ -55,9 +55,9 @@ endif
                 id: vec![2],
                 type_: "D".to_string(),
                 slot: None,
+                ..Default::default()
             }),
-            replace: vec![],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
 
@@ -70,15 +70,11 @@ endif
     original_hashes.insert("8b82d036".to_string());
     original_hashes.insert("4d3d06a6".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         Path::new("test.ini"),
         ini_content.to_string(),
         original_hashes.clone(),
-        true,
-        false,
-        false,
-        0,
-        false,
+        FixerOptions::new(false, true, false, false, 0),
     );
 
     let fixer = RabbitFxFixer;

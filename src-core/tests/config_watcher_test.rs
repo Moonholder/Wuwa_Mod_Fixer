@@ -1,6 +1,6 @@
 use std::{sync::atomic::Ordering, time::Duration};
 
-use wuwa_mod_core::config_loader::{CONFIG_CHANGED, config, init_config};
+use wuwa_mod_core::config::{CONFIG_CHANGED, config, init_config};
 
 #[tokio::test]
 async fn test_config_yml_hot_reload() {

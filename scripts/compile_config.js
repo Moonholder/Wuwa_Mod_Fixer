@@ -12,9 +12,98 @@ const rawYml = fs.readFileSync(path.join(__dirname, '../config.yml'), 'utf8');
 // The developer now does NOT need to remember to write single quotes around them in config.yml at all!
 const data = yaml.load(rawYml, { schema: yaml.FAILSAFE_SCHEMA });
 
-// Post-process settings: convert enable_aero_rover_fix back to a true Boolean
-if (data && data.settings && data.settings.enable_aero_rover_fix !== undefined) {
-    data.settings.enable_aero_rover_fix = (data.settings.enable_aero_rover_fix === 'true');
+// Post-process settings: convert enable_aero_rover_fix back to a true Boolean and validate shared_textures
+const DXGI_FORMAT_TO_CODE = {
+    BC7_UNORM: '7u',
+    BC7_UNORM_SRGB: '7s',
+    BC3_UNORM: '3u',
+    BC3_UNORM_SRGB: '3s',
+    BC1_UNORM: '1u',
+    BC1_UNORM_SRGB: '1s',
+    BC5_UNORM: '5u',
+    R8_UNORM: 'r8',
+    R8G8_UNORM: 'rg8',
+    R8G8B8A8_UNORM: 'u8',
+    R8G8B8A8_UNORM_SRGB: 'u8s',
+    B8G8R8A8_UNORM: 'b8',
+    B8G8R8A8_UNORM_SRGB: 'b8s',
+};
+const VALID_FMT_CODES = new Set(Object.values(DXGI_FORMAT_TO_CODE));
+const VALID_DH_RE = /^[0-9a-f]{16}:[a-z0-9_]+$/i;
+const VALID_HEX16_RE = /^[0-9a-f]{16}$/i;
+
+function normalizeDhEntry(raw, ctxLabel) {
+    const s = String(raw === undefined || raw === null ? '' : raw).trim();
+    const colonIdx = s.indexOf(':');
+    if (colonIdx === -1) {
+        throw new Error(`[dhash] ${ctxLabel}: invalid dh entry '${raw}'. Expected '<16hex>:<fmt_code>'.`);
+    }
+    const dhash = s.slice(0, colonIdx).trim().toLowerCase();
+    const rawFmt = s.slice(colonIdx + 1).trim();
+    if (!VALID_HEX16_RE.test(dhash)) {
+        throw new Error(`[dhash] ${ctxLabel}: invalid 16-hex dhash '${dhash}' in '${raw}'.`);
+    }
+    let fmtCode;
+    const rawFmtLower = rawFmt.toLowerCase();
+    const rawFmtUpper = rawFmt.toUpperCase();
+    if (VALID_FMT_CODES.has(rawFmtLower)) {
+        fmtCode = rawFmtLower;
+    } else if (Object.prototype.hasOwnProperty.call(DXGI_FORMAT_TO_CODE, rawFmtUpper)) {
+        fmtCode = DXGI_FORMAT_TO_CODE[rawFmtUpper];
+    } else if (/^[A-Z0-9_]+$/.test(rawFmtUpper) && rawFmtUpper.includes('_')) {
+        // Unmapped full DXGI_FORMAT string is passed through verbatim.
+        fmtCode = rawFmtUpper;
+    } else {
+        throw new Error(`[dhash] ${ctxLabel}: unrecognized format code '${rawFmt}' in '${raw}'.`);
+    }
+    if (!VALID_DH_RE.test(`${dhash}:${fmtCode}`)) {
+        throw new Error(`[dhash] ${ctxLabel}: malformed dh entry '${dhash}:${fmtCode}'.`);
+    }
+    return `${dhash}:${fmtCode}`;
+}
+
+function normalizeDhField(rawDh, ctxLabel) {
+    if (rawDh === undefined || rawDh === null) return undefined;
+    if (Array.isArray(rawDh)) {
+        const out = [];
+        for (let i = 0; i < rawDh.length; i++) {
+            const norm = normalizeDhEntry(rawDh[i], `${ctxLabel}[${i}]`);
+            if (!out.includes(norm)) out.push(norm);
+        }
+        return out.length === 1 ? out[0] : out;
+    }
+    return normalizeDhEntry(rawDh, ctxLabel);
+}
+
+function normalizeSlotList(rawVal, ctxLabel) {
+    const arr = Array.isArray(rawVal) ? rawVal : [rawVal];
+    return arr.map((v) => {
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < 0 || n > 127) {
+            throw new Error(`[meta] ${ctxLabel}: invalid slot '${v}'. Expected integer 0..127.`);
+        }
+        return n;
+    });
+}
+
+if (data && data.settings) {
+    if (data.settings.enable_aero_rover_fix !== undefined) {
+        data.settings.enable_aero_rover_fix = (data.settings.enable_aero_rover_fix === 'true');
+    }
+    if (data.settings.shared_textures && typeof data.settings.shared_textures === 'object') {
+        for (const texHash of Object.keys(data.settings.shared_textures)) {
+            const node = data.settings.shared_textures[texHash];
+            if (!node || typeof node !== 'object') {
+                throw new Error(`[shared_textures] ${texHash}: must be a mapping.`);
+            }
+            if (node.dh !== undefined) {
+                node.dh = normalizeDhField(node.dh, `settings.shared_textures.${texHash}.dh`);
+            }
+            if (Array.isArray(node.replace)) {
+                node.replace = node.replace.map((h) => String(h).trim().toLowerCase());
+            }
+        }
+    }
 }
 
 // Post-process characters to heal the data structure: convert fields that MUST be numbers back to Number type
@@ -24,11 +113,17 @@ if (data && data.characters) {
         const charConfig = data.characters[charName];
         if (!charConfig) continue;
 
-        // 1. Convert meta.id back to Number
+        // 1. Convert meta.id / meta.slot / meta.binds back to Number and validate dh
         if (charConfig.textures) {
             for (const texHash in charConfig.textures) {
                 if (!Object.prototype.hasOwnProperty.call(charConfig.textures, texHash)) continue;
                 const texNode = charConfig.textures[texHash];
+                if (!texNode || typeof texNode !== 'object') continue;
+
+                if (texNode.dh !== undefined) {
+                    texNode.dh = normalizeDhField(texNode.dh, `${charName}.textures.${texHash}.dh`);
+                }
+
                 if (texNode.meta) {
                     if (texNode.meta.id !== undefined) {
                         if (Array.isArray(texNode.meta.id)) {
@@ -37,8 +132,60 @@ if (data && data.characters) {
                             texNode.meta.id = Number(texNode.meta.id);
                         }
                     }
-                    if (Array.isArray(texNode.meta.slot)) {
-                        texNode.meta.slot = texNode.meta.slot.map(Number);
+                    if (texNode.meta.slot !== undefined) {
+                        texNode.meta.slot = normalizeSlotList(
+                            texNode.meta.slot,
+                            `${charName}.textures.${texHash}.meta.slot`
+                        );
+                    }
+                    if (texNode.meta.mc !== undefined) {
+                        const mc = Number(texNode.meta.mc);
+                        if (!Number.isFinite(mc) || mc <= 0 || mc > 1) {
+                            throw new Error(
+                                `[meta.mc] ${charName}.textures.${texHash}: invalid match_confidence '${texNode.meta.mc}'. Expected (0, 1].`
+                            );
+                        }
+                        texNode.meta.mc = mc;
+                    }
+                    if (texNode.meta.no_dhash !== undefined) {
+                        const raw = texNode.meta.no_dhash;
+                        if (raw === true || raw === 'true') {
+                            texNode.meta.no_dhash = true;
+                        } else if (raw === false || raw === 'false') {
+                            texNode.meta.no_dhash = false;
+                        } else {
+                            throw new Error(
+                                `[meta.no_dhash] ${charName}.textures.${texHash}: invalid boolean '${raw}'.`
+                            );
+                        }
+                    }
+                    if (texNode.meta.legacy_slots !== undefined) {
+                        texNode.meta.legacy_slots = normalizeSlotList(
+                            texNode.meta.legacy_slots,
+                            `${charName}.textures.${texHash}.meta.legacy_slots`
+                        );
+                    }
+                    if (texNode.meta.binds && typeof texNode.meta.binds === 'object') {
+                        const normalizedBinds = {};
+                        const bindCompIds = [];
+                        for (const rawCompId of Object.keys(texNode.meta.binds)) {
+                            const cid = Number(rawCompId);
+                            if (!Number.isInteger(cid) || cid < 0) {
+                                throw new Error(
+                                    `[meta.binds] ${charName}.textures.${texHash}: invalid component id '${rawCompId}'.`
+                                );
+                            }
+                            normalizedBinds[String(cid)] = normalizeSlotList(
+                                texNode.meta.binds[rawCompId],
+                                `${charName}.textures.${texHash}.meta.binds[${rawCompId}]`
+                            );
+                            bindCompIds.push(cid);
+                        }
+                        bindCompIds.sort((a, b) => a - b);
+                        texNode.meta.binds = normalizedBinds;
+                        if (texNode.meta.id === undefined && bindCompIds.length > 0) {
+                            texNode.meta.id = bindCompIds.length === 1 ? bindCompIds[0] : bindCompIds;
+                        }
                     }
                 }
             }
@@ -64,6 +211,9 @@ if (data && data.characters) {
             if (sk.new_vertex_count !== undefined) sk.new_vertex_count = Number(sk.new_vertex_count);
             if (sk.offset_stride !== undefined) sk.offset_stride = Number(sk.offset_stride);
             if (sk.custom_values_array !== undefined) sk.custom_values_array = Number(sk.custom_values_array);
+            if (Array.isArray(sk.face_partition_components)) {
+                sk.face_partition_components = sk.face_partition_components.map(Number);
+            }
         }
 
         // 4. Convert skip_components array elements back to Number
@@ -91,6 +241,13 @@ if (data && data.characters) {
         if (hf) {
             if (hf.vg_offset !== undefined) hf.vg_offset = Number(hf.vg_offset);
             if (hf.vg_count !== undefined) hf.vg_count = Number(hf.vg_count);
+            if (hf.source_component !== undefined) hf.source_component = Number(hf.source_component);
+            if (hf.target_component !== undefined) hf.target_component = Number(hf.target_component);
+        }
+
+        // 7. Convert aero_fix component_id back to Number
+        if (charConfig.aero_fix && charConfig.aero_fix.component_id !== undefined) {
+            charConfig.aero_fix.component_id = Number(charConfig.aero_fix.component_id);
         }
     }
 }

@@ -1,168 +1,107 @@
 // src-core/src/fixers/hair_fix.rs
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use log::{info, warn};
 
 use crate::{
-    config_loader::{CharacterConfig, HairFixConfig},
-    domain::cst::IniCstSection,
+    config::{FallbackTextureAssetRule, HairFixConfig},
+    domain::{
+        asset_inventory::normalize_resource_ref, cst::IniCstSection, embedded_assets::resolve_embedded_asset,
+        texture_binding::TextureTarget,
+    },
     errors::FixerError,
     fixers::traits::FixerContext,
-    utils::{dds_helper::make_bc7_opaque, ini_parser::parse_line, regex_patterns::*},
+    infra::dds::make_bc7_opaque_bytes,
 };
 
 pub struct HairFixer;
 
-struct HairFallbackConfig {
-    char_name: &'static str,
-    texture_filename: &'static str,
-    texture_data: &'static [u8],
-    resource_name: &'static str,
-    override_name: &'static str,
-    base_hash: &'static str,
+fn resolve_fallback_rule<'a>(
+    char_name: &str,
+    hair_fix_cfg: &'a HairFixConfig,
+) -> Option<Cow<'a, FallbackTextureAssetRule>> {
+    if let Some(ref fb) = hair_fix_cfg.fallback_texture {
+        return Some(Cow::Borrowed(fb));
+    }
+    // Backward compatibility when synthetic test configs omit `fallback_texture` for RoverMale.
+    if char_name == "RoverMale" {
+        return Some(Cow::Owned(FallbackTextureAssetRule {
+            asset_id: "mrover_hair_c6d".to_string(),
+            filename: "Textures/RoverMaleHair_D.dds".to_string(),
+            resource_name: "ResourceTextureRoverMaleHair".to_string(),
+            override_name: "TextureOverrideTextureRoverMaleHair".to_string(),
+            base_hash: "e8349ade".to_string(),
+        }));
+    }
+    None
 }
 
-const ROVER_MALE_FALLBACK: HairFallbackConfig = HairFallbackConfig {
-    char_name: "RoverMale",
-    texture_filename: "RoverMaleHair_D.dds",
-    texture_data: include_bytes!("../resources/MRoverHair_C6D.dds"),
-    resource_name: "ResourceTextureRoverMaleHair",
-    override_name: "TextureOverrideTextureRoverMaleHair",
-    base_hash: "e8349ade",
-};
+fn is_hair_override_section(sec: &IniCstSection) -> bool {
+    let lower = sec.name.to_ascii_lowercase();
+    lower.contains("hairdiffuse") || (lower.contains("hair") && !lower.contains("hm") && !lower.contains("lightmap"))
+}
 
 impl HairFixer {
-    /// Collects all hair diffuse hashes from character configuration.
-    fn collect_hair_diffuse_hashes(&self, config: &CharacterConfig) -> HashSet<String> {
-        let mut hashes = HashSet::new();
-        for (base_hash, node) in &config.textures {
-            if let Some(meta) = &node.meta {
-                if meta.id.contains(&0) && meta.type_ == "D" {
-                    hashes.insert(base_hash.to_lowercase());
-                    for old_h in &node.replace {
-                        hashes.insert(old_h.to_lowercase());
-                    }
-                    for derive_hashes in node.derive.values() {
-                        for h in derive_hashes {
-                            hashes.insert(h.to_lowercase());
-                        }
-                    }
-                }
-            }
-        }
-        hashes
+    /// Extracts referenced hair texture disk paths via unified `TextureBindingQuery`,
+    /// resolving cross-file resources against their declaring INI directory.
+    fn collect_hair_texture_paths(
+        &self,
+        ctx: &FixerContext,
+        source_component: u32,
+        hair_target: &TextureTarget,
+    ) -> Vec<PathBuf> {
+        let base_dir = ctx.file_path().parent().unwrap_or_else(|| Path::new("."));
+        let query = ctx.texture_query();
+        let resource_names =
+            query.collect_bound_resource_names(hair_target, Some(source_component), Some(&is_hair_override_section));
+        query.resolve_resource_paths(&resource_names, base_dir)
     }
 
-    /// Extracts referenced hair texture filenames from the INI structure.
-    fn collect_hair_texture_files(&self, ctx: &FixerContext, hair_diffuse_hashes: &HashSet<String>) -> Vec<String> {
-        let sanitize_res_name = |raw: &str| -> String {
-            let clean = raw.trim().trim_matches('"');
-            clean.strip_prefix("ref ").unwrap_or(clean).trim().to_lowercase()
-        };
-
-        let mut hair_resource_names = HashSet::new();
-
-        // Check Component0 for this, ps-t1, or RabbitFX diffuse resource references.
-        if let Some(sec) = ctx.ini().get_section("TextureOverrideComponent0") {
-            for line in &sec.lines {
-                let (k, v, _) = parse_line(line);
-                if let (Some(key_str), Some(val_str)) = (k, v) {
-                    let key_lower = key_str.trim().to_lowercase();
-                    if key_lower == "this" || key_lower == "ps-t1" {
-                        let res_name = sanitize_res_name(&val_str);
-                        if res_name.starts_with("resource") {
-                            hair_resource_names.insert(res_name);
-                        }
-                    }
-                }
-                if let Some(cap) = RE_RABBIT_FX_REF_DIFFUSE.captures(line) {
-                    hair_resource_names.insert(cap[1].to_lowercase());
-                }
-            }
-        }
-
-        // Collect ResourceTexture from matching hair diffuse overrides.
-        for sec in ctx.ini().iter_texture_overrides() {
-            let sec_hash = sec.get_value("hash").map(|h| h.trim().to_lowercase());
-            let matches_hash = sec_hash.as_ref().map_or(false, |h| hair_diffuse_hashes.contains(h));
-            let matches_name = {
-                let lower = sec.name.to_lowercase();
-                lower.contains("hairdiffuse")
-                    || (lower.contains("hair") && !lower.contains("hm") && !lower.contains("lightmap"))
-            };
-
-            if matches_hash || matches_name {
-                for line in &sec.lines {
-                    let (k, v, _) = parse_line(line);
-                    if let (Some(key_str), Some(val_str)) = (k, v) {
-                        let key_lower = key_str.trim().to_lowercase();
-                        if key_lower == "this" || key_lower == "ps-t1" || key_lower.starts_with("resource") {
-                            let res_name = sanitize_res_name(&val_str);
-                            if res_name.starts_with("resource") {
-                                hair_resource_names.insert(res_name);
-                            }
-                        }
-                    }
-                    if let Some(cap) = RE_RABBIT_FX_REF_DIFFUSE.captures(line) {
-                        hair_resource_names.insert(cap[1].to_lowercase());
-                    }
-                }
-            }
-        }
-
-        // Map resource sections to physical filenames on disk.
-        let mut files_to_fix = Vec::new();
-        for sec in &ctx.ini().sections {
-            if hair_resource_names.contains(&sec.name.to_lowercase()) {
-                if let Some(fname) = sec.get_unquoted_value("filename") {
-                    if !files_to_fix.contains(&fname) {
-                        files_to_fix.push(fname);
-                    }
-                }
-            }
-        }
-
-        files_to_fix
-    }
-
-    /// Sets hair diffuse textures to opaque via `make_bc7_opaque`.
-    fn fix_hair_textures_opaque(&self, ctx: &mut FixerContext, files: &[String]) -> Result<bool, FixerError> {
+    /// Sets hair diffuse textures to opaque via `make_bc7_opaque_bytes` staged in `AssetStore`.
+    fn fix_hair_textures_opaque(&self, ctx: &mut FixerContext, files: &[PathBuf]) -> Result<bool, FixerError> {
         if files.is_empty() {
             return Ok(false);
         }
 
-        let backed_up_mutex = std::sync::Mutex::new(std::mem::take(ctx.backed_up()));
-        let base_dir = ctx.file_path().parent().unwrap_or_else(|| Path::new("."));
         let mut modified_count = 0usize;
 
-        for rel_path in files {
-            if let Some(full_tex_path) = crate::utils::fs_utils::resolve_relative_path(base_dir, rel_path) {
-                if full_tex_path.exists() {
-                    info!(
-                        "Setting hair texture Alpha channel to opaque (255): {}",
-                        full_tex_path.display()
-                    );
-                    match make_bc7_opaque(&full_tex_path, &full_tex_path, &backed_up_mutex, ctx.session_time()) {
-                        Ok(true) => {
-                            modified_count += 1;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            warn!(
-                                "Failed to make hair texture opaque ({}): {:?}",
-                                full_tex_path.display(),
-                                e
-                            );
-                        }
+        for full_tex_path in files {
+            if ctx.asset_exists(full_tex_path) {
+                info!(
+                    "Setting hair texture Alpha channel to opaque (255): {}",
+                    full_tex_path.display()
+                );
+                let updated = match ctx.read_asset(full_tex_path) {
+                    Ok(raw) => make_bc7_opaque_bytes(raw),
+                    Err(e) => {
+                        warn!("Failed to read hair texture ({}): {:?}", full_tex_path.display(), e);
+                        continue;
                     }
-                } else {
-                    warn!("Texture file does not exist: {}", full_tex_path.display());
+                };
+                match updated {
+                    Ok(Some(new_bytes)) => {
+                        ctx.stage_modify_asset(full_tex_path, new_bytes);
+                        modified_count += 1;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(
+                            "Failed to make hair texture opaque ({}): {:?}",
+                            full_tex_path.display(),
+                            e
+                        );
+                    }
                 }
+            } else {
+                warn!("Texture file does not exist: {}", full_tex_path.display());
             }
         }
 
-        *ctx.backed_up() = backed_up_mutex.into_inner().unwrap_or_else(|e| e.into_inner());
         Ok(modified_count > 0)
     }
 
@@ -170,60 +109,65 @@ impl HairFixer {
     fn apply_fallback_hair(
         &self,
         ctx: &mut FixerContext,
-        cfg: &HairFallbackConfig,
+        fb: &FallbackTextureAssetRule,
     ) -> Result<(bool, bool), FixerError> {
-        let base_dir = ctx.file_path().parent().unwrap_or_else(|| Path::new("."));
-        let _ = crate::utils::fs_utils::ensure_subdir(base_dir, "Textures")?;
-        let rel_path = format!("Textures/{}", cfg.texture_filename);
-        let full_path = base_dir.join(&rel_path);
+        let base_dir = ctx.file_path().parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let rel_path = fb
+            .filename
+            .trim()
+            .trim_start_matches(|c| c == '/' || c == '\\')
+            .replace('\\', "/");
+        let full_path =
+            crate::infra::fs::resolve_relative_path(&base_dir, &rel_path).unwrap_or_else(|| base_dir.join(&rel_path));
 
-        let mut file_created = false;
-        if !full_path.exists() {
-            ctx.backup_new_file(&full_path)?;
+        let texture_data = resolve_embedded_asset(&fb.asset_id)
+            .ok_or_else(|| anyhow::anyhow!("Embedded fallback hair asset '{}' not found", fb.asset_id))?;
+
+        let file_created = ctx.stage_create_asset_if_missing(&full_path, texture_data.to_vec());
+        if file_created {
             info!(
-                "Writing fallback default hair texture for {}: {}",
-                cfg.char_name,
+                "Staging fallback default hair texture for {}: {}",
+                ctx.char_name,
                 full_path.display()
             );
-            std::fs::write(&full_path, cfg.texture_data).map_err(FixerError::IoError)?;
-            file_created = true;
         }
 
-        let normalized_path = rel_path.replace('\\', "/");
         let mut ini_changed = false;
 
-        let mut res_view = ctx.ini_mut().ensure_resource(cfg.resource_name);
-        if res_view.filename().as_deref() != Some(&normalized_path) {
-            res_view.set_filename(&normalized_path);
+        let mut res_view = ctx.ini_mut().ensure_resource(&fb.resource_name);
+        if res_view.filename().as_deref() != Some(&rel_path) {
+            res_view.set_filename(&rel_path);
             ini_changed = true;
         }
 
-        let mut ovr_view = ctx.ini_mut().ensure_texture_override(cfg.override_name);
+        let mut ovr_view = ctx.ini_mut().ensure_texture_override(&fb.override_name);
         if ovr_view.hash().is_none() {
-            ovr_view.set_hash(cfg.base_hash);
+            ovr_view.set_hash(&fb.base_hash);
             ovr_view.set_match_priority("0");
-            ovr_view.set_this(cfg.resource_name);
+            ovr_view.set_this(&fb.resource_name);
             ini_changed = true;
         }
 
         Ok((ini_changed, file_created))
     }
 
-    /// Splits hair component geometry into a dedicated component (e.g. Component6 for RoverMale).
+    /// Splits hair component geometry into the configured target component (e.g. Component0 -> Component6).
     fn split_hair_component(
         &self,
         ctx: &mut FixerContext,
         hair_fix_cfg: &HairFixConfig,
         hair_hashes: &HashSet<String>,
-        hair_files: &[String],
+        hair_filter_names: &[String],
+        hair_files: &[PathBuf],
     ) -> Result<bool, FixerError> {
-        let comp0_sec = match ctx.ini().get_section("TextureOverrideComponent0") {
+        let src_comp_name = format!("TextureOverrideComponent{}", hair_fix_cfg.source_component);
+        let src_comp_sec = match ctx.ini().get_section(&src_comp_name) {
             Some(sec) => sec.clone(),
             None => return Ok(false),
         };
 
-        let target_comp_name = "TextureOverrideComponent6";
-        if ctx.ini().has_section(target_comp_name) {
+        let target_comp_name = format!("TextureOverrideComponent{}", hair_fix_cfg.target_component);
+        if ctx.ini().has_section(&target_comp_name) {
             return Ok(false);
         }
 
@@ -232,40 +176,48 @@ impl HairFixer {
         let vg_off = hair_fix_cfg.vg_offset;
         let vg_cnt = hair_fix_cfg.vg_count;
 
-        let uses_merge_status_id_0 = comp0_sec.lines.iter().any(|l| l.contains("$merge_status_id_0"));
+        let src_merge_var = format!("$merge_status_id_{}", hair_fix_cfg.source_component);
+        let dst_merge_var = format!("$merge_status_id_{}", hair_fix_cfg.target_component);
+        let uses_src_merge_status = src_comp_sec.lines.iter().any(|l| l.contains(&src_merge_var));
 
-        let mut comp6_sec = IniCstSection::new(target_comp_name);
-        comp6_sec.lines = if uses_merge_status_id_0 {
-            comp0_sec
+        let mut target_comp_sec = IniCstSection::new(&target_comp_name);
+        target_comp_sec.lines = if uses_src_merge_status {
+            src_comp_sec
                 .lines
                 .iter()
-                .map(|l| l.replace("$merge_status_id_0", "$merge_status_id_6"))
+                .map(|l| l.replace(&src_merge_var, &dst_merge_var))
                 .collect()
         } else {
-            comp0_sec.lines.clone()
+            src_comp_sec.lines.clone()
         };
 
         {
-            let mut comp6_view = comp6_sec.as_component_view_mut();
-            comp6_view.set_match_first_index(match_first);
-            comp6_view.set_match_index_count(match_count);
-            comp6_view.set_vg_offset_and_count(vg_off, vg_cnt);
+            let mut target_view = target_comp_sec.as_component_view_mut();
+            target_view.set_match_first_index(match_first);
+            target_view.set_match_index_count(match_count);
+            target_view.set_vg_offset_and_count(vg_off, vg_cnt);
         }
 
-        let has_rabbit_fx = comp0_sec
+        let has_rabbit_fx = src_comp_sec
             .lines
             .iter()
             .any(|l| l.contains("Resource\\RabbitFX\\Diffuse"));
+        let has_dhash_hair = {
+            let view_target = target_comp_sec.as_component_view_mut();
+            hair_filter_names
+                .iter()
+                .any(|name| view_target.has_filter_binding(name))
+        };
 
-        let insert_idx = comp6_sec
+        let insert_idx = target_comp_sec
             .lines
             .iter()
-            .position(|l| RE_HANDLING_SKIP.is_match(l))
+            .position(|l| crate::domain::sections::component::is_handling_skip_line(l))
             .map(|idx| idx + 1)
-            .unwrap_or(comp6_sec.lines.len());
+            .unwrap_or(target_comp_sec.lines.len());
 
-        let base_indent = if insert_idx > 0 && insert_idx <= comp6_sec.lines.len() {
-            let ref_line = &comp6_sec.lines[insert_idx - 1];
+        let base_indent = if insert_idx > 0 && insert_idx <= target_comp_sec.lines.len() {
+            let ref_line = &target_comp_sec.lines[insert_idx - 1];
             ref_line
                 .chars()
                 .take_while(|c| c.is_whitespace() && *c != '\r' && *c != '\n')
@@ -274,7 +226,7 @@ impl HairFixer {
             "        ".to_string()
         };
 
-        if !has_rabbit_fx {
+        if !has_rabbit_fx && !has_dhash_hair {
             let source_hair_sec = hair_hashes
                 .iter()
                 .find_map(|h| ctx.ini().find_texture_override_by_hash(h).cloned())
@@ -295,9 +247,7 @@ impl HairFixer {
                 cf.strip_outer_object_detected();
                 cf.transform_resource_bindings(|key, val| {
                     if key.eq_ignore_ascii_case("this") || key.eq_ignore_ascii_case("ps-t1") {
-                        let clean = val.trim().trim_matches('"');
-                        let res_name = clean.strip_prefix("ref ").unwrap_or(clean).trim();
-                        Some(res_name.to_string())
+                        normalize_resource_ref(val).map(|(_, res_name)| res_name.to_string())
                     } else {
                         None
                     }
@@ -306,15 +256,20 @@ impl HairFixer {
 
                 let formatted_lines = cf.to_lines_with_base_indent(&base_indent);
                 for (offset, line) in formatted_lines.into_iter().enumerate() {
-                    comp6_sec.lines.insert(insert_idx + offset, line);
+                    target_comp_sec.lines.insert(insert_idx + offset, line);
                 }
-            } else if hair_files.is_empty() && ctx.char_name == "RoverMale" {
-                info!("No custom hair texture found for RoverMale, applying fallback hair texture.");
-                let _ = self.apply_fallback_hair(ctx, &ROVER_MALE_FALLBACK)?;
-                comp6_sec.lines.insert(
-                    insert_idx,
-                    format!("{}ps-t1 = {}", base_indent, ROVER_MALE_FALLBACK.resource_name),
-                );
+            } else if hair_files.is_empty() {
+                if let Some(fb) = resolve_fallback_rule(ctx.char_name, hair_fix_cfg) {
+                    info!(
+                        "No custom hair texture found for {}, applying fallback hair texture.",
+                        ctx.char_name
+                    );
+                    let fb_res = fb.resource_name.clone();
+                    let _ = self.apply_fallback_hair(ctx, fb.as_ref())?;
+                    target_comp_sec
+                        .lines
+                        .insert(insert_idx, format!("{}ps-t1 = {}", base_indent, fb_res));
+                }
             }
         }
 
@@ -331,24 +286,24 @@ impl HairFixer {
 
         if let Some(idx) = last_comp_idx {
             info!(
-                "Inserting new Component6 section after the last component section (Component{})",
-                max_comp_id
+                "Inserting new {} section after the last component section (Component{})",
+                target_comp_name, max_comp_id
             );
-            ctx.ini_mut().sections.insert(idx + 1, comp6_sec);
+            ctx.ini_mut().sections.insert(idx + 1, target_comp_sec);
         } else {
-            info!("Appending new Component6 section to the end of the INI");
-            ctx.ini_mut().sections.push(comp6_sec);
+            info!("Appending new {} section to the end of the INI", target_comp_name);
+            ctx.ini_mut().sections.push(target_comp_sec);
         }
 
-        if uses_merge_status_id_0 {
+        if uses_src_merge_status {
             let mut consts = ctx.ini_mut().ensure_constants();
-            if !consts.has_global("$merge_status_id_6") {
-                consts.set_global("$merge_status_id_6", "0");
+            if !consts.has_global(&dst_merge_var) {
+                consts.set_global(&dst_merge_var, "0");
             }
 
             if let Some(skeleton_sec) = ctx.ini_mut().get_section_mut("CommandListUpdateMergedSkeleton") {
-                if !skeleton_sec.has_key("$merge_status_id_6") {
-                    skeleton_sec.prepend_key_value("$merge_status_id_6", "0", "    ");
+                if !skeleton_sec.has_key(&dst_merge_var) {
+                    skeleton_sec.prepend_key_value(&dst_merge_var, "0", "    ");
                 }
             }
         }
@@ -359,7 +314,12 @@ impl HairFixer {
 
     /// Checks whether the mod references hair diffuse trigger hashes.
     /// Strictly requires matching trigger_hash (diffuse texture hashes) and excludes body main_hashes.
-    fn should_fix_hair_textures(&self, ctx: &FixerContext, hair_fix_cfg: &HairFixConfig) -> bool {
+    fn should_fix_hair_textures(
+        &self,
+        ctx: &FixerContext,
+        hair_fix_cfg: &HairFixConfig,
+        hair_filter_names: &[String],
+    ) -> bool {
         if hair_fix_cfg.trigger_hash.is_empty() {
             return false;
         }
@@ -370,6 +330,18 @@ impl HairFixer {
             .map(|h| h.trim().to_lowercase())
             .collect();
 
+        let trigger_dh_specs: Vec<(String, String)> = {
+            let shared = ctx.shared_textures();
+            hair_fix_cfg
+                .trigger_hash
+                .iter()
+                .flat_map(|h| {
+                    let t = TextureTarget::from_hash(ctx.config, &shared, h);
+                    crate::domain::texture_binding::expand_dh_specs(&t.dh)
+                })
+                .collect()
+        };
+
         ctx.original_hashes()
             .iter()
             .any(|h| trigger_hashes.contains(&h.to_lowercase()))
@@ -377,19 +349,31 @@ impl HairFixer {
                 sec.get_value("hash")
                     .map_or(false, |h| trigger_hashes.contains(&h.trim().to_lowercase()))
             })
+            || ctx.symbol_graph().is_some_and(|g| {
+                g.has_package_override_for_hashes(&trigger_hashes, Some(ctx.file_path()))
+                    || g.has_package_filter_for_specs(&trigger_dh_specs, None)
+            })
+            || !hair_filter_names.is_empty()
     }
 
     /// Checks whether the mod requires hair component splitting (e.g. RoverMale Component6).
     /// Triggers when component splitting is configured and the mod is an older mesh needing topology split.
-    fn should_split_component(&self, ctx: &FixerContext, hair_fix_cfg: &HairFixConfig) -> bool {
+    fn should_split_component(
+        &self,
+        ctx: &FixerContext,
+        hair_fix_cfg: &HairFixConfig,
+        hair_filter_names: &[String],
+    ) -> bool {
         let needs_split = !hair_fix_cfg.match_first_index.is_empty() && !hair_fix_cfg.match_index_count.is_empty();
         if !needs_split {
             return false;
         }
 
-        let has_comp0 = ctx.ini().has_section("TextureOverrideComponent0");
-        let has_comp6 = ctx.ini().has_section("TextureOverrideComponent6");
-        if !has_comp0 || has_comp6 {
+        let src_comp_name = format!("TextureOverrideComponent{}", hair_fix_cfg.source_component);
+        let dst_comp_name = format!("TextureOverrideComponent{}", hair_fix_cfg.target_component);
+        let has_src = ctx.ini().has_section(&src_comp_name);
+        let has_dst = ctx.ini().has_section(&dst_comp_name);
+        if !has_src || has_dst {
             return false;
         }
 
@@ -411,10 +395,14 @@ impl HairFixer {
                 sec.get_value("hash")
                     .map_or(false, |h| target_hashes.contains(&h.trim().to_lowercase()))
             })
-            || ctx.ini().get_section("TextureOverrideComponent0").map_or(false, |sec| {
+            || ctx.ini().get_section(&src_comp_name).map_or(false, |sec| {
                 sec.get_value("hash")
                     .map_or(false, |h| target_hashes.contains(&h.trim().to_lowercase()))
             })
+            || ctx
+                .symbol_graph()
+                .is_some_and(|g| g.has_package_override_for_hashes(&target_hashes, Some(ctx.file_path())))
+            || !hair_filter_names.is_empty()
     }
 }
 
@@ -433,8 +421,13 @@ impl crate::domain::pipeline::PipelineFixer for HairFixer {
             None => return Ok(false),
         };
 
-        let fix_textures = self.should_fix_hair_textures(ctx, hair_fix_cfg);
-        let split_component = self.should_split_component(ctx, hair_fix_cfg);
+        let source_comp = hair_fix_cfg.source_component as u32;
+        let hair_target = TextureTarget::from_role(ctx.config, source_comp, "D")
+            .with_extra_hashes(ctx.config, &hair_fix_cfg.trigger_hash);
+        let hair_filter_names = ctx.texture_query().matching_filter_names(&hair_target);
+
+        let fix_textures = self.should_fix_hair_textures(ctx, hair_fix_cfg, &hair_filter_names);
+        let split_component = self.should_split_component(ctx, hair_fix_cfg, &hair_filter_names);
 
         if !fix_textures && !split_component {
             return Ok(false);
@@ -442,8 +435,7 @@ impl crate::domain::pipeline::PipelineFixer for HairFixer {
 
         let mut any_work_done = false;
 
-        let hair_hashes = self.collect_hair_diffuse_hashes(ctx.config);
-        let hair_files = self.collect_hair_texture_files(ctx, &hair_hashes);
+        let hair_files = self.collect_hair_texture_paths(ctx, source_comp, &hair_target);
 
         // 1. Universal hair diffuse alpha channel fix (only when mod references target hair trigger hashes)
         if fix_textures && self.fix_hair_textures_opaque(ctx, &hair_files)? {
@@ -451,7 +443,15 @@ impl crate::domain::pipeline::PipelineFixer for HairFixer {
         }
 
         // 2. Component split (when match_first_index & match_index_count are configured, e.g. RoverMale)
-        if split_component && self.split_hair_component(ctx, hair_fix_cfg, &hair_hashes, &hair_files)? {
+        if split_component
+            && self.split_hair_component(
+                ctx,
+                hair_fix_cfg,
+                &hair_target.all_hashes,
+                &hair_filter_names,
+                &hair_files,
+            )?
+        {
             any_work_done = true;
         }
 

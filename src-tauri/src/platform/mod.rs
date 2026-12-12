@@ -38,3 +38,8 @@ pub fn install_seh_handler(_: unsafe extern "system" fn(*mut std::ffi::c_void) -
 pub fn is_webview2_installed() -> bool {
     true
 }
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_system_proxy_url() -> Option<String> {
+    None
+}

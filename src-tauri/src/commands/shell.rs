@@ -43,7 +43,7 @@ pub async fn export_logs(
     options_info: String,
 ) -> Result<String, AppError> {
     let now = Local::now();
-    let cfg = core::config_loader::config();
+    let cfg = core::config::config();
     let version = &cfg.version_ref().current_version;
 
     let header = format!(

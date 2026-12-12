@@ -1,6 +1,6 @@
 // src-core/src/domain/control_flow.rs
 
-use crate::utils::ini_parser::parse_line_ref;
+use crate::infra::ini_syntax::parse_line_ref;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Statement {
@@ -58,7 +58,6 @@ impl ControlFlowBlock {
 
             if first_word_lower == "endif" {
                 if depth > 0 {
-                    *idx += 1;
                     return stmts;
                 } else {
                     stmts.push(Statement::Raw { raw: line.clone() });
@@ -94,15 +93,11 @@ impl ControlFlowBlock {
                 while *idx < lines.len() {
                     let next_line = &lines[*idx];
                     let next_trimmed = next_line.trim();
-                    let next_word = next_trimmed
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
+                    let mut words = next_trimmed.split_whitespace();
+                    let next_word = words.next().unwrap_or("").to_ascii_lowercase();
+                    let second_word = words.next().map(|w| w.to_ascii_lowercase());
 
-                    if next_word == "elif"
-                        || (next_word == "else" && next_trimmed.to_ascii_lowercase().starts_with("else if"))
-                    {
+                    if next_word == "elif" || (next_word == "else" && second_word.as_deref() == Some("if")) {
                         let b_indent: String = next_line
                             .chars()
                             .take_while(|c| c.is_whitespace() && *c != '\r' && *c != '\n')
@@ -110,7 +105,8 @@ impl ControlFlowBlock {
                         let cond = if next_word == "elif" {
                             next_trimmed[4..].trim().to_string()
                         } else {
-                            next_trimmed[7..].trim().to_string()
+                            let after_else = next_trimmed[4..].trim_start();
+                            after_else[2..].trim().to_string()
                         };
                         *idx += 1;
                         let b_body = Self::parse_statements(lines, idx, depth + 1);
@@ -124,7 +120,7 @@ impl ControlFlowBlock {
                             condition: cond,
                             body: b_body,
                         });
-                    } else if next_word == "else" {
+                    } else if next_word == "else" && else_branch.is_none() {
                         *idx += 1;
                         let e_body = Self::parse_statements(lines, idx, depth + 1);
                         else_branch = Some(e_body);
@@ -168,39 +164,56 @@ impl ControlFlowBlock {
         lines
     }
 
-    /// Serializes statements using the given base indentation.
+    /// Serializes statements with normalized 4-space nesting relative to `base_indent`.
     pub fn to_lines_with_base_indent(&self, base_indent: &str) -> Vec<String> {
-        let raw_lines = self.to_lines();
-        if raw_lines.is_empty() {
-            return Vec::new();
-        }
+        let mut lines = Vec::new();
+        Self::render_statements_normalized(&self.statements, base_indent, 0, &mut lines);
+        lines
+    }
 
-        let min_indent = raw_lines
-            .iter()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                l.chars()
-                    .take_while(|c| c.is_whitespace() && *c != '\r' && *c != '\n')
-                    .count()
-            })
-            .min()
-            .unwrap_or(0);
-
-        raw_lines
+    /// Returns trimmed non-empty lines with normalized nesting for structural block deduplication.
+    pub fn normalized_trimmed_lines(&self) -> Vec<String> {
+        self.to_lines_with_base_indent("")
             .into_iter()
-            .map(|l| {
-                if l.trim().is_empty() {
-                    String::new()
-                } else {
-                    let stripped = if min_indent > 0 && l.len() >= min_indent {
-                        &l[min_indent..]
-                    } else {
-                        l.trim_start()
-                    };
-                    format!("{}{}", base_indent, stripped)
-                }
-            })
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
             .collect()
+    }
+
+    fn render_statements_normalized(stmts: &[Statement], base_indent: &str, depth: usize, lines: &mut Vec<String>) {
+        let indent = format!("{}{}", base_indent, "    ".repeat(depth));
+        for stmt in stmts {
+            match stmt {
+                Statement::Raw { raw } => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        lines.push(String::new());
+                    } else {
+                        lines.push(format!("{}{}", indent, trimmed));
+                    }
+                }
+                Statement::KeyValue {
+                    key, value, comment, ..
+                } => {
+                    if let Some(c) = comment {
+                        lines.push(format!("{}{} = {} {}", indent, key, value, c));
+                    } else {
+                        lines.push(format!("{}{} = {}", indent, key, value));
+                    }
+                }
+                Statement::IfBlock { branches, else_branch } => {
+                    for branch in branches {
+                        lines.push(format!("{}{} {}", indent, branch.keyword, branch.condition));
+                        Self::render_statements_normalized(&branch.body, base_indent, depth + 1, lines);
+                    }
+                    if let Some(else_stmts) = else_branch {
+                        lines.push(format!("{}else", indent));
+                        Self::render_statements_normalized(else_stmts, base_indent, depth + 1, lines);
+                    }
+                    lines.push(format!("{}endif", indent));
+                }
+            }
+        }
     }
 
     fn render_statements(stmts: &[Statement], lines: &mut Vec<String>) {
@@ -234,6 +247,113 @@ impl ControlFlowBlock {
                     }
                     lines.push(format!("{}endif", fallback_indent));
                 }
+            }
+        }
+    }
+
+    /// Collects all unique lowercase `$var` identifiers appearing in conditions, keys, and values.
+    pub fn collect_referenced_variables(&self) -> std::collections::HashSet<String> {
+        let mut vars = std::collections::HashSet::new();
+        Self::collect_vars_in_stmts(&self.statements, &mut vars);
+        vars
+    }
+
+    fn collect_vars_in_text(text: &str, out: &mut std::collections::HashSet<String>) {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'\\') {
+                    i += 1;
+                }
+                if i > start + 1 {
+                    out.insert(text[start..i].to_ascii_lowercase());
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn collect_vars_in_stmts(stmts: &[Statement], out: &mut std::collections::HashSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                Statement::KeyValue { key, value, .. } => {
+                    Self::collect_vars_in_text(key, out);
+                    Self::collect_vars_in_text(value, out);
+                }
+                Statement::IfBlock { branches, else_branch } => {
+                    for b in branches {
+                        Self::collect_vars_in_text(&b.condition, out);
+                        Self::collect_vars_in_stmts(&b.body, out);
+                    }
+                    if let Some(e) = else_branch {
+                        Self::collect_vars_in_stmts(e, out);
+                    }
+                }
+                Statement::Raw { .. } => {}
+            }
+        }
+    }
+
+    /// Rewrites unqualified `$var` identifiers belonging to `declared_vars` to `$\<namespace>\<var>`.
+    pub fn qualify_unscoped_variables(&mut self, namespace: &str, declared_vars: &std::collections::HashSet<String>) {
+        Self::qualify_vars_in_stmts(&mut self.statements, namespace, declared_vars);
+    }
+
+    fn qualify_vars_in_text(text: &str, namespace: &str, declared_vars: &std::collections::HashSet<String>) -> String {
+        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'\\') {
+                    i += 1;
+                }
+                let tok = &text[start..i];
+                let tok_low = tok.to_ascii_lowercase();
+                if i > start + 1 && !tok.starts_with("$\\") && declared_vars.contains(&tok_low) {
+                    out.push_str("$\\");
+                    out.push_str(namespace);
+                    out.push('\\');
+                    out.push_str(&tok[1..]);
+                } else {
+                    out.push_str(tok);
+                }
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn qualify_vars_in_stmts(
+        stmts: &mut [Statement],
+        namespace: &str,
+        declared_vars: &std::collections::HashSet<String>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Statement::KeyValue { key, value, .. } => {
+                    *key = Self::qualify_vars_in_text(key, namespace, declared_vars);
+                    *value = Self::qualify_vars_in_text(value, namespace, declared_vars);
+                }
+                Statement::IfBlock { branches, else_branch } => {
+                    for b in branches {
+                        b.condition = Self::qualify_vars_in_text(&b.condition, namespace, declared_vars);
+                        Self::qualify_vars_in_stmts(&mut b.body, namespace, declared_vars);
+                    }
+                    if let Some(e) = else_branch {
+                        Self::qualify_vars_in_stmts(e, namespace, declared_vars);
+                    }
+                }
+                Statement::Raw { .. } => {}
             }
         }
     }
@@ -296,6 +416,77 @@ impl ControlFlowBlock {
             Statement::IfBlock { .. } => true,
             Statement::Raw { .. } => false,
         });
+    }
+
+    /// Retains only `this = ...` assignments and their enclosing conditional branches.
+    pub fn retain_this_bindings_only(&mut self) {
+        Self::filter_statements_mut(&mut self.statements, &|stmt| match stmt {
+            Statement::KeyValue { key, .. } => key.eq_ignore_ascii_case("this"),
+            Statement::IfBlock { .. } => true,
+            Statement::Raw { .. } => false,
+        });
+    }
+
+    /// Removes all `this = ...` assignments and prunes branches that become empty.
+    pub fn remove_this_bindings(&mut self) {
+        Self::filter_statements_mut(&mut self.statements, &|stmt| match stmt {
+            Statement::KeyValue { key, .. } => !key.eq_ignore_ascii_case("this"),
+            Statement::IfBlock { .. } | Statement::Raw { .. } => true,
+        });
+    }
+
+    /// Removes `$object_detected = 1` flag assignments and prunes any emptied conditional blocks,
+    /// returning true if at least one assignment was removed.
+    pub fn remove_object_detected_assignments(&mut self) -> bool {
+        self.remove_flag_assignments("$object_detected")
+    }
+
+    /// Removes `$active = 1` flag assignments and prunes any emptied conditional blocks.
+    pub fn remove_active_assignments(&mut self) -> bool {
+        self.remove_flag_assignments("$active")
+    }
+
+    /// Removes `<var_name> = 1` flag assignments case-insensitively and prunes emptied branches.
+    pub fn remove_flag_assignments(&mut self, var_name: &str) -> bool {
+        let mut removed = false;
+        Self::remove_flag_recursive(&mut self.statements, var_name, &mut removed);
+        removed
+    }
+
+    fn remove_flag_recursive(stmts: &mut Vec<Statement>, var_name: &str, removed: &mut bool) {
+        stmts.retain_mut(|stmt| match stmt {
+            Statement::KeyValue { key, value, .. } => {
+                if key.trim().eq_ignore_ascii_case(var_name) && value.trim() == "1" {
+                    *removed = true;
+                    return false;
+                }
+                true
+            }
+            Statement::IfBlock { branches, else_branch } => {
+                for b in branches.iter_mut() {
+                    Self::remove_flag_recursive(&mut b.body, var_name, removed);
+                }
+                if let Some(e) = else_branch.as_mut() {
+                    Self::remove_flag_recursive(e, var_name, removed);
+                }
+                branches.retain(|b| !b.body.is_empty());
+                if let Some(e) = else_branch {
+                    if e.is_empty() {
+                        *else_branch = None;
+                    }
+                }
+                !branches.is_empty() || else_branch.is_some()
+            }
+            Statement::Raw { .. } => true,
+        });
+    }
+
+    /// Returns true if any non-metadata, non-comment statement exists in the block.
+    pub fn has_non_metadata_statements(&self) -> bool {
+        let mut cloned = self.clone();
+        cloned.strip_metadata_keys();
+        cloned.strip_raw_statements();
+        !cloned.statements.is_empty()
     }
 
     fn filter_statements_mut<F>(stmts: &mut Vec<Statement>, predicate: &F)
@@ -572,6 +763,49 @@ mod tests {
                 "        else".to_string(),
                 "            this = ResourceTextureHair2".to_string(),
                 "        endif".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_nested_endif_sibling_blocks_and_flat_indent_normalization() {
+        let lines: Vec<String> = vec![
+            "if $siwa != 5".to_string(),
+            "if $object_detected".to_string(),
+            "if $siwa == 0 || $siwa == 4".to_string(),
+            "if $color1 == 0".to_string(),
+            "    this = ResourceA".to_string(),
+            "elif $color1 == 1".to_string(),
+            "    this = ResourceB".to_string(),
+            "endif".to_string(),
+            "endif".to_string(),
+            "if $siwa == 1".to_string(),
+            "    this = ResourceC".to_string(),
+            "endif".to_string(),
+            "endif".to_string(),
+            "endif".to_string(),
+        ];
+
+        let mut block = ControlFlowBlock::parse(&lines);
+        assert_eq!(block.to_lines(), lines);
+        block.strip_outer_object_detected();
+
+        let formatted = block.to_lines_with_base_indent("    ");
+        assert_eq!(
+            formatted,
+            vec![
+                "    if $siwa != 5",
+                "        if $siwa == 0 || $siwa == 4",
+                "            if $color1 == 0",
+                "                this = ResourceA",
+                "            elif $color1 == 1",
+                "                this = ResourceB",
+                "            endif",
+                "        endif",
+                "        if $siwa == 1",
+                "            this = ResourceC",
+                "        endif",
+                "    endif",
             ]
         );
     }

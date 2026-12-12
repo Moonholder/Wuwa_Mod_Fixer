@@ -1,36 +1,77 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { useI18n } from 'vue-i18n'
 import { useFixStore } from '../stores/fix'
 import { useSettingsStore } from '../stores/settings'
-import { useI18n } from 'vue-i18n'
+import { useAppStore } from '../stores/app'
+import { formatIpcError } from '../utils/errorFormat'
+import { formatBackupBytes, formatGroupKey } from '../utils/backupFormat'
+import type { BackupGroupPayload, PackageBackupSummaryPayload } from '../types/ipc'
+import RollbackPackageList from './rollback/RollbackPackageList.vue'
+import RollbackSessionList from './rollback/RollbackSessionList.vue'
+import RollbackAdvancedPanel from './rollback/RollbackAdvancedPanel.vue'
 
-const emit = defineEmits(['back'])
+defineEmits<{
+  back: []
+}>()
+
 const fix = useFixStore()
 const settings = useSettingsStore()
+const app = useAppStore()
 const { t } = useI18n()
 
-interface BackupFile { original_path: string }
-interface BackupGroup { group_key: string; files: BackupFile[] }
-
-const backups = ref<BackupGroup[]>([])
-const loading = ref(false)
+const backups = ref<BackupGroupPayload[]>([])
+const packageBackups = ref<PackageBackupSummaryPayload[]>([])
+const viewMode = ref<'package' | 'session'>('session')
+const selectedPackageGroup = ref<Record<string, string>>({})
+const pendingPackageRollback = ref<string | null>(null)
 const pendingRollback = ref<string | null>(null)
-
-const backupSizeText = ref<string>('')
-const backupCount = ref<number>(0)
+const loading = ref(false)
+const rollingBack = ref(false)
+const searchQuery = ref('')
+const backupSizeText = ref('')
+const backupCount = ref(0)
 const cleanLoading = ref(false)
-const showCleanConfirm = ref(false)
-const cleanConfirmInput = ref('')
-const showAdvanced = ref(false)
 
-watch(showCleanConfirm, (val) => {
-  if (!val) cleanConfirmInput.value = ''
+const isBusy = computed(() => loading.value || rollingBack.value || cleanLoading.value)
+
+const filteredPackageBackups = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return packageBackups.value
+  return packageBackups.value.filter(
+    (pkg) =>
+      pkg.display_name.toLowerCase().includes(q) ||
+      pkg.package_root.toLowerCase().includes(q) ||
+      pkg.groups.some(
+        (g) =>
+          formatGroupKey(g.group_key).toLowerCase().includes(q) ||
+          g.files.some((f) => (f?.original_path ?? '').toLowerCase().includes(q))
+      )
+  )
 })
 
-watch(showAdvanced, (val) => {
-  if (!val) showCleanConfirm.value = false
+const filteredBackups = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return backups.value
+  return backups.value.filter(
+    (g) =>
+      formatGroupKey(g.group_key).toLowerCase().includes(q) ||
+      g.group_key.toLowerCase().includes(q) ||
+      g.files.some((f) => (f?.original_path ?? '').toLowerCase().includes(q))
+  )
 })
+
+const showSearch = computed(
+  () => packageBackups.value.length > 3 || backups.value.length > 3 || searchQuery.value.length > 0
+)
+
+function setViewMode(mode: 'package' | 'session') {
+  if (rollingBack.value) return
+  pendingRollback.value = null
+  pendingPackageRollback.value = null
+  viewMode.value = mode
+}
 
 async function loadBackupSize() {
   if (!settings.last_folder) {
@@ -41,268 +82,249 @@ async function loadBackupSize() {
   try {
     const [sizeBytes, count] = await invoke<[number, number]>('get_backup_size', { path: settings.last_folder })
     backupCount.value = count
-    if (count === 0) {
-      backupSizeText.value = ''
-    } else {
-      backupSizeText.value = sizeBytes > 1048576 
-        ? `${(sizeBytes / 1048576).toFixed(1)} MB` 
-        : `${(sizeBytes / 1024).toFixed(1)} KB`
-    }
-  } catch (e) {
+    backupSizeText.value = count === 0 ? '' : formatBackupBytes(sizeBytes)
+  } catch {
     backupSizeText.value = ''
     backupCount.value = 0
   }
 }
 
-function formatError(e: any): string {
-  if (e === null || e === undefined) return ''
-  if (typeof e === 'string') return e
-  if (typeof e === 'object') {
-    if (e.message && typeof e.message === 'string') {
-      return e.kind ? `[${e.kind}] ${e.message}` : e.message
-    }
-    if (e.kind && typeof e.kind === 'string') return e.kind
-    try {
-      return JSON.stringify(e)
-    } catch {
-      return String(e)
-    }
+async function refreshBackups(autoSelectView = false) {
+  pendingRollback.value = null
+  pendingPackageRollback.value = null
+  if (!settings.last_folder) {
+    backups.value = []
+    packageBackups.value = []
+    selectedPackageGroup.value = {}
+    backupSizeText.value = ''
+    backupCount.value = 0
+    searchQuery.value = ''
+    return
   }
-  return String(e)
+  loading.value = true
+  try {
+    const [sessionRes, pkgRes] = await Promise.all([
+      invoke<BackupGroupPayload[]>('scan_backups', { path: settings.last_folder }),
+      invoke<PackageBackupSummaryPayload[]>('scan_backups_by_package', { path: settings.last_folder }).catch(() => []),
+    ])
+    backups.value = Array.isArray(sessionRes)
+      ? sessionRes.sort((a, b) => (b.group_key || '').localeCompare(a.group_key || ''))
+      : []
+    packageBackups.value = Array.isArray(pkgRes) ? pkgRes : []
+
+    // Preserve user-selected group_key per package if that backup point still exists.
+    const nextSelected: Record<string, string> = {}
+    for (const pkg of packageBackups.value) {
+      const prevKey = selectedPackageGroup.value[pkg.package_root]
+      const stillValid = prevKey && pkg.groups.some((g) => g.group_key === prevKey)
+      nextSelected[pkg.package_root] = stillValid ? prevKey : pkg.latest_group_key
+    }
+    selectedPackageGroup.value = nextSelected
+
+    if (autoSelectView) {
+      viewMode.value = packageBackups.value.length > 1 ? 'package' : 'session'
+    } else if (viewMode.value === 'package' && packageBackups.value.length === 0 && backups.value.length > 0) {
+      viewMode.value = 'session'
+    } else if (packageBackups.value.length === 0 && backups.value.length === 0) {
+      viewMode.value = 'session'
+    }
+
+    await loadBackupSize()
+  } catch {
+    backups.value = []
+    packageBackups.value = []
+  } finally {
+    loading.value = false
+  }
+}
+
+function selectPackageGroup(packageRoot: string, groupKey: string) {
+  selectedPackageGroup.value = { ...selectedPackageGroup.value, [packageRoot]: groupKey }
+}
+
+async function executeRollback(groupKey: string) {
+  if (!settings.last_folder || rollingBack.value) return
+  const targetKey = groupKey === '__RESTORE_ALL__' && backups.value.length > 0
+    ? backups.value[backups.value.length - 1].group_key
+    : groupKey
+
+  rollingBack.value = true
+  try {
+    pendingRollback.value = null
+    fix.pushLog('INFO', `<< Reverting state to ${targetKey} ...`)
+    await invoke('do_rollback', { path: settings.last_folder, groupKey: targetKey })
+    fix.pushLog('INFO', '[OK] Rollback success.')
+    app.showToast(t('rollback.restore_success') || 'Rollback completed!', 'success')
+    await refreshBackups(false)
+  } catch (e) {
+    const msg = formatIpcError(e)
+    fix.pushLog('ERROR', `[ERR] Rollback failed: ${msg}`)
+    app.showToast(`${t('rollback.restore_failed') || 'Rollback failed'}: ${msg}`, 'error')
+  } finally {
+    rollingBack.value = false
+  }
+}
+
+async function executePackageRollback(pkg: PackageBackupSummaryPayload) {
+  if (!settings.last_folder || rollingBack.value) return
+  const targetKey = selectedPackageGroup.value[pkg.package_root] || pkg.latest_group_key
+  rollingBack.value = true
+  try {
+    pendingPackageRollback.value = null
+    fix.pushLog('INFO', `<< Reverting package ${pkg.display_name} to ${targetKey} ...`)
+    await invoke('rollback_package', {
+      path: settings.last_folder,
+      packageRoot: pkg.package_root,
+      groupKey: targetKey,
+    })
+    fix.pushLog('INFO', `[OK] Package rollback success: ${pkg.display_name}`)
+    app.showToast(t('rollback.restore_package_success', { name: pkg.display_name }) || `Restored ${pkg.display_name}`, 'success')
+    await refreshBackups(false)
+  } catch (e) {
+    const msg = formatIpcError(e)
+    fix.pushLog('ERROR', `[ERR] Package rollback failed (${pkg.display_name}): ${msg}`)
+    app.showToast(`${t('rollback.restore_failed') || 'Rollback failed'}: ${msg}`, 'error')
+  } finally {
+    rollingBack.value = false
+  }
 }
 
 async function executeCleanBackups() {
   if (!settings.last_folder) return
   cleanLoading.value = true
   try {
-    await invoke('clean_backups', { path: settings.last_folder });
-    (window as any).showToast?.(t('rollback.clean_success') || 'Backup files cleaned successfully!', 'success')
-    await refreshBackups()
+    await invoke('clean_backups', { path: settings.last_folder })
+    app.showToast(t('rollback.clean_success') || 'Backup files cleaned successfully!', 'success')
+    await refreshBackups(false)
   } catch (e) {
-    (window as any).showToast?.(`Clean failed: ${formatError(e)}`, 'error')
+    app.showToast(`Clean failed: ${formatIpcError(e)}`, 'error')
   } finally {
     cleanLoading.value = false
-    showCleanConfirm.value = false
   }
 }
 
-async function refreshBackups() {
-  pendingRollback.value = null
-  showCleanConfirm.value = false
-  if (!settings.last_folder) { backups.value = []; return }
-  loading.value = true
-  try {
-    let res = await invoke<BackupGroup[]>('scan_backups', { path: settings.last_folder })
-    backups.value = Array.isArray(res) ? res.sort((a, b) => (b.group_key || '').localeCompare(a.group_key || '')) : []
-    await loadBackupSize()
-  } catch (e) {
-    backups.value = []
-  } finally {
-    loading.value = false
-  }
-}
-
-function formatGroupKey(key: string) {
-  return key.replace(/(\d{2})-(\d{2})-(\d{2})$/, '$1:$2:$3')
-}
-
-async function executeRollback(group_key: string) {
-  if (!settings.last_folder) return
-  const targetKey = group_key === '__RESTORE_ALL__' && backups.value.length > 0 
-    ? backups.value[backups.value.length - 1].group_key 
-    : group_key
-
-  try {
-    pendingRollback.value = null
-    fix.pushLog('INFO', `<< Reverting state to ${targetKey} ...`)
-    await invoke('do_rollback', { path: settings.last_folder, groupKey: targetKey })
-    fix.pushLog('INFO', '[OK] Rollback success.')
-    await refreshBackups()
-  } catch (e) { fix.pushLog('ERROR', `[ERR] Rollback failed: ${formatError(e)}`) }
-}
-
-function groupFilesByDir(files: BackupFile[] | undefined, basePath: string) {
-  const map = new Map<string, string[]>()
-  if (!files || !Array.isArray(files)) return map
-  files.forEach(f => {
-    if (!f || typeof f.original_path !== 'string') return
-    let relPath = f.original_path.replace(basePath, '').replace(/^[\\\/]/, '')
-    const parts = relPath.split(/[\\\/]/)
-    const fileName = parts.pop() || ''
-    const dirName = parts.length > 0 ? parts.join('/') : '.'
-    if (!map.has(dirName)) map.set(dirName, [])
-    map.get(dirName)!.push(fileName)
-  })
-  return map
-}
-
-watch(() => settings.last_folder, refreshBackups, { immediate: true })
+watch(
+  () => settings.last_folder,
+  () => {
+    searchQuery.value = ''
+    refreshBackups(true)
+  },
+  { immediate: true }
+)
 </script>
 
 <template>
   <div class="h-full flex-1 min-h-0 flex flex-col bg-white dark:bg-zinc-900/50 relative select-none rounded-t-none rounded-b-xl overflow-hidden">
-
     <!-- Toolbar -->
-    <div class="px-6 py-3 border-b border-zinc-200/80 dark:border-white/5 flex items-center justify-between bg-zinc-50/80 dark:bg-[#101115]/80 shrink-0 gap-4">
-      <button @click="refreshBackups" class="px-3.5 py-1.5 bg-white dark:bg-[#1f2128] border border-zinc-200/80 dark:border-white/5 hover:bg-zinc-50 dark:hover:bg-[#252830] text-zinc-700 dark:text-zinc-200 rounded-[8px] text-[11px] font-medium transition-all flex items-center gap-1.5 shadow-sm active:scale-[0.98] shrink-0" :disabled="loading">
-        <svg class="w-3.5 h-3.5" :class="{'animate-spin': loading}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
-        {{ $t('rollback.refresh') || 'Refresh' }}
-      </button>
+    <div class="px-4 py-3 border-b border-zinc-200/80 dark:border-white/5 flex flex-wrap items-center justify-between bg-zinc-50/80 dark:bg-[#101115]/80 shrink-0 gap-2">
+      <div class="flex items-center gap-2">
+        <button @click="refreshBackups(false)" class="px-3 py-1.5 bg-white dark:bg-[#1f2128] border border-zinc-200/80 dark:border-white/5 hover:bg-zinc-50 dark:hover:bg-[#252830] text-zinc-700 dark:text-zinc-200 rounded-[8px] text-[11px] font-medium transition-all flex items-center gap-1.5 shadow-sm active:scale-[0.98] shrink-0" :disabled="isBusy">
+          <svg class="w-3.5 h-3.5" :class="{'animate-spin': loading}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
+          {{ $t('rollback.refresh') || 'Refresh' }}
+        </button>
+
+        <div v-if="packageBackups.length > 0" class="inline-flex bg-zinc-200/60 dark:bg-[#0a0b0d] p-0.5 rounded-lg border border-black/5 dark:border-white/5">
+          <button
+            @click="setViewMode('package')"
+            :disabled="rollingBack"
+            class="px-2 py-1 text-[10.5px] font-medium rounded-md transition-all"
+            :class="viewMode === 'package' ? 'bg-white dark:bg-[#1f2128] text-zinc-900 dark:text-white shadow-sm' : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'"
+          >
+            {{ $t('rollback.view_by_package') }} ({{ packageBackups.length }})
+          </button>
+          <button
+            @click="setViewMode('session')"
+            :disabled="rollingBack"
+            class="px-2 py-1 text-[10.5px] font-medium rounded-md transition-all"
+            :class="viewMode === 'session' ? 'bg-white dark:bg-[#1f2128] text-zinc-900 dark:text-white shadow-sm' : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'"
+          >
+            {{ $t('rollback.view_by_session') }} ({{ backups.length }})
+          </button>
+        </div>
+      </div>
 
       <!-- Backup volume info -->
       <div v-if="settings.last_folder && backupCount > 0" class="flex items-center gap-1.5 text-xs text-zinc-500 select-none">
         <svg class="w-3.5 h-3.5 text-zinc-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4"/></svg>
-        <span class="font-semibold">{{ $t('rollback.backup_size_label') || 'Backup Volume:' }}</span>
         <span class="font-mono text-zinc-700 dark:text-zinc-300 font-bold px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-700/60 bg-zinc-100 dark:bg-zinc-800 shadow-sm leading-none">{{ backupSizeText }}</span>
       </div>
     </div>
 
-    <!-- Backup List -->
-    <div class="flex-1 overflow-y-auto p-4 min-h-0 bg-transparent">
-      <div v-if="loading" class="text-center text-zinc-400 py-10 animate-pulse text-sm font-medium">{{ $t('rollback.scanning') || 'Scanning file histories...' }}</div>
+    <!-- Search Bar (when list is large) -->
+    <div v-if="showSearch" class="px-4 py-2 border-b border-zinc-200/70 dark:border-white/5 bg-zinc-50/40 dark:bg-[#0d0e13]/70 shrink-0">
+      <div class="relative flex items-center">
+        <svg class="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+        </svg>
+        <input
+          v-model="searchQuery"
+          type="text"
+          :placeholder="$t('rollback.search_placeholder')"
+          class="w-full pl-8 pr-7 py-1.5 text-[11px] rounded-lg bg-white dark:bg-[#14161d] border border-zinc-200/80 dark:border-white/10 text-zinc-800 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:border-sky-400"
+        />
+        <button
+          v-if="searchQuery"
+          @click="searchQuery = ''"
+          class="absolute right-2 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
+          :aria-label="$t('common.cancel')"
+        >
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Backup List (keep mounted across refreshes to preserve scroll & avoid flicker) -->
+    <div class="flex-1 overflow-y-auto p-4 min-h-0 bg-transparent transition-opacity duration-150" :class="{ 'opacity-65 pointer-events-none': loading && backups.length > 0 }">
+      <div v-if="loading && backups.length === 0" class="text-center text-zinc-400 py-10 animate-pulse text-sm font-medium">{{ $t('rollback.scanning') || 'Scanning file histories...' }}</div>
 
       <div v-else-if="backups.length === 0" class="flex flex-col items-center justify-center h-full text-zinc-400">
         <svg class="w-12 h-12 mb-4 opacity-20" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"></path></svg>
         <span class="font-medium text-xs">{{ $t('rollback.no_backups') || 'No backup files (.BAK) found in target folder' }}</span>
       </div>
 
-      <div v-else class="space-y-4">
-        <div v-for="(group, idx) in backups" :key="group.group_key" class="bg-white/60 dark:bg-[#101115]/50 rounded-[10px] border shadow-sm overflow-hidden transition-all duration-200" :class="pendingRollback === group.group_key ? 'border-amber-400/80 dark:border-amber-500/50 ring-1 ring-amber-400/20' : 'border-zinc-200/80 dark:border-white/5'">
-          <div class="p-4 flex flex-col gap-3">
-            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2.5 border-b border-zinc-100 dark:border-zinc-800/60">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="font-mono text-[10px] font-bold text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-950/40 px-2 py-0.5 rounded border border-sky-200/50 dark:border-sky-500/20 shadow-sm leading-relaxed">
-                  {{ formatGroupKey(group.group_key) }}
-                </span>
-                <span class="text-[9px] font-bold px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 border border-zinc-200 dark:border-zinc-700/60 leading-none select-none">
-                  {{ $t('rollback.file_count', { n: group.files.length }) || `${group.files.length} files` }}
-                </span>
-                <span v-if="idx === 0" class="px-1.5 py-0.5 bg-emerald-150 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 text-[9px] font-black rounded uppercase tracking-wider leading-none select-none border border-emerald-200/40 dark:border-emerald-500/10">
-                  {{ $t('rollback.latest_state') || 'Latest' }}
-                </span>
-              </div>
-
-              <div class="flex items-center gap-2 justify-end shrink-0 select-none">
-                <div v-if="pendingRollback === group.group_key" class="flex gap-2">
-                  <button @click="executeRollback(group.group_key)" class="px-3 py-1.5 bg-rose-600 text-white rounded-[8px] text-[11px] font-medium transition-all shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_1px_2px_rgba(0,0,0,0.1)] active:scale-[0.98] hover:bg-rose-500">
-                    {{ $t('rollback.confirm_restore') || 'Confirm' }}
-                  </button>
-                  <button @click="pendingRollback = null" class="px-3 py-1.5 bg-white dark:bg-[#1f2128] border border-zinc-200/80 dark:border-white/5 hover:bg-zinc-50 dark:hover:bg-[#252830] text-zinc-700 dark:text-zinc-200 rounded-[8px] text-[11px] font-medium transition-all active:scale-[0.98] shadow-sm">
-                    {{ $t('common.cancel') || 'Cancel' }}
-                  </button>
-                </div>
-                <button v-else @click="pendingRollback = group.group_key" class="px-3 py-1.5 bg-white dark:bg-[#1f2128] border border-zinc-200/80 dark:border-white/5 hover:bg-sky-50 dark:hover:bg-sky-500/10 hover:text-sky-600 dark:hover:text-sky-400 hover:border-sky-200 dark:hover:border-sky-500/30 text-zinc-700 dark:text-zinc-200 rounded-[8px] text-[11px] font-medium transition-all shadow-sm active:scale-[0.98] flex items-center gap-1">
-                  <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12.066 11.2a1 1 0 000 1.6l5.334 4A1 1 0 0019 16V8a1 1 0 00-1.6-.8l-5.334 4z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4.066 11.2a1 1 0 000 1.6l5.334 4A1 1 0 0011 16V8a1 1 0 00-1.6-.8l-5.334 4z"></path></svg>
-                  {{ $t('rollback.restore') || 'Restore' }}
-                </button>
-              </div>
-            </div>
-
-            <!-- Files List -->
-            <div class="bg-zinc-50 dark:bg-[#08090a] rounded-[8px] p-3 border border-zinc-200/60 dark:border-white/5 shadow-inner max-h-[150px] overflow-y-auto space-y-2.5">
-              <div v-for="[dir, files] in groupFilesByDir(group.files, settings.last_folder || '')" :key="dir" class="text-[10.5px] font-mono leading-normal flex flex-col">
-                <span class="text-sky-600 dark:text-sky-400 font-bold flex items-center gap-1 select-all break-all mb-0.5">
-                  <svg class="w-3 h-3 shrink-0 text-sky-500/80" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"></path></svg>
-                  {{ dir }}/
-                </span>
-                <span class="text-zinc-500 dark:text-zinc-400 break-all pl-4 select-text leading-relaxed">
-                  {{ files.join(', ') }}
-                </span>
-              </div>
-            </div>
-
-            <!-- Revert Warning Indicator -->
-            <div v-if="pendingRollback === group.group_key" class="mt-0.5 bg-amber-500/5 dark:bg-amber-500/5 text-amber-600 dark:text-amber-400 text-[11px] p-2.5 rounded-lg border border-amber-500/20 dark:border-amber-500/10 flex items-start gap-2 animate-in slide-in-from-top-1 duration-200">
-              <svg class="w-4 h-4 shrink-0 mt-0.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>
-              <div class="font-bold leading-relaxed flex-1">
-                {{ $t('rollback.warn_restore') || 'Will restore files to this state.' }}
-                <span v-if="idx > 0" class="block mt-0.5 text-[9px] text-amber-500/90 dark:text-amber-400/80 font-medium">
-                  {{ $t('rollback.warn_clean_newer', { n: idx }) || `(+${idx} newer backups will be cleaned)` }}
-                </span>
-              </div>
-            </div>
-          </div>
+      <template v-else-if="viewMode === 'package' && packageBackups.length > 0">
+        <div v-if="filteredPackageBackups.length === 0" class="text-center text-zinc-400 py-10 text-xs">
+          {{ $t('rollback.no_search_match') }}
         </div>
-      </div>
+        <RollbackPackageList
+          v-else
+          :packages="filteredPackageBackups"
+          :selected-groups="selectedPackageGroup"
+          :pending-package-root="pendingPackageRollback"
+          :busy="isBusy"
+          @select-group="selectPackageGroup"
+          @request-rollback="pendingPackageRollback = $event"
+          @confirm-rollback="executePackageRollback"
+        />
+      </template>
+
+      <template v-else>
+        <div v-if="filteredBackups.length === 0" class="text-center text-zinc-400 py-10 text-xs">
+          {{ $t('rollback.no_search_match') }}
+        </div>
+        <RollbackSessionList
+          v-else
+          :groups="filteredBackups"
+          :base-folder="settings.last_folder || ''"
+          :pending-group-key="pendingRollback"
+          :busy="isBusy"
+          @request-rollback="pendingRollback = $event"
+          @confirm-rollback="executeRollback"
+        />
+      </template>
     </div>
 
-    <!-- Advanced / Destructive Operations (collapsed by default) -->
-    <div class="shrink-0 border-t border-zinc-200 dark:border-zinc-800 rounded-b-xl">
-      <!-- Toggle Header -->
-      <button
-        @click="showAdvanced = !showAdvanced"
-        class="w-full px-6 py-2.5 flex items-center gap-2 text-xs text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors select-none"
-      >
-        <svg class="w-3 h-3 transition-transform duration-200" :class="showAdvanced ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"/></svg>
-        <span class="font-semibold">{{ $t('rollback.advanced') || 'Advanced' }}</span>
-        <span class="ml-auto font-normal opacity-60 text-[10px]">{{ $t('rollback.advanced_hint') || 'Destructive operations' }}</span>
-      </button>
-
-      <!-- Advanced Panel -->
-      <div v-if="showAdvanced" class="px-6 pb-5 pt-3 bg-zinc-50/60 dark:bg-zinc-950/40 space-y-3 animate-in slide-in-from-bottom-1 duration-150 rounded-b-xl">
-
-        <!-- Restore to Oldest -->
-        <div class="flex items-start gap-3 p-3 rounded-lg border border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/60">
-          <div class="flex-1 min-w-0">
-            <p class="text-xs font-bold text-zinc-700 dark:text-zinc-200">{{ $t('rollback.restore_all') || 'Restore to Oldest Backup' }}</p>
-            <p class="text-[10px] text-zinc-400 mt-0.5 leading-relaxed">{{ $t('rollback.restore_all_desc') || 'Reverts all files to the oldest recorded state and removes all intermediate backups.' }}</p>
-          </div>
-          <div v-if="backups.length > 0">
-            <div v-if="pendingRollback === '__RESTORE_ALL__'" class="flex flex-col items-end gap-1.5">
-              <span class="text-[10px] text-rose-500 font-bold">{{ $t('rollback.warn_delete_all', { n: backups.length }) || `All ${backups.length} backups will be removed` }}</span>
-              <div class="flex gap-1.5">
-                <button @click="executeRollback('__RESTORE_ALL__')" class="px-3 py-1 bg-rose-500 hover:bg-rose-600 text-white rounded-md text-[10px] font-bold transition-all shadow-sm active:scale-95">
-                  {{ $t('common.confirm') || 'Confirm' }}
-                </button>
-                <button @click="pendingRollback = null" class="px-3 py-1 bg-zinc-200 dark:bg-zinc-700 hover:bg-zinc-300 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-300 rounded-md text-[10px] font-bold transition-all active:scale-95">
-                  {{ $t('common.cancel') || 'Cancel' }}
-                </button>
-              </div>
-            </div>
-            <button v-else @click="pendingRollback = '__RESTORE_ALL__'" class="px-3 py-1.5 text-[11px] font-bold text-amber-600 dark:text-amber-400 border border-amber-400/40 rounded-lg hover:bg-amber-500/10 transition-colors active:scale-95">
-              {{ $t('rollback.restore_all_action') || 'Restore...' }}
-            </button>
-          </div>
-          <span v-else class="text-[10px] text-zinc-400 italic self-center">{{ $t('rollback.no_backups_short') || 'No backups' }}</span>
-        </div>
-
-        <!-- Delete All Backups -->
-        <div class="flex items-start gap-3 p-3 rounded-lg border border-rose-200/50 dark:border-rose-900/40 bg-rose-50/40 dark:bg-rose-950/10">
-          <div class="flex-1 min-w-0">
-            <p class="text-xs font-bold text-zinc-700 dark:text-zinc-200">{{ $t('rollback.clean_backups') || 'Delete All Backup Files' }}</p>
-            <p class="text-[10px] text-zinc-400 mt-0.5 leading-relaxed">{{ $t('rollback.clean_backups_desc') || 'Permanently removes all .BAK files from the target folder. This cannot be undone.' }}</p>
-          </div>
-          <div v-if="backupCount > 0">
-            <div v-if="showCleanConfirm" class="flex flex-col items-end gap-1.5 animate-in fade-in duration-150">
-              <span class="text-[10px] text-rose-500 font-bold">{{ $t('rollback.warn_clean') || 'Type WIPE to confirm:' }}</span>
-              <div class="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  v-model="cleanConfirmInput"
-                  placeholder="WIPE"
-                  class="w-14 px-1.5 py-1 text-[10px] font-mono uppercase font-bold text-center border rounded-md bg-white dark:bg-zinc-900 border-zinc-300 dark:border-zinc-700 focus:outline-none focus:border-rose-500 transition-colors"
-                />
-                <button
-                  @click="executeCleanBackups"
-                  :disabled="cleanLoading || cleanConfirmInput.toUpperCase() !== 'WIPE'"
-                  class="px-3 py-1 text-[10px] font-bold bg-rose-500 hover:bg-rose-600 disabled:bg-zinc-200 dark:disabled:bg-zinc-800 disabled:text-zinc-400 text-white rounded-md shadow-sm active:scale-95 transition-colors disabled:pointer-events-none"
-                >
-                  {{ $t('common.confirm') || 'Delete' }}
-                </button>
-                <button @click="showCleanConfirm = false" class="px-3 py-1 text-[10px] font-bold bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 rounded-md shadow-sm active:scale-95 transition-colors">
-                  {{ $t('common.cancel') || 'Cancel' }}
-                </button>
-              </div>
-            </div>
-            <button v-else @click="showCleanConfirm = true" class="px-3 py-1.5 text-[11px] font-bold text-rose-600 dark:text-rose-400 border border-rose-400/40 rounded-lg hover:bg-rose-500/10 transition-colors active:scale-95">
-              {{ $t('rollback.clean_action') || 'Delete...' }}
-            </button>
-          </div>
-          <span v-else class="text-[10px] text-zinc-400 italic self-center">{{ $t('rollback.no_backups_short') || 'No backups' }}</span>
-        </div>
-
-      </div>
-    </div>
-
+    <RollbackAdvancedPanel
+      :backup-group-count="backups.length"
+      :backup-file-count="backupCount"
+      :pending-restore-all="pendingRollback === '__RESTORE_ALL__'"
+      :clean-loading="cleanLoading"
+      @request-restore-all="pendingRollback = '__RESTORE_ALL__'"
+      @cancel-restore-all="pendingRollback = null"
+      @confirm-restore-all="executeRollback('__RESTORE_ALL__')"
+      @confirm-clean="executeCleanBackups"
+    />
   </div>
 </template>

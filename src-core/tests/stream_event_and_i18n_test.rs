@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use wuwa_mod_core::{
     ModFixer,
+    domain::options::FixerOptions,
     events::{FnEventSink, PipelineEvent, event_channel},
     localization::get_text_with_fallback,
 };
@@ -39,8 +40,8 @@ fn test_i18n_shared_dictionary_and_fallbacks() {
 
 #[tokio::test]
 async fn test_pipeline_stream_events_lifecycle() {
-    wuwa_mod_core::config_loader::init_config().await;
-    let global_config = wuwa_mod_core::config_loader::config();
+    wuwa_mod_core::config::init_config().await;
+    let global_config = wuwa_mod_core::config::config();
 
     // Create a temporary directory with a test mod ini
     let temp_dir = std::env::temp_dir().join(format!(
@@ -58,13 +59,9 @@ async fn test_pipeline_stream_events_lifecycle() {
     let (sink, rx) = event_channel(128);
     let cancel_flag = Arc::new(AtomicBool::new(false));
 
-    let fixer = ModFixer::with_event_sink(
+    let fixer = ModFixer::from_options(
         global_config.characters_ref(),
-        false,
-        false,
-        false,
-        false,
-        0,
+        FixerOptions::default(),
         sink,
         cancel_flag,
     );
@@ -117,8 +114,8 @@ async fn test_pipeline_stream_events_lifecycle() {
 
 #[tokio::test]
 async fn test_pipeline_stream_events_cancelled() {
-    wuwa_mod_core::config_loader::init_config().await;
-    let global_config = wuwa_mod_core::config_loader::config();
+    wuwa_mod_core::config::init_config().await;
+    let global_config = wuwa_mod_core::config::config();
 
     let temp_dir = std::env::temp_dir().join(format!(
         "wwmi_event_cancel_test_{}",
@@ -139,13 +136,9 @@ async fn test_pipeline_stream_events_cancelled() {
 
     let cancel_flag = Arc::new(AtomicBool::new(true)); // Pre-cancelled
 
-    let fixer = ModFixer::with_event_sink(
+    let fixer = ModFixer::from_options(
         global_config.characters_ref(),
-        false,
-        false,
-        false,
-        false,
-        0,
+        FixerOptions::default(),
         sink,
         cancel_flag,
     );
@@ -173,8 +166,8 @@ async fn test_pipeline_stream_events_cancelled() {
 
 #[tokio::test]
 async fn test_pipeline_concurrent_stream_monotonicity() {
-    wuwa_mod_core::config_loader::init_config().await;
-    let global_config = wuwa_mod_core::config_loader::config();
+    wuwa_mod_core::config::init_config().await;
+    let global_config = wuwa_mod_core::config::config();
 
     let temp_dir = std::env::temp_dir().join(format!(
         "wwmi_concurrent_test_{}",
@@ -202,13 +195,9 @@ async fn test_pipeline_concurrent_stream_monotonicity() {
     }));
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let fixer = ModFixer::with_event_sink(
+    let fixer = ModFixer::from_options(
         global_config.characters_ref(),
-        false,
-        false,
-        false,
-        false,
-        0,
+        FixerOptions::default(),
         sink,
         cancel_flag,
     );
@@ -246,8 +235,8 @@ async fn test_pipeline_concurrent_stream_monotonicity() {
 
 #[tokio::test]
 async fn test_pipeline_stream_events_character_reporting() {
-    wuwa_mod_core::config_loader::init_config().await;
-    let global_config = wuwa_mod_core::config_loader::config();
+    wuwa_mod_core::config::init_config().await;
+    let global_config = wuwa_mod_core::config::config();
 
     let temp_dir = std::env::temp_dir().join(format!(
         "wwmi_char_report_test_{}",
@@ -283,13 +272,9 @@ async fn test_pipeline_stream_events_character_reporting() {
     }));
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let fixer = ModFixer::with_event_sink(
+    let fixer = ModFixer::from_options(
         global_config.characters_ref(),
-        false,
-        false,
-        false,
-        false,
-        0,
+        FixerOptions::default(),
         sink,
         cancel_flag,
     );

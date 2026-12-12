@@ -3,11 +3,11 @@
 use log::info;
 
 use crate::{
-    config_loader::{Replacement, ReplacementRule},
+    config::{Replacement, ReplacementRule},
     domain::pipeline::{PipelineFixer, PipelineStage},
     errors::FixerError,
     fixers::traits::FixerContext,
-    utils::ini_parser::parse_line,
+    infra::ini_syntax::parse_line,
 };
 
 pub struct RuleReplaceFixer;

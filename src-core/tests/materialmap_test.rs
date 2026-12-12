@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use wuwa_mod_core::{
-    config_loader::{CharacterConfig, MaterialmapAdaptRule, TextureMeta, TextureNode},
-    domain::{context::ModContext, pipeline::PipelineFixer},
+    config::{CharacterConfig, MaterialmapAdaptRule, TextureMeta, TextureNode},
+    domain::{context::ModContext, options::FixerOptions, pipeline::PipelineFixer},
     fixers::{materialmap::MaterialmapFixer, traits::FixerContext},
 };
 
@@ -55,9 +55,10 @@ endif
                 id: vec![4],
                 type_: "L".to_string(),
                 slot: None,
+                ..Default::default()
             }),
             replace: vec!["372bd73a".to_string()],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
 
@@ -76,15 +77,12 @@ endif
     let mut original_hashes = HashSet::new();
     original_hashes.insert("372bd73a".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    std::fs::write(&ini_path, ini_content).unwrap();
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        false,
+        FixerOptions::new(false, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverFemale");
@@ -161,9 +159,10 @@ this = ResourceTexture11
                 id: vec![4],
                 type_: "L".to_string(),
                 slot: None,
+                ..Default::default()
             }),
             replace: vec!["372bd73a".to_string()],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
 
@@ -182,15 +181,12 @@ this = ResourceTexture11
     let mut original_hashes = HashSet::new();
     original_hashes.insert("372bd73a".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    std::fs::write(&ini_path, ini_content).unwrap();
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        false,
+        FixerOptions::new(false, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverFemale");
@@ -251,9 +247,10 @@ this = ResourceTexture11
                 id: vec![4],
                 type_: "L".to_string(),
                 slot: None,
+                ..Default::default()
             }),
             replace: vec!["372bd73a".to_string()],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
 
@@ -272,15 +269,12 @@ this = ResourceTexture11
     let mut original_hashes = HashSet::new();
     original_hashes.insert("372bd73a".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    std::fs::write(&ini_path, ini_content).unwrap();
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        false,
+        FixerOptions::new(false, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverFemale");
@@ -334,9 +328,9 @@ filename = Textures/C4M.dds
                 id: vec![4],
                 type_: "L".to_string(),
                 slot: None,
+                ..Default::default()
             }),
-            replace: vec![],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
 
@@ -356,15 +350,12 @@ filename = Textures/C4M.dds
     original_hashes.insert("081efd79".to_string());
     original_hashes.insert("e40b43c4".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    std::fs::write(&ini_path, ini_content).unwrap();
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes.clone(),
-        true,
-        false,
-        false,
-        0,
-        false,
+        FixerOptions::new(false, true, false, false, 0),
     );
 
     let fixer = MaterialmapFixer;
@@ -428,9 +419,9 @@ filename = Textures/Uniform_ID.dds
                 id: vec![2],
                 type_: "L".to_string(),
                 slot: None,
+                ..Default::default()
             }),
-            replace: vec![],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
 
@@ -449,15 +440,12 @@ filename = Textures/Uniform_ID.dds
     let mut original_hashes = HashSet::new();
     original_hashes.insert("5422dac8".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    std::fs::write(&ini_path, ini_content).unwrap();
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        false,
+        FixerOptions::new(false, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverMale");
@@ -509,9 +497,9 @@ this = ResourceTextureBodyLight
                 id: vec![3],
                 type_: "L".to_string(),
                 slot: None,
+                ..Default::default()
             }),
-            replace: vec![],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
 
@@ -531,15 +519,12 @@ this = ResourceTextureBodyLight
     let mut original_hashes = HashSet::new();
     original_hashes.insert("8dee74d3".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    std::fs::write(&ini_path, ini_content).unwrap();
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        false,
+        FixerOptions::new(false, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverFemale");
@@ -555,6 +540,8 @@ this = ResourceTextureBodyLight
     assert!(filename.ends_with("_c3_r8.png"));
 
     let generated_file = temp_dir.join(&filename);
+    assert!(!generated_file.exists(), "must stay staged until commit");
+    assert!(mod_ctx.commit().unwrap());
     assert!(generated_file.exists());
 
     let _ = std::fs::remove_dir_all(&temp_dir);

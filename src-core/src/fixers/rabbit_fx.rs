@@ -1,13 +1,22 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::LazyLock};
 
 use log::info;
+use regex::Regex;
 
 use crate::{
-    domain::pipeline::{PipelineFixer, PipelineStage},
+    domain::{
+        asset_inventory::normalize_resource_ref,
+        pipeline::{PipelineFixer, PipelineStage},
+    },
     errors::FixerError,
     fixers::traits::FixerContext,
-    utils::regex_patterns::*,
 };
+
+static RE_T17: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?im)^(\s*)ps-t17\s*=\s*(?:ref\s+)?(Resource\S*)"#).unwrap());
+
+static RE_T18: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?im)^(\s*)ps-t18\s*=\s*(?:ref\s+)?(Resource\S*)"#).unwrap());
 
 pub struct RabbitFxFixer;
 
@@ -30,7 +39,7 @@ impl PipelineFixer for RabbitFxFixer {
     }
 
     fn run(&self, ctx: &mut FixerContext) -> Result<bool, FixerError> {
-        if !ctx.mod_ctx.enable_stable_texture {
+        if !ctx.options().enable_stable_texture {
             return Ok(false);
         }
         let mut modified = false;
@@ -121,9 +130,7 @@ impl RabbitFxFixer {
         cf.strip_outer_object_detected();
         cf.transform_resource_bindings(|key, val| {
             if key.eq_ignore_ascii_case("this") {
-                let clean = val.trim().replace('"', "");
-                let res_name = clean.strip_prefix("ref ").unwrap_or(&clean).trim();
-                Some(format!("ref {}", res_name))
+                normalize_resource_ref(val).map(|(_, res_name)| format!("ref {}", res_name))
             } else {
                 None
             }

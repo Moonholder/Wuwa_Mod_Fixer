@@ -1,11 +1,32 @@
 // src-core/src/domain/sections/component.rs
 
+use std::{collections::HashSet, sync::LazyLock};
+
+use regex::Regex;
+
 use crate::{
-    domain::cst::IniCstSection,
-    utils::regex_patterns::{
-        RE_HANDLING_SKIP, RE_MATCH_COUNT_LINE, RE_MATCH_FIRST_LINE, RE_RUN_CMD, RE_VG_COUNT, RE_VG_OFFSET,
-    },
+    domain::{control_flow::ControlFlowBlock, cst::IniCstSection, scope_tree::ScopeTree},
+    infra::ini_syntax::parse_line_ref,
 };
+
+static RE_MATCH_FIRST_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*match_first_index\s*=\s*(\d+)").unwrap());
+
+static RE_MATCH_COUNT_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*match_index_count\s*=\s*(\d+)").unwrap());
+
+static RE_VG_OFFSET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*.*vg_offset\s*=\s*\d+").unwrap());
+
+static RE_VG_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*.*vg_count\s*=\s*\d+").unwrap());
+
+static RE_RUN_CMD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*run\s*=\s*Commandlist\\RabbitFX\\SetTextures").unwrap());
+
+static RE_HANDLING_SKIP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*handling\s*=\s*skip").unwrap());
+
+pub(crate) fn is_handling_skip_line(line: &str) -> bool {
+    RE_HANDLING_SKIP.is_match(line)
+}
 
 pub struct ComponentSectionView<'a> {
     pub section: &'a mut IniCstSection,
@@ -153,7 +174,17 @@ impl<'a> ComponentSectionView<'a> {
 
     /// Ensures runtime object detection flag is declared in component section.
     pub fn ensure_object_detected_flag(&mut self) -> bool {
-        if !self.section.has_key("$object_detected") {
+        self.ensure_flag_assignment("$object_detected")
+    }
+
+    /// Ensures `$active = 1` flag is declared in component section.
+    pub fn ensure_active_flag(&mut self) -> bool {
+        self.ensure_flag_assignment("$active")
+    }
+
+    /// Ensures `<var_name> = 1` is declared in component section when missing.
+    pub fn ensure_flag_assignment(&mut self, var_name: &str) -> bool {
+        if !self.section.has_key(var_name) {
             let mut insert_idx = self.section.lines.len();
             for (i, line) in self.section.lines.iter().enumerate() {
                 if line.contains("match_index_count") || line.contains("drawindexed") {
@@ -173,9 +204,590 @@ impl<'a> ComponentSectionView<'a> {
             };
             self.section
                 .lines
-                .insert(insert_idx, format!("{}$object_detected = 1", indent));
+                .insert(insert_idx, format!("{}{} = 1", indent, var_name));
             return true;
         }
         false
+    }
+
+    fn line_indent(line: &str) -> String {
+        line.chars()
+            .take_while(|c| c.is_whitespace() && *c != '\r' && *c != '\n')
+            .collect()
+    }
+
+    fn is_post_run_key(key: &str) -> bool {
+        let mut parts = key.split_whitespace();
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(p), Some(r), None) if p.eq_ignore_ascii_case("post") && r.eq_ignore_ascii_case("run")
+        )
+    }
+
+    /// Returns true if the component has an active `run = <target>` statement.
+    pub fn has_run_target(&self, target: &str) -> bool {
+        self.count_run_target(target) > 0
+    }
+
+    /// Counts active `run = <target>` statements in the component.
+    pub fn count_run_target(&self, target: &str) -> usize {
+        self.section
+            .lines
+            .iter()
+            .filter(|line| {
+                let (k, v, _) = parse_line_ref(line);
+                matches!((k, v), (Some(key), Some(val))
+                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(target))
+            })
+            .count()
+    }
+
+    /// Removes all active `run = <target>` statements from the component.
+    pub fn remove_run_target(&mut self, target: &str) -> bool {
+        let before = self.section.lines.len();
+        self.section.lines.retain(|line| {
+            let (k, v, _) = parse_line_ref(line);
+            !matches!((k, v), (Some(key), Some(val))
+                if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(target))
+        });
+        self.section.lines.len() != before
+    }
+
+    /// Returns true if the component contains an active `drawindexed = ...` call.
+    pub fn has_active_drawindexed(&self) -> bool {
+        self.section.lines.iter().any(|line| {
+            let (k, _, _) = parse_line_ref(line);
+            k.is_some_and(|key| key.eq_ignore_ascii_case("drawindexed"))
+        })
+    }
+
+    /// Returns true if the component already contains a `ps-t[<filter_name>]` binding.
+    pub fn has_filter_binding(&self, filter_name: &str) -> bool {
+        let target_key = format!("ps-t[{}]", filter_name);
+        self.section.lines.iter().any(|line| {
+            let (k, _, _) = parse_line_ref(line);
+            k.is_some_and(|key| key.eq_ignore_ascii_case(&target_key))
+        })
+    }
+
+    /// Returns true if the component already contains a contiguous line slice matching `block` modulo indentation.
+    pub fn contains_normalized_block(&self, block: &ControlFlowBlock) -> bool {
+        let needle = block.normalized_trimmed_lines();
+        if needle.is_empty() {
+            return false;
+        }
+        let haystack: Vec<&str> = self
+            .section
+            .lines
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        haystack
+            .windows(needle.len())
+            .any(|win| win.iter().zip(needle.iter()).all(|(a, b)| *a == b))
+    }
+
+    /// Returns true if the component contains any `ps-t[...]` dhash filter binding.
+    pub fn has_any_filter_binding(&self) -> bool {
+        self.section.has_any_filter_binding()
+    }
+
+    fn find_dhash_injection_anchor(&self) -> (usize, String) {
+        let skip_idx = self.find_handling_skip_index();
+        let find_run = |target: &str| -> Option<usize> {
+            self.section.lines.iter().enumerate().position(|(idx, line)| {
+                if skip_idx.is_some_and(|s| idx <= s) {
+                    return false;
+                }
+                let (k, v, _) = parse_line_ref(line);
+                matches!((k, v), (Some(key), Some(val))
+                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(target))
+            })
+        };
+
+        // Insert Pattern A and relocated bindings after shared-resource/trigger/RabbitFX setup
+        // (strictly after `handling = skip` when present) and right before drawindexed so
+        // SnapshotInitialTextures and RabbitFX\SetTextures observe unmutated ps-t slots.
+        if let Some(idx) = find_run("CommandListOverrideSharedResources") {
+            let indent = Self::line_indent(&self.section.lines[idx]);
+            return (idx + 1, indent);
+        }
+        if let Some(idx) = find_run("CommandListTriggerResourceOverrides") {
+            let indent = Self::line_indent(&self.section.lines[idx]);
+            return (idx + 1, indent);
+        }
+        if let Some(idx) = find_run("Commandlist\\RabbitFX\\SetTextures") {
+            let indent = Self::line_indent(&self.section.lines[idx]);
+            return (idx + 1, indent);
+        }
+        if let Some(idx) = self.section.lines.iter().enumerate().position(|(idx, line)| {
+            if skip_idx.is_some_and(|s| idx <= s) {
+                return false;
+            }
+            let (k, _, _) = parse_line_ref(line);
+            k.is_some_and(|key| key.eq_ignore_ascii_case("drawindexed"))
+        }) {
+            let indent = Self::line_indent(&self.section.lines[idx]);
+            let insert_idx = if idx > 0
+                && self.section.lines[idx - 1]
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("; draw")
+            {
+                idx - 1
+            } else {
+                idx
+            };
+            return (insert_idx, indent);
+        }
+
+        let min_idx = skip_idx.map(|s| s + 1).unwrap_or(0);
+        let mut insert_idx = self.section.lines.len();
+        while insert_idx > min_idx {
+            let trimmed = self.section.lines[insert_idx - 1].trim();
+            if trimmed.is_empty() {
+                insert_idx -= 1;
+                continue;
+            }
+            let (k, v, _) = parse_line_ref(&self.section.lines[insert_idx - 1]);
+            let is_restore = matches!((k, v), (Some(key), Some(val))
+                if (key.eq_ignore_ascii_case("run") || Self::is_post_run_key(key))
+                    && val.trim().eq_ignore_ascii_case("RestoreInitialTextures"));
+            if is_restore {
+                insert_idx -= 1;
+                continue;
+            }
+            break;
+        }
+        let indent = self
+            .section
+            .lines
+            .iter()
+            .rev()
+            .find_map(|l| parse_line_ref(l).0.map(|_| Self::line_indent(l)))
+            .unwrap_or_default();
+        (insert_idx, indent)
+    }
+
+    /// Injects converted `ps-t[Filter*] = ref ...` control flow blocks in order.
+    pub fn inject_dhash_blocks(&mut self, blocks: &[ControlFlowBlock]) -> bool {
+        if blocks.is_empty() {
+            return false;
+        }
+        let (insert_idx, base_indent) = self.find_dhash_injection_anchor();
+        let mut rendered = Vec::new();
+        for block in blocks {
+            rendered.extend(block.to_lines_with_base_indent(&base_indent));
+        }
+        if rendered.is_empty() {
+            return false;
+        }
+        self.section.lines.splice(insert_idx..insert_idx, rendered);
+        true
+    }
+
+    fn is_direct_ps_slot_key(key: &str) -> bool {
+        let low = key.trim().to_ascii_lowercase();
+        low.strip_prefix("ps-t")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+    }
+
+    fn is_override_action_line(line: &str) -> bool {
+        let (k, v, _) = parse_line_ref(line);
+        k.is_some_and(|key| {
+            let low = key.to_ascii_lowercase();
+            (low.starts_with("ps-t[") && low.ends_with(']'))
+                || Self::is_direct_ps_slot_key(&low)
+                || low.starts_with("resource\\rabbitfx\\")
+                || (low == "run"
+                    && v.is_some_and(|val| {
+                        let vlow = val.trim().to_ascii_lowercase();
+                        vlow == "commandlist\\rabbitfx\\settextures"
+                            || vlow == "commandlist\\rabbitfx\\run"
+                            || vlow == "commandlisttriggerresourceoverrides"
+                            || vlow == "commandlistoverridesharedresources"
+                    }))
+        })
+    }
+
+    /// Returns index of earliest statement that mutates textures or triggers texture overrides.
+    pub fn first_override_action_index(&self) -> Option<usize> {
+        self.section
+            .lines
+            .iter()
+            .position(|line| Self::is_override_action_line(line))
+    }
+
+    fn first_blocking_override_action_index(&self) -> Option<usize> {
+        if let Some(skip_idx) = self.find_handling_skip_index() {
+            let has_pre_skip_blocking = self.section.lines[..skip_idx].iter().any(|line| {
+                !Self::is_direct_ps_slot_null_unbind(line)
+                    && !Self::is_rabbitfx_line(line)
+                    && Self::is_override_action_line(line)
+            });
+            if !has_pre_skip_blocking {
+                return self
+                    .section
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .skip(skip_idx + 1)
+                    .find(|(_, line)| Self::is_override_action_line(line))
+                    .map(|(idx, _)| idx);
+            }
+        }
+        self.first_override_action_index()
+    }
+
+    fn is_direct_ps_slot_null_unbind(line: &str) -> bool {
+        let (Some(k), Some(v), _) = parse_line_ref(line) else {
+            return false;
+        };
+        if !Self::is_direct_ps_slot_key(k) {
+            return false;
+        }
+        let vlow = v.trim().to_ascii_lowercase();
+        vlow == "null" || vlow == "none"
+    }
+
+    fn is_section_metadata_key(key: &str) -> bool {
+        key.eq_ignore_ascii_case("hash")
+            || key.eq_ignore_ascii_case("match_first_index")
+            || key.eq_ignore_ascii_case("match_index_count")
+            || key.eq_ignore_ascii_case("match_priority")
+            || key.eq_ignore_ascii_case("match_vertex_count")
+            || key.eq_ignore_ascii_case("match_type")
+            || key.eq_ignore_ascii_case("allow_duplicate_hash")
+    }
+
+    fn is_rabbitfx_line(line: &str) -> bool {
+        let (Some(k), v, _) = parse_line_ref(line) else {
+            return false;
+        };
+        let low = k.trim().to_ascii_lowercase();
+        low.starts_with("resource\\rabbitfx\\")
+            || (low == "run"
+                && v.is_some_and(|val| val.trim().to_ascii_lowercase().starts_with("commandlist\\rabbitfx\\")))
+    }
+
+    fn find_handling_skip_index(&self) -> Option<usize> {
+        self.section.lines.iter().position(|line| {
+            let (k, v, _) = parse_line_ref(line);
+            k.is_some_and(|key| key.eq_ignore_ascii_case("handling"))
+                && v.is_some_and(|val| val.trim().eq_ignore_ascii_case("skip"))
+        })
+    }
+
+    fn find_unconditional_snapshot_anchor(&self) -> (usize, String) {
+        // Prefer inserting right after `handling = skip` when no active `ps-t0..15` override
+        // precedes it (ignoring pre-guard `ps-tN = null` and RabbitFX lines that only touch
+        // RabbitFX private slots `ps-t50..65`), keeping `SnapshotInitialTextures` strictly
+        // paired with `CommandListCleanupSharedResources`.
+        if let Some(skip_idx) = self.find_handling_skip_index() {
+            let has_pre_skip_override = self.section.lines[..skip_idx].iter().any(|line| {
+                if Self::is_direct_ps_slot_null_unbind(line) || Self::is_rabbitfx_line(line) {
+                    return false;
+                }
+                let (k, v, _) = parse_line_ref(line);
+                k.is_some_and(|key| {
+                    let low = key.to_ascii_lowercase();
+                    (low.starts_with("ps-t[") && low.ends_with(']'))
+                        || Self::is_direct_ps_slot_key(&low)
+                        || (low == "run"
+                            && v.is_some_and(|val| {
+                                let vlow = val.trim().to_ascii_lowercase();
+                                vlow == "commandlisttriggerresourceoverrides"
+                                    || vlow == "commandlistoverridesharedresources"
+                            }))
+                })
+            });
+            if !has_pre_skip_override {
+                return (skip_idx + 1, Self::line_indent(&self.section.lines[skip_idx]));
+            }
+        }
+
+        let limit = self.first_override_action_index().unwrap_or(self.section.lines.len());
+
+        // Find outermost unclosed `if` header before `limit` so snapshots never land inside a branch.
+        let scope = ScopeTree::parse(&self.section.lines);
+        let open_ifs = scope.open_ifs_before(limit);
+        let search_limit = open_ifs.first().copied().unwrap_or(limit);
+
+        // Never place `run = SnapshotInitialTextures` before section match metadata (`hash`, `match_*`).
+        let meta_end = (0..search_limit)
+            .rev()
+            .find(|&i| {
+                let (k, _, _) = parse_line_ref(&self.section.lines[i]);
+                k.is_some_and(Self::is_section_metadata_key)
+            })
+            .map(|i| i + 1)
+            .unwrap_or(0);
+
+        let first_stmt = (meta_end..search_limit).find(|&i| {
+            let trimmed = self.section.lines[i].trim();
+            !trimmed.is_empty() && !trimmed.starts_with(';')
+        });
+        if let Some(idx) = first_stmt {
+            return (idx, Self::line_indent(&self.section.lines[idx]));
+        }
+        if let Some(&outer_if) = open_ifs.first() {
+            return (outer_if, Self::line_indent(&self.section.lines[outer_if]));
+        }
+        let indent = self
+            .section
+            .lines
+            .get(search_limit)
+            .map(|l| Self::line_indent(l))
+            .unwrap_or_default();
+        (search_limit, indent)
+    }
+
+    /// Ensures `run = SnapshotInitialTextures` executes strictly before any texture override,
+    /// RabbitFX call, or `CommandListTriggerResourceOverrides` within this component.
+    pub fn ensure_snapshot_before_overrides(&mut self) -> bool {
+        let first_snap = self.section.lines.iter().position(|line| {
+            let (k, v, _) = parse_line_ref(line);
+            matches!((k, v), (Some(key), Some(val))
+                if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case("SnapshotInitialTextures"))
+        });
+        let first_action = self.first_blocking_override_action_index();
+        let already_valid = match (first_snap, first_action) {
+            (Some(s), Some(a)) => s < a,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if already_valid {
+            return false;
+        }
+
+        // Remove misplaced later snapshots before re-inserting at the safe pre-override anchor.
+        self.section.lines.retain(|line| {
+            let (k, v, _) = parse_line_ref(line);
+            !matches!((k, v), (Some(key), Some(val))
+                if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case("SnapshotInitialTextures"))
+        });
+        let snap_pos = self.find_unconditional_snapshot_anchor();
+        self.section
+            .lines
+            .insert(snap_pos.0, format!("{}run = SnapshotInitialTextures", snap_pos.1));
+        true
+    }
+
+    fn normalize_top_level_post_restore(&mut self) -> bool {
+        let scope = ScopeTree::parse(&self.section.lines);
+        let mut has_top_level_post = false;
+        let mut needs_rewrite = false;
+
+        for (idx, line) in self.section.lines.iter().enumerate() {
+            let (k, v, _) = parse_line_ref(line);
+            if let (Some(key), Some(val)) = (k, v) {
+                if val.trim().eq_ignore_ascii_case("RestoreInitialTextures") {
+                    if Self::is_post_run_key(key) && scope.depth_at(idx) == 0 && !has_top_level_post {
+                        has_top_level_post = true;
+                    } else if key.eq_ignore_ascii_case("run") || Self::is_post_run_key(key) {
+                        needs_rewrite = true;
+                    }
+                }
+            }
+        }
+
+        if has_top_level_post && !needs_rewrite {
+            return false;
+        }
+
+        let mut modified = false;
+        let mut kept_top_post = false;
+        let mut idx = 0usize;
+        self.section.lines.retain(|line| {
+            let cur_idx = idx;
+            idx += 1;
+            let (k, v, _) = parse_line_ref(line);
+            if let (Some(key), Some(val)) = (k, v) {
+                if val.trim().eq_ignore_ascii_case("RestoreInitialTextures")
+                    && (key.eq_ignore_ascii_case("run") || Self::is_post_run_key(key))
+                {
+                    if Self::is_post_run_key(key) && scope.depth_at(cur_idx) == 0 && !kept_top_post {
+                        kept_top_post = true;
+                        return true;
+                    }
+                    modified = true;
+                    return false;
+                }
+            }
+            true
+        });
+
+        if !kept_top_post {
+            self.section
+                .push_key_value_tight("post run", "RestoreInitialTextures", "");
+            modified = true;
+        }
+        modified
+    }
+
+    /// Injects pre-override `SnapshotInitialTextures` and top-level `post run = RestoreInitialTextures`
+    /// when shared cleanup command lists are absent.
+    pub fn ensure_unmanaged_dhash_lifecycle(&mut self, needs_snapshot: bool, needs_restore: bool) -> bool {
+        if !needs_snapshot && !needs_restore {
+            return false;
+        }
+        let mut modified = false;
+
+        if needs_snapshot && self.ensure_snapshot_before_overrides() {
+            modified = true;
+        }
+
+        if needs_restore && self.normalize_top_level_post_restore() {
+            modified = true;
+        }
+
+        modified
+    }
+
+    fn is_texture_mutation_line(line: &str) -> bool {
+        let (k, v, _) = parse_line_ref(line);
+        k.is_some_and(|key| {
+            let low = key.to_ascii_lowercase();
+            (low.starts_with("ps-t[") && low.ends_with(']'))
+                || Self::is_direct_ps_slot_key(&low)
+                || low.starts_with("resource\\rabbitfx\\")
+                || (low == "run"
+                    && v.is_some_and(|val| val.trim().to_ascii_lowercase().starts_with("commandlist\\rabbitfx\\")))
+        })
+    }
+
+    fn assigned_var_name(line: &str) -> Option<String> {
+        let (Some(k), Some(_), _) = parse_line_ref(line) else {
+            return None;
+        };
+        let mut s = k.trim();
+        loop {
+            let low = s.to_ascii_lowercase();
+            if let Some(rest) = low.strip_prefix("post").filter(|r| r.starts_with(char::is_whitespace)) {
+                let offset = low.len() - rest.len();
+                s = s[offset..].trim_start();
+                continue;
+            }
+            if let Some(rest) = low.strip_prefix("local").filter(|r| r.starts_with(char::is_whitespace)) {
+                let offset = low.len() - rest.len();
+                s = s[offset..].trim_start();
+                continue;
+            }
+            break;
+        }
+        s.starts_with('$').then(|| s.to_ascii_lowercase())
+    }
+
+    /// Returns true when this component calls `run = CommandListTriggerResourceOverrides`
+    /// exactly once, strictly before any texture mutation, and at a control-flow depth that
+    /// dominates all `ps-t[Filter*]` bindings (and `CommandListCleanupSharedResources` if used).
+    pub fn has_single_pre_mutation_trigger(&self, calls_cleanup: bool) -> bool {
+        let mut trig_idx: Option<usize> = None;
+        let mut trig_count = 0usize;
+        for (idx, line) in self.section.lines.iter().enumerate() {
+            let (k, v, _) = parse_line_ref(line);
+            if matches!((k, v), (Some(key), Some(val))
+                if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case("CommandListTriggerResourceOverrides"))
+            {
+                trig_idx = Some(idx);
+                trig_count += 1;
+            }
+        }
+        let Some(trig_idx) = trig_idx else {
+            return false;
+        };
+        if trig_count != 1 {
+            return false;
+        }
+        let skip_before_trig = self.find_handling_skip_index().filter(|&skip_idx| skip_idx < trig_idx);
+        let has_blocking_pre_mutation = self.section.lines[..trig_idx].iter().enumerate().any(|(idx, l)| {
+            if !Self::is_texture_mutation_line(l) {
+                return false;
+            }
+            // Pre-guard `ps-tN = null` unbinds and RabbitFX lines (which only touch private
+            // `ps-t50..65` slots) placed before `handling = skip` do not mutate `ps-t0..15`
+            // and must not pull `SnapshotInitialTextures` outside the guarded draw/cleanup scope.
+            if skip_before_trig.is_some_and(|skip_idx| idx < skip_idx)
+                && (Self::is_direct_ps_slot_null_unbind(l) || Self::is_rabbitfx_line(l))
+            {
+                return false;
+            }
+            true
+        });
+        if has_blocking_pre_mutation {
+            return false;
+        }
+
+        let scope = ScopeTree::parse(&self.section.lines);
+        for (idx, line) in self.section.lines.iter().enumerate() {
+            let (k, v, _) = parse_line_ref(line);
+            let is_filter_bind = k.is_some_and(|key| {
+                let kl = key.trim().to_ascii_lowercase();
+                kl.starts_with("ps-t[") && kl.ends_with(']')
+            });
+            let is_cleanup_call = calls_cleanup
+                && matches!((k, v), (Some(key), Some(val))
+                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case("CommandListCleanupSharedResources"));
+
+            if (is_filter_bind || is_cleanup_call) && !scope.dominates(trig_idx, idx) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Hoists `run = CommandListTriggerResourceOverrides` right after `SnapshotInitialTextures`
+    /// (or `handling = skip` when Snapshot lives inside Trigger) when texture mutations precede it
+    /// in the same control-flow block, so `CheckTextureOverride = ps-t*` still observes original game textures.
+    pub fn ensure_trigger_before_texture_mutations(&mut self, protected_vars: &HashSet<String>) -> bool {
+        let find_run = |target: &str| -> Option<usize> {
+            self.section.lines.iter().position(|line| {
+                let (k, v, _) = parse_line_ref(line);
+                matches!((k, v), (Some(key), Some(val))
+                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(target))
+            })
+        };
+        let anchor_idx = find_run("SnapshotInitialTextures").or_else(|| {
+            self.section.lines.iter().position(|line| {
+                let (k, v, _) = parse_line_ref(line);
+                k.is_some_and(|key| key.eq_ignore_ascii_case("handling"))
+                    && v.is_some_and(|val| val.trim().eq_ignore_ascii_case("skip"))
+            })
+        });
+        let Some(anchor_idx) = anchor_idx else {
+            return false;
+        };
+        let Some(trig_idx) = find_run("CommandListTriggerResourceOverrides") else {
+            return false;
+        };
+        if trig_idx <= anchor_idx + 1 {
+            return false;
+        }
+
+        let scope = ScopeTree::parse(&self.section.lines);
+        if !scope.same_block(anchor_idx, trig_idx) {
+            return false;
+        }
+
+        let between = &self.section.lines[(anchor_idx + 1)..trig_idx];
+        let has_mutation = between.iter().any(|l| Self::is_texture_mutation_line(l));
+        if !has_mutation {
+            return false;
+        }
+        let writes_protected = between
+            .iter()
+            .any(|l| Self::assigned_var_name(l).is_some_and(|v| protected_vars.contains(&v)));
+        if writes_protected {
+            return false;
+        }
+
+        let indent = Self::line_indent(&self.section.lines[anchor_idx]);
+        self.section.lines.remove(trig_idx);
+        self.section.lines.insert(
+            anchor_idx + 1,
+            format!("{}run = CommandListTriggerResourceOverrides", indent),
+        );
+        true
     }
 }

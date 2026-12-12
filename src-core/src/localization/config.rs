@@ -69,7 +69,7 @@ pub fn get_text(key: &str, lang: &str) -> String {
 /// Look up translated text for given key and language.
 /// Order: 1) Dynamic configuration lang pack; 2) Built-in shared dictionary; 3) fallback string.
 pub fn get_text_with_fallback(key: &str, lang: &str, fallback: &str) -> String {
-    if let Some(cfg) = crate::config_loader::try_config() {
+    if let Some(cfg) = crate::config::try_config() {
         let lang_pack = cfg.lang_ref();
         if let Some(item) = lang_pack.items.get(key) {
             let trans = item.get_translation(lang);

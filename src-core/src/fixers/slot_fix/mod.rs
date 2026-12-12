@@ -41,7 +41,9 @@
 //   command list is only cloned (shared sub-section protection) when it really
 //   contains statements this engine would rewrite.
 
+pub mod analyzer;
 pub mod anchor;
+pub mod cross_file;
 pub mod engine;
 pub mod lineage;
 pub mod manifest;
@@ -51,7 +53,9 @@ pub mod scope;
 pub mod session;
 pub mod statement;
 
+pub use analyzer::*;
 pub use anchor::*;
+pub use cross_file::*;
 pub use engine::*;
 pub use lineage::*;
 pub use manifest::*;

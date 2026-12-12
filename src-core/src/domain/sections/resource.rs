@@ -74,6 +74,6 @@ impl<'a> ResourceSectionView<'a> {
     /// Resolves relative target file path safely against base directory.
     pub fn resolved_path(&self, base_dir: &Path) -> Option<PathBuf> {
         self.filename()
-            .and_then(|f| crate::utils::fs_utils::resolve_relative_path(base_dir, &f))
+            .and_then(|f| crate::infra::fs::resolve_relative_path(base_dir, &f))
     }
 }

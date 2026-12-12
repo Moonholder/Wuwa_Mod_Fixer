@@ -24,7 +24,6 @@ serde_json.workspace = true
 log.workspace = true
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
 anyhow.workspace = true
-walkdir.workspace = true
 sys-locale = "0.3"
 
 [features]

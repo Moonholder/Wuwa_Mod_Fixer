@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use wuwa_mod_core::{
-    config_loader::{ShapeKeyFixConfig, TargetShapeKey},
-    shapekey_fixer::ShapeKeyRebuilder,
+    config::{ShapeKeyFixConfig, TargetShapeKey},
+    fixers::shapekey::ShapeKeyRebuilder,
 };
 
 #[test]
@@ -69,6 +69,7 @@ fn test_spatial_symmetry_split() {
         channel_transplant_force_legacy: None,
         transplant_tolerance: None,
         transplant_diffusion: None,
+        face_partition_components: None,
     };
 
     let rebuilder = ShapeKeyRebuilder::new(&config, "RoverMale").unwrap();

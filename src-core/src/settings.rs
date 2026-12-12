@@ -9,8 +9,29 @@ pub struct UserSettings {
     pub proxy_node: Option<String>,
     /// UI Language: "zh", "en", etc.
     pub language: Option<String>,
+    /// Whether legacy texture overrides/slots should be converted to XXMI v1.3.3+ dhash filters.
+    #[serde(default)]
+    pub enable_dhash_convert: Option<bool>,
+    /// Workflow preference for ambiguous slot overlays: "ask" | "shift" | "keep" | "skip".
+    #[serde(default)]
+    pub slot_overlap_policy: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl UserSettings {
+    /// Returns true unless the user explicitly disabled dhash conversion.
+    pub fn is_dhash_convert_enabled(&self) -> bool {
+        self.enable_dhash_convert.unwrap_or(true)
+    }
+
+    /// Resolves the persisted slot-overlap workflow preference, defaulting safely to `Ask`.
+    pub fn slot_overlap_policy(&self) -> crate::slot_fix::OverlapPolicy {
+        self.slot_overlap_policy
+            .as_deref()
+            .and_then(crate::slot_fix::OverlapPolicy::parse)
+            .unwrap_or_default()
+    }
 }
 
 /// Returns the application data root directory.

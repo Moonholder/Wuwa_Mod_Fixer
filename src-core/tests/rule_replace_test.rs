@@ -3,8 +3,8 @@
 use std::{collections::HashSet, path::Path};
 
 use wuwa_mod_core::{
-    config_loader::{CharacterConfig, Replacement, ReplacementRule},
-    domain::{context::ModContext, pipeline::PipelineFixer},
+    config::{CharacterConfig, Replacement, ReplacementRule},
+    domain::{context::ModContext, options::FixerOptions, pipeline::PipelineFixer},
     fixers::{rule_replace::RuleReplaceFixer, traits::FixerContext},
 };
 
@@ -20,15 +20,11 @@ cs-t33 = ResourceShapeKeyOffsetBuffer
 shapekey_checksum = 9999 ; custom comment
 "#;
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         Path::new("dummy/mod.ini"),
         ini_content.to_string(),
         HashSet::new(),
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut char_cfg = CharacterConfig::default();
@@ -78,15 +74,11 @@ match_first_index = 129168
 match_index_count = 67176
 "#;
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         Path::new("dummy/mod.ini"),
         ini_content.to_string(),
         HashSet::new(),
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut char_cfg = CharacterConfig::default();

@@ -1,7 +1,7 @@
 // src-core/src/slot_fix/statement.rs
 
-use std::sync::LazyLock;
 use regex::Regex;
+use std::sync::LazyLock;
 
 /// `ps-t6 = ResourceFx`, `ps-t6 = ref ResourceFx`, `post ps-t7 = null`
 static RE_SLOT_BIND: LazyLock<Regex> =
@@ -19,6 +19,8 @@ pub struct SlotStatement {
     /// Byte span of the slot token inside the parsed statement.
     pub start: usize,
     pub end: usize,
+    /// True when the statement is a `= null` slot-clearing assignment.
+    pub is_null_clear: bool,
 }
 
 impl SlotStatement {
@@ -44,15 +46,23 @@ pub fn parse_slot_statement(code: &str) -> Option<SlotStatement> {
     }
     let trimmed = code.trim_end();
 
-    for re in [&*RE_SLOT_BIND, &*RE_SLOT_COND] {
+    for (idx, re) in [&*RE_SLOT_BIND, &*RE_SLOT_COND].iter().enumerate() {
         let Some(caps) = re.captures(trimmed) else {
             continue;
         };
         let Some(m) = caps.get(2) else { continue };
+        let is_null_clear = if idx == 0 {
+            caps.get(3)
+                .map(|eq| trimmed[eq.end()..].trim().eq_ignore_ascii_case("null"))
+                .unwrap_or(false)
+        } else {
+            false
+        };
         return Some(SlotStatement {
             slot: m.as_str().to_ascii_lowercase(),
             start: m.start(),
             end: m.end(),
+            is_null_clear,
         });
     }
     None

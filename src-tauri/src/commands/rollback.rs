@@ -38,3 +38,26 @@ pub async fn clean_backups(path: String) -> Result<(), AppError> {
     .await
     .unwrap_or_else(|_| Err(AppError::Internal("Task panicked".to_string())))
 }
+
+#[tauri::command]
+pub async fn scan_backups_by_package(path: String) -> Result<Vec<core::rollback::PackageBackupSummary>, AppError> {
+    tokio::task::spawn_blocking(move || {
+        core::rollback::scan_backups_by_package(std::path::Path::new(&path)).map_err(|e| AppError::Io(e.to_string()))
+    })
+    .await
+    .unwrap_or_else(|_| Err(AppError::Internal("Task panicked".to_string())))
+}
+
+#[tauri::command]
+pub async fn rollback_package(path: String, package_root: String, group_key: String) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || {
+        core::rollback::execute_package_rollback(
+            std::path::Path::new(&path),
+            std::path::Path::new(&package_root),
+            &group_key,
+        )
+        .map_err(|e| AppError::Io(e.to_string()))
+    })
+    .await
+    .unwrap_or_else(|_| Err(AppError::Internal("Task panicked".to_string())))
+}

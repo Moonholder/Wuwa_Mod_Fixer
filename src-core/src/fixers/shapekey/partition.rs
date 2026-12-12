@@ -1,7 +1,7 @@
 //! Extracts component mesh partitions (face, eyes, teeth) from model context.
-use crate::{collector, fixers::traits::FixerContext};
+use crate::fixers::traits::FixerContext;
 
-use super::{rebuilder::f16_to_f32, transplant::ComponentPartition};
+use super::{math::f16_to_f32, transplant::ComponentPartition};
 
 /// Builds a `ComponentPartition` by analyzing the mod's draw components, index buffer, and UV coordinates.
 pub fn extract_component_partition(
@@ -10,14 +10,15 @@ pub fn extract_component_partition(
     tc_bytes: Option<&[u8]>,
 ) -> Option<ComponentPartition> {
     let idx_bytes = index_bytes?;
-    let ini_str = ctx.ini().to_string();
-    let comp_indices = collector::parse_component_indices(&ini_str);
+    let comp_indices = ctx.component_indices();
 
-    let (face_comp_id, eyes_comp_id) = match ctx.char_name {
-        "RoverFemale" | "FRoverSkin1" => (Some(2u8), Some(5u8)),
-        "RoverMale" | "MRoverSkin1" => (Some(1u8), Some(4u8)),
-        _ => (None, None),
-    };
+    let (face_comp_id, eyes_comp_id) = ctx
+        .config
+        .shapekey_fix
+        .as_ref()
+        .and_then(|s| s.resolve_face_partition_components(ctx.char_name))
+        .or_else(|| crate::config::ShapeKeyFixConfig::default().resolve_face_partition_components(ctx.char_name))
+        .map_or((None, None), |(f, e)| (Some(f), Some(e)));
 
     let get_vids = |comp_id: Option<u8>| -> Vec<u32> {
         let Some(cid) = comp_id else {

@@ -8,7 +8,10 @@ use windows_sys::Win32::{
     Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
     System::{
         Console::{AllocConsole, FreeConsole, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle},
-        Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW},
+        Registry::{
+            HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegCloseKey, RegOpenKeyExW,
+            RegQueryValueExW,
+        },
         Threading::CreateMutexW,
     },
 };
@@ -190,4 +193,85 @@ pub fn is_webview2_installed() -> bool {
     }
 
     false
+}
+
+/// Automatically detects Windows System Proxy settings from Windows Registry.
+pub fn get_system_proxy_url() -> Option<String> {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey = std::ptr::null_mut();
+
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == ERROR_SUCCESS {
+            let mut proxy_enable: u32 = 0;
+            let mut dword_size: u32 = std::mem::size_of::<u32>() as u32;
+            let mut val_type = REG_DWORD;
+            let enable_name = wide("ProxyEnable");
+
+            let status = RegQueryValueExW(
+                hkey,
+                enable_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                &mut proxy_enable as *mut u32 as *mut u8,
+                &mut dword_size,
+            );
+
+            if status == ERROR_SUCCESS && proxy_enable == 1 {
+                let mut str_size: u32 = 0;
+                let server_name = wide("ProxyServer");
+
+                if RegQueryValueExW(
+                    hkey,
+                    server_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut str_size,
+                ) == ERROR_SUCCESS
+                    && str_size > 0
+                {
+                    let mut buffer: Vec<u8> = vec![0; str_size as usize];
+                    let mut str_type = REG_SZ;
+                    if RegQueryValueExW(
+                        hkey,
+                        server_name.as_ptr(),
+                        std::ptr::null_mut(),
+                        &mut str_type,
+                        buffer.as_mut_ptr(),
+                        &mut str_size,
+                    ) == ERROR_SUCCESS
+                    {
+                        RegCloseKey(hkey);
+                        let u16_slice =
+                            std::slice::from_raw_parts(buffer.as_ptr() as *const u16, (str_size as usize) / 2);
+                        let proxy_str = String::from_utf16_lossy(u16_slice)
+                            .trim_matches('\0')
+                            .trim()
+                            .to_string();
+
+                        if !proxy_str.is_empty() {
+                            let target = if proxy_str.contains('=') {
+                                proxy_str
+                                    .split(';')
+                                    .find(|p| p.starts_with("http=") || p.starts_with("https="))
+                                    .and_then(|p| p.split('=').nth(1))
+                                    .unwrap_or(&proxy_str)
+                            } else {
+                                &proxy_str
+                            };
+
+                            let formatted = if !target.starts_with("http://") && !target.starts_with("socks5://") {
+                                format!("http://{}", target)
+                            } else {
+                                target.to_string()
+                            };
+                            return Some(formatted);
+                        }
+                    }
+                }
+            }
+            RegCloseKey(hkey);
+        }
+    }
+    None
 }

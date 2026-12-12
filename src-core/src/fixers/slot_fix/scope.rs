@@ -3,9 +3,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{
-    config_loader::CompiledSlotRule,
+    config::CompiledSlotRule,
     domain::cst::{IniCstDocument, IniCstSection},
-    utils::ini_parser::parse_line_ref,
+    infra::ini_syntax::parse_line_ref,
 };
 
 use super::statement::parse_slot_statement;
@@ -146,18 +146,30 @@ pub fn isolate_shared_sections(
     scope_of: &HashMap<usize, Vec<usize>>,
     rule: &CompiledSlotRule,
 ) -> bool {
-    if hi_roots.is_empty() {
+    let empty_set = HashSet::new();
+    let empty_map = HashMap::new();
+    isolate_shared_sections_ext(ini, hi_roots, scope_of, &empty_set, &empty_map, rule)
+}
+
+/// Extended shared sub-section isolation supporting cross-file scopes and pollution.
+pub fn isolate_shared_sections_ext(
+    ini: &mut IniCstDocument,
+    local_roots: &[usize],
+    scope_of: &HashMap<usize, Vec<usize>>,
+    extra_polluted_lower: &HashSet<String>,
+    extra_redirect_map: &HashMap<String, String>,
+    rule: &CompiledSlotRule,
+) -> bool {
+    if scope_of.is_empty() && extra_redirect_map.is_empty() {
         return false;
     }
     let index = lower_index(ini);
     let all_roots = find_all_hash_roots(ini);
-    let hi_root_set: HashSet<usize> = hi_roots.iter().copied().collect();
+    let local_root_set: HashSet<usize> = local_roots.iter().copied().collect();
 
     let mut hi_scope: HashSet<usize> = HashSet::new();
-    for root in hi_roots {
-        if let Some(scope) = scope_of.get(root) {
-            hi_scope.extend(scope.iter().copied());
-        }
+    for scope in scope_of.values() {
+        hi_scope.extend(scope.iter().copied());
     }
 
     // Capture the scope names before inserting clones, otherwise every index
@@ -170,16 +182,21 @@ pub fn isolate_shared_sections(
 
     let mut polluted: HashSet<usize> = HashSet::new();
     for root in all_roots {
-        if hi_root_set.contains(&root) {
+        if local_root_set.contains(&root) {
             continue;
         }
         polluted.extend(compute_scope(ini, &index, root));
+    }
+    for name_lower in extra_polluted_lower {
+        if let Some(&idx) = index.get(name_lower) {
+            polluted.insert(idx);
+        }
     }
 
     let to_clone: Vec<usize> = hi_scope
         .iter()
         .copied()
-        .filter(|idx| !hi_root_set.contains(idx) && polluted.contains(idx))
+        .filter(|idx| !local_root_set.contains(idx) && polluted.contains(idx))
         .filter(|idx| {
             ini.sections
                 .get(*idx)
@@ -187,12 +204,9 @@ pub fn isolate_shared_sections(
                 .unwrap_or(false)
         })
         .collect();
-    if to_clone.is_empty() {
-        return false;
-    }
 
     let suffix = format!("_{}", rule.rule_id);
-    let mut rename: HashMap<String, String> = HashMap::new();
+    let mut rename: HashMap<String, String> = extra_redirect_map.clone();
     let mut clones: Vec<(usize, IniCstSection)> = Vec::new();
     for idx in &to_clone {
         let original = &ini.sections[*idx];
@@ -205,12 +219,13 @@ pub fn isolate_shared_sections(
         clone.name = new_name;
         clones.push((*idx, clone));
     }
-    if rename.is_empty() {
+    if clones.is_empty() && rename.is_empty() {
         return false;
     }
 
     // Insert adjacent to the original, highest index first so earlier indices stay valid.
     clones.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
+    let cloned_any = !clones.is_empty();
     for (idx, clone) in clones {
         ini.sections.insert(idx + 1, clone);
     }
@@ -218,8 +233,8 @@ pub fn isolate_shared_sections(
         scope_names.insert(clone_name.to_ascii_lowercase());
     }
 
-    // Repoint every `run` inside the (new) Hiyuki scope, including the clones.
-    let mut modified = false;
+    // Repoint every `run` inside the (new) rule scope, including the clones.
+    let mut modified = cloned_any;
     for sec in ini.sections.iter_mut() {
         if scope_names.contains(&sec.name.to_ascii_lowercase()) && redirect_run_targets(sec, &rename) {
             modified = true;

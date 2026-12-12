@@ -1,13 +1,17 @@
 // src-core/src/fixers/derive_redirect.rs
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use crate::{
-    config_loader::CharacterConfig,
+    config::CharacterConfig,
     domain::{
         cst::{IniCstDocument, IniCstSection},
         pipeline::{PipelineFixer, PipelineStage},
-        sections::TextureOverrideSectionView,
+        sections::{TextureOverrideSectionView, expand_dh_specs, find_matching_filter_names},
+        symbol_graph::SymbolGraph,
     },
     errors::FixerError,
     fixers::traits::FixerContext,
@@ -25,15 +29,35 @@ impl PipelineFixer for DeriveRedirectFixer {
     }
 
     fn run(&self, ctx: &mut FixerContext) -> Result<bool, FixerError> {
-        let cfg = crate::config_loader::config();
-        let settings = cfg.settings_ref();
+        let in_state_removers = crate::config::try_config()
+            .map(|cfg| {
+                cfg.settings_ref()
+                    .state_texture_removers
+                    .iter()
+                    .any(|s| s == ctx.char_name)
+            })
+            .unwrap_or(false);
 
         let should_run =
-            ctx.mod_ctx.enable_texture_override || settings.state_texture_removers.iter().any(|s| s == ctx.char_name);
+            ctx.options().enable_texture_override || in_state_removers || ctx.options().enable_dhash_convert;
 
         if should_run {
             let char_cfg = ctx.config;
-            let res = Self::run_multi(ctx.ini_mut(), &[char_cfg])?;
+            let active_only = !ctx.options().enable_texture_override && !in_state_removers;
+            let mod_dir = ctx.file_path().parent().map(|p| p.to_path_buf());
+            let file_path = ctx.file_path().to_path_buf();
+            let symbol_graph = ctx.mod_ctx.symbol_graph.clone();
+            let assets_ref = &ctx.mod_ctx.assets;
+            let ini = &mut ctx.mod_ctx.ini;
+            let res = Self::run_multi_with_package(
+                ini,
+                &[char_cfg],
+                active_only,
+                mod_dir.as_deref(),
+                Some(assets_ref),
+                symbol_graph.as_deref(),
+                Some(file_path.as_path()),
+            )?;
             if res {
                 ctx.mark_ini_modified();
             }
@@ -44,8 +68,107 @@ impl PipelineFixer for DeriveRedirectFixer {
     }
 }
 
+fn is_dead_or_superseded_pure_this(
+    sec: &IniCstSection,
+    missing_resources: &HashSet<String>,
+    shared_hashes: &HashSet<String>,
+    dhash_covered_hashes: &HashSet<String>,
+    active_only: bool,
+) -> bool {
+    let cf = sec.to_control_flow();
+    let mut residual = cf.clone();
+    residual.remove_this_bindings();
+    residual.remove_object_detected_assignments();
+    if residual.has_non_metadata_statements() {
+        return false;
+    }
+
+    let mut binding_cf = cf;
+    binding_cf.retain_this_bindings_only();
+    let resources = binding_cf.collect_referenced_resources();
+    if !resources.is_empty()
+        && resources
+            .iter()
+            .all(|r| missing_resources.contains(&r.to_ascii_lowercase()))
+    {
+        return true;
+    }
+
+    if active_only {
+        if let Some(h) = sec.get_value_ref("hash") {
+            let h_low = h.trim().to_ascii_lowercase();
+            if shared_hashes.contains(&h_low) || dhash_covered_hashes.contains(&h_low) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 impl DeriveRedirectFixer {
     pub fn run_multi(ini: &mut IniCstDocument, configs: &[&CharacterConfig]) -> Result<bool, FixerError> {
+        Self::run_multi_with_scope(ini, configs, false)
+    }
+
+    pub fn run_multi_with_scope(
+        ini: &mut IniCstDocument,
+        configs: &[&CharacterConfig],
+        active_only: bool,
+    ) -> Result<bool, FixerError> {
+        Self::run_multi_with_scope_and_dir(ini, configs, active_only, None)
+    }
+
+    pub fn run_multi_with_scope_and_dir(
+        ini: &mut IniCstDocument,
+        configs: &[&CharacterConfig],
+        active_only: bool,
+        mod_dir: Option<&std::path::Path>,
+    ) -> Result<bool, FixerError> {
+        Self::run_multi_with_context(ini, configs, active_only, mod_dir, None)
+    }
+
+    pub fn run_multi_with_context(
+        ini: &mut IniCstDocument,
+        configs: &[&CharacterConfig],
+        active_only: bool,
+        mod_dir: Option<&Path>,
+        store: Option<&crate::domain::asset_store::AssetStore>,
+    ) -> Result<bool, FixerError> {
+        Self::run_multi_with_package(ini, configs, active_only, mod_dir, store, None, None)
+    }
+
+    pub fn run_multi_with_package(
+        ini: &mut IniCstDocument,
+        configs: &[&CharacterConfig],
+        active_only: bool,
+        mod_dir: Option<&Path>,
+        store: Option<&crate::domain::asset_store::AssetStore>,
+        symbol_graph: Option<&SymbolGraph>,
+        current_file: Option<&Path>,
+    ) -> Result<bool, FixerError> {
+        let missing_resources = crate::domain::asset_inventory::ResourceInventory::inspect_with_package(
+            ini,
+            mod_dir,
+            store,
+            symbol_graph,
+            current_file,
+            false,
+        )
+        .missing_resources;
+        let shared_hashes: HashSet<String> = crate::config::try_config()
+            .map(|cfg| {
+                cfg.settings_ref()
+                    .shared_textures
+                    .iter()
+                    .flat_map(|(k, node)| {
+                        std::iter::once(k.trim().to_ascii_lowercase())
+                            .chain(node.replace.iter().map(|r| r.trim().to_ascii_lowercase()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut dhash_covered_hashes = HashSet::new();
         let mut all_aggregated_states: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
         let mut required_hashes = HashSet::new();
 
@@ -58,6 +181,17 @@ impl DeriveRedirectFixer {
 
         for config in configs {
             for (base_hash, node) in &config.textures {
+                let node_covered_by_filter =
+                    !node.dh.is_empty() && !find_matching_filter_names(ini, &expand_dh_specs(&node.dh)).is_empty();
+                if node_covered_by_filter {
+                    dhash_covered_hashes.insert(base_hash.trim().to_ascii_lowercase());
+                    for rep in &node.replace {
+                        dhash_covered_hashes.insert(rep.trim().to_ascii_lowercase());
+                    }
+                    for d_hash in node.derive.values().flatten() {
+                        dhash_covered_hashes.insert(d_hash.trim().to_ascii_lowercase());
+                    }
+                }
                 if !node.derive.is_empty() {
                     let mut active_source_hash = None;
                     if present_hashes.contains(&base_hash.to_lowercase()) {
@@ -69,6 +203,12 @@ impl DeriveRedirectFixer {
                                 break;
                             }
                         }
+                    }
+
+                    // Keep expanding LOD/state derives for remaining active `[TextureOverride*]` sections
+                    // (e.g. state detection triggers like `$form2Check = 1`) even when dHash mode is active.
+                    if active_source_hash.is_none() && (active_only || node_covered_by_filter) {
+                        continue;
                     }
 
                     let source_hash = active_source_hash.unwrap_or_else(|| base_hash.clone());
@@ -123,6 +263,15 @@ impl DeriveRedirectFixer {
                             return false;
                         }
                     }
+                    if is_dead_or_superseded_pure_this(
+                        sec,
+                        &missing_resources,
+                        &shared_hashes,
+                        &dhash_covered_hashes,
+                        active_only,
+                    ) {
+                        return false;
+                    }
                     true
                 })
                 .map(|sec| sec.name.clone())
@@ -147,6 +296,8 @@ impl DeriveRedirectFixer {
                         &sorted_hashes,
                         &required_hashes,
                         &known_state_suffixes,
+                        symbol_graph,
+                        current_file,
                     ) {
                         modified = true;
                     }
@@ -158,6 +309,7 @@ impl DeriveRedirectFixer {
     }
 
     /// Synchronizes derived section cluster associated with target base section.
+    #[allow(clippy::too_many_arguments)]
     fn sync_derived_cluster(
         ini: &mut IniCstDocument,
         base_name: &str,
@@ -165,6 +317,8 @@ impl DeriveRedirectFixer {
         target_hashes: &[String],
         required_hashes: &HashSet<String>,
         known_state_suffixes: &[String],
+        symbol_graph: Option<&SymbolGraph>,
+        current_file: Option<&Path>,
     ) -> bool {
         let base_idx = match ini.sections.iter().position(|s| s.name == base_name) {
             Some(idx) => idx,
@@ -224,7 +378,13 @@ impl DeriveRedirectFixer {
             let sec_hash = sec.get_value("hash").map(|h| h.trim().to_lowercase());
 
             let is_covered = match &sec_hash {
-                Some(h) => is_hash_covered_by_independent(&ini.sections, h, Some(d_idx)),
+                Some(h) => {
+                    is_hash_covered_by_independent(&ini.sections, h, Some(d_idx))
+                        || symbol_graph.is_some_and(|g| {
+                            let h_set = HashSet::from([h.clone()]);
+                            g.has_package_override_for_hashes(&h_set, current_file)
+                        })
+                }
                 None => false,
             };
 
@@ -337,8 +497,12 @@ impl DeriveRedirectFixer {
                     );
                 }
             } else {
-                // Skip insertion if hash is already covered independently.
-                if is_hash_covered_by_independent(&ini.sections, &changed_hash_lower, None) {
+                // Skip insertion if hash is already covered independently in this INI or a sibling INI.
+                let covered_in_package = symbol_graph.is_some_and(|g| {
+                    let h_set = HashSet::from([changed_hash_lower.clone()]);
+                    g.has_package_override_for_hashes(&h_set, current_file)
+                });
+                if is_hash_covered_by_independent(&ini.sections, &changed_hash_lower, None) || covered_in_package {
                     log::info!(
                         "Skipping derive section for hash {} on base [{}]: independent override section already present",
                         changed_hash,

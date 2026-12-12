@@ -4,8 +4,8 @@ use wuwa_mod_core::{domain::cst::IniCstDocument, fixers::derive_redirect::Derive
 
 #[tokio::test]
 async fn test_derive_redirect_multiple_sections_same_hash() {
-    wuwa_mod_core::config_loader::init_config().await;
-    let global_config = wuwa_mod_core::config_loader::config();
+    wuwa_mod_core::config::init_config().await;
+    let global_config = wuwa_mod_core::config::config();
     let hiyuki_cfg = global_config
         .characters_ref()
         .get("Hiyuki")
@@ -79,8 +79,8 @@ endif
 
 #[tokio::test]
 async fn test_derive_redirect_partial_existing_sections() {
-    wuwa_mod_core::config_loader::init_config().await;
-    let global_config = wuwa_mod_core::config_loader::config();
+    wuwa_mod_core::config::init_config().await;
+    let global_config = wuwa_mod_core::config::config();
     let hiyuki_cfg = global_config
         .characters_ref()
         .get("Hiyuki")
@@ -124,7 +124,7 @@ endif
 async fn test_derive_redirect_incremental_duplicate_section() {
     use std::collections::HashMap;
 
-    use wuwa_mod_core::config_loader::{CharacterConfig, TextureNode};
+    use wuwa_mod_core::config::{CharacterConfig, TextureNode};
 
     let mut cfg1 = CharacterConfig::default();
     let mut derive1 = HashMap::new();
@@ -187,7 +187,7 @@ this = ResourceTexture24
 async fn test_derive_redirect_self_heal_duplicate_sections() {
     use std::collections::HashMap;
 
-    use wuwa_mod_core::config_loader::{CharacterConfig, TextureNode};
+    use wuwa_mod_core::config::{CharacterConfig, TextureNode};
 
     let mut cfg = CharacterConfig::default();
     let mut derive = HashMap::new();
@@ -254,7 +254,7 @@ this = ResourceTexture24
 async fn test_derive_redirect_multi_state_no_nesting() {
     use std::collections::HashMap;
 
-    use wuwa_mod_core::config_loader::{CharacterConfig, TextureNode};
+    use wuwa_mod_core::config::{CharacterConfig, TextureNode};
 
     let mut cfg = CharacterConfig::default();
     let mut derive = HashMap::new();

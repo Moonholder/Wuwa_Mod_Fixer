@@ -63,7 +63,7 @@ pub fn cleanup_update_files() {
 }
 
 pub fn check_version_cli() -> bool {
-    match core::config_loader::check_version() {
+    match core::config::check_version() {
         Ok(msg) => {
             println!("{msg}");
             true

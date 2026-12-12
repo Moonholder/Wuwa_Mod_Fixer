@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use wuwa_mod_core::{
-    config_loader::{CharacterConfig, TextureMeta, TextureNode},
-    domain::{context::ModContext, pipeline::PipelineFixer},
-    fixers::{rover_fix::RoverFixer, traits::FixerContext},
+    config::{CharacterConfig, TextureMeta, TextureNode},
+    domain::{context::ModContext, options::FixerOptions, pipeline::PipelineFixer},
+    fixers::{hair_fix::HairFixer, traits::FixerContext},
 };
 
 fn make_rover_male_config() -> CharacterConfig {
@@ -17,18 +17,19 @@ fn make_rover_male_config() -> CharacterConfig {
                 id: vec![0],
                 type_: "D".to_string(),
                 slot: None,
+                ..Default::default()
             }),
             replace: vec![
                 "old_hair_hash".to_string(),
                 "7de9f13a".to_string(),
                 "b4855e43".to_string(),
             ],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
     CharacterConfig {
         textures,
-        hair_fix: Some(wuwa_mod_core::config_loader::HairFixConfig {
+        hair_fix: Some(wuwa_mod_core::config::HairFixConfig {
             trigger_hash: vec![
                 "e8349ade".to_string(),
                 "old_hair_hash".to_string(),
@@ -39,6 +40,7 @@ fn make_rover_male_config() -> CharacterConfig {
             match_index_count: "32112".to_string(),
             vg_offset: 139,
             vg_count: 24,
+            ..Default::default()
         }),
         ..Default::default()
     }
@@ -79,19 +81,15 @@ $merge_status_id_0 = 0
 
     // Initial run: splits Component6 and injects constants and command lists
     {
-        let mut mod_ctx = ModContext::new(
+        let mut mod_ctx = ModContext::with_options(
             &ini_path,
             ini_content.to_string(),
             original_hashes,
-            true,
-            false,
-            false,
-            0,
-            true,
+            FixerOptions::new(true, true, false, false, 0),
         );
 
         let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverMale");
-        let fixer = RoverFixer;
+        let fixer = HairFixer;
         let run_res = fixer.run(&mut ctx).unwrap();
         assert!(run_res, "First run of RoverFixer (RoverMale) must return true");
 
@@ -114,10 +112,15 @@ $merge_status_id_0 = 0
         let mut updated_hashes = HashSet::new();
         updated_hashes.insert("12345678".to_string());
 
-        let mut mod_ctx2 = ModContext::new(&ini_path, current_ini, updated_hashes, true, false, false, 0, true);
+        let mut mod_ctx2 = ModContext::with_options(
+            &ini_path,
+            current_ini,
+            updated_hashes,
+            FixerOptions::new(true, true, false, false, 0),
+        );
 
         let mut ctx2 = FixerContext::new(&mut mod_ctx2, &config, "RoverMale");
-        let fixer = RoverFixer;
+        let fixer = HairFixer;
         let run_res2 = fixer.run(&mut ctx2).unwrap();
         assert!(!run_res2, "Second run of RoverFixer must return false (already fixed)");
 
@@ -155,19 +158,21 @@ match_index_count = 1000
                 id: vec![0],
                 type_: "D".to_string(),
                 slot: None,
+                ..Default::default()
             }),
             replace: vec!["old_frover_hair_hash".to_string()],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
     let config = CharacterConfig {
         textures,
-        hair_fix: Some(wuwa_mod_core::config_loader::HairFixConfig {
+        hair_fix: Some(wuwa_mod_core::config::HairFixConfig {
             trigger_hash: vec!["old_frover_hair_hash".to_string(), "c7953bd5".to_string()],
             match_first_index: String::new(),
             match_index_count: String::new(),
             vg_offset: 0,
             vg_count: 0,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -175,19 +180,15 @@ match_index_count = 1000
     let mut original_hashes = HashSet::new();
     original_hashes.insert("old_frover_hair_hash".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverFemale");
-    let fixer = RoverFixer;
+    let fixer = HairFixer;
     let run_res = fixer.run(&mut ctx).unwrap();
     // RoverFemale has no custom hair textures, so it should not modify anything or inject fallback
     assert!(
@@ -234,19 +235,15 @@ hash = 12345678
     let config = make_rover_male_config();
     let original_hashes = HashSet::new();
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "Lynae");
-    let fixer = RoverFixer;
+    let fixer = HairFixer;
     let run_res = fixer.run(&mut ctx).unwrap();
     assert!(!run_res, "RoverFixer must return false for non-Rover character");
 
@@ -368,19 +365,15 @@ filename = Textures/HairPGR_Black.dds
     let mut original_hashes = HashSet::new();
     original_hashes.insert("7de9f13a".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverMale");
-    let fixer = RoverFixer;
+    let fixer = HairFixer;
     let run_res = fixer.run(&mut ctx).unwrap();
     assert!(run_res, "RoverFixer must succeed");
 
@@ -431,19 +424,15 @@ match_index_count = 1000
     let config = make_rover_male_config();
     let original_hashes = HashSet::new();
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverMale");
-    let fixer = RoverFixer;
+    let fixer = HairFixer;
     let run_res = fixer.run(&mut ctx).unwrap();
     assert!(
         !run_res,
@@ -481,19 +470,15 @@ match_index_count = 10000
     let mut original_hashes = HashSet::new();
     original_hashes.insert("future_hash_999999".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverMale");
-    let fixer = RoverFixer;
+    let fixer = HairFixer;
     let run_res = fixer.run(&mut ctx).unwrap();
     assert!(!run_res, "RoverFixer must NOT trigger on unknown future hashes");
 
@@ -543,19 +528,15 @@ endif
     let mut original_hashes = HashSet::new();
     original_hashes.insert("old_hair_hash".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverMale");
-    let fixer = RoverFixer;
+    let fixer = HairFixer;
     let run_res = fixer.run(&mut ctx).unwrap();
     assert!(run_res, "RoverFixer must succeed");
 
@@ -617,24 +598,26 @@ this = ResourceTexture1
                 id: vec![0],
                 type_: "D".to_string(),
                 slot: None,
+                ..Default::default()
             }),
             replace: vec!["6aac203f".to_string(), "04192868".to_string()],
-            derive: HashMap::new(),
+            ..Default::default()
         },
     );
 
     let config = CharacterConfig {
-        main_hashes: vec![wuwa_mod_core::config_loader::Replacement {
+        main_hashes: vec![wuwa_mod_core::config::Replacement {
             old: vec!["a38211d3".to_string(), "be84b775".to_string()],
             new: "b7b6abd9".to_string(),
         }],
         textures,
-        hair_fix: Some(wuwa_mod_core::config_loader::HairFixConfig {
+        hair_fix: Some(wuwa_mod_core::config::HairFixConfig {
             trigger_hash: vec!["6aac203f".to_string(), "04192868".to_string()],
             match_first_index: String::new(),
             match_index_count: String::new(),
             vg_offset: 0,
             vg_count: 0,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -643,19 +626,15 @@ this = ResourceTexture1
     original_hashes.insert("a38211d3".to_string());
     original_hashes.insert("c7953bd5".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverFemale");
-    let fixer = RoverFixer;
+    let fixer = HairFixer;
     let run_res = fixer.run(&mut ctx).unwrap();
     assert!(
         !run_res,
@@ -716,16 +695,17 @@ $merge_status_id_0 = 0
     std::fs::write(&ini_path, ini_content).unwrap();
 
     let config = CharacterConfig {
-        main_hashes: vec![wuwa_mod_core::config_loader::Replacement {
+        main_hashes: vec![wuwa_mod_core::config::Replacement {
             old: vec!["1e003b5a".to_string()],
             new: "52c1090e".to_string(),
         }],
-        hair_fix: Some(wuwa_mod_core::config_loader::HairFixConfig {
+        hair_fix: Some(wuwa_mod_core::config::HairFixConfig {
             trigger_hash: vec!["b4855e43".to_string(), "7de9f13a".to_string()],
             match_first_index: "144738".to_string(),
             match_index_count: "32112".to_string(),
             vg_offset: 139,
             vg_count: 24,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -734,19 +714,15 @@ $merge_status_id_0 = 0
     let mut original_hashes = HashSet::new();
     original_hashes.insert("1e003b5a".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverMale");
-    let fixer = RoverFixer;
+    let fixer = HairFixer;
     let run_res = fixer.run(&mut ctx).unwrap();
     assert!(
         run_res,

@@ -68,7 +68,7 @@ function preprocessMarkdown(text: string): string {
 
 const localizedNotes = computed(() => {
   if (!update.status?.manifest?.notes) return ''
-  const notes = update.status.manifest.notes as any
+  const notes = update.status.manifest.notes
   const rawText = typeof notes === 'string' 
     ? notes 
     : (notes[locale.value] || notes['en'] || Object.values(notes)[0] || '')

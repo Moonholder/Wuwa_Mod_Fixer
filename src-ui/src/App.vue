@@ -1,18 +1,23 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, watch } from 'vue'
+import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useFixStore } from './stores/fix'
 import { useSettingsStore } from './stores/settings'
 import { useUpdateStore } from './stores/update'
 import { useAppStore } from './stores/app'
 import { useAppWindow } from './composables/useAppWindow'
+import { normalizeSlotPolicy, type FixRequestPayload } from './types/ipc'
 import TitleBar from './components/TitleBar.vue'
 import ModDropZone from './components/ModDropZone.vue'
 import FixOptions from './components/FixOptions.vue'
+import FixActionBar from './components/FixActionBar.vue'
 import UpdateModal from './components/UpdateModal.vue'
 import LogConsole from './components/LogConsole.vue'
 import Rollback from './components/Rollback.vue'
 import SlotOverlapDrawer from './components/SlotOverlapDrawer.vue'
-import { useI18n } from 'vue-i18n'
+import AppFooter from './components/AppFooter.vue'
+import DragOverlay from './components/DragOverlay.vue'
+import ToastStack from './components/ToastStack.vue'
 
 const fix = useFixStore()
 const settings = useSettingsStore()
@@ -29,28 +34,57 @@ watch(locale, async () => {
   await app.fetchAndPrintIntroLogs(true, locale.value)
 })
 
+const optionsInfo = computed(() => {
+  const parts = [
+    `dHash=${app.options.enableDhashConvert}`,
+    `slotPolicy=${normalizeSlotPolicy(settings.slot_overlap_policy)}`,
+    ...(app.options.enableDhashConvert ? [] : [`derived=${app.options.enableTextureOverride}`]),
+    `rendering33=${app.options.enableRendering33Fix}`,
+    `aemeath=${app.options.enableFixAemeathMech}`,
+    `aeroMode=${app.options.aeroFixMode}`,
+  ]
+  return parts.join(', ')
+})
+
+function buildFixRequest(dryRun: boolean): FixRequestPayload {
+  return {
+    target_dir: settings.last_folder ?? '',
+    dry_run: dryRun,
+    options: {
+      enable_texture_override: app.options.enableDhashConvert ? false : app.options.enableTextureOverride,
+      enable_stable_texture: false,
+      enable_fix_aemeath_mech: app.options.enableFixAemeathMech,
+      enable_rendering33_fix: app.options.enableRendering33Fix,
+      aero_fix_mode: app.options.aeroFixMode,
+      enable_dhash_convert: app.options.enableDhashConvert,
+      slot_overlap_policy: normalizeSlotPolicy(settings.slot_overlap_policy),
+      dry_run: dryRun,
+    },
+  }
+}
+
 async function startFix() {
   if (!settings.last_folder) return
   fixFinished.value = false
-  // `slotOverlap: 'ask'` keeps phase 1 non-blocking and always defers genuinely
-  // undecidable slot overlays to the phase 2 drawer.
-  await fix.startFix({ path: settings.last_folder, ...app.options, slotOverlap: 'ask' })
+  await fix.startFix(buildFixRequest(false))
   fixFinished.value = true
   setTimeout(() => {
     fixFinished.value = false
   }, 3500)
 }
 
-function handleMainButtonClick() {
-  if (!settings.last_folder) {
-    app.pickFolder()
-  } else {
-    startFix()
-  }
+async function previewFix() {
+  if (!settings.last_folder || fix.running || fix.isVerifying) return
+  await fix.previewFix(buildFixRequest(true))
 }
 
-function changeLang(e: Event) {
-  settings.setLanguage((e.target as HTMLSelectElement).value)
+async function verifyDirectory() {
+  if (!settings.last_folder || fix.running || fix.isVerifying) return
+  await fix.verifyDirectory(settings.last_folder)
+}
+
+function changeLang(lang: string) {
+  settings.setLanguage(lang)
 }
 
 function applyTheme(isLight: boolean) {
@@ -65,11 +99,6 @@ function toggleTheme() {
   settings.light_theme = !settings.light_theme
   applyTheme(settings.light_theme)
   settings.save()
-}
-
-// Expose toast function to window for global error alerts if needed
-;(window as any).showToast = (msg: string, type: 'success' | 'info' | 'error' = 'success') => {
-  app.showToast(msg, type)
 }
 
 async function manualCheckUpdate() {
@@ -100,6 +129,7 @@ async function handleConfigUpdated(fromManual = false) {
 onMounted(async () => {
   try {
     await settings.load()
+    app.syncFromSettings(settings.enable_dhash_convert)
     applyTheme(settings.light_theme ?? false)
     await initWindow(handleConfigUpdated)
   } catch (e) {
@@ -129,14 +159,12 @@ onUnmounted(() => {
         : 'absolute inset-0 rounded-none border border-zinc-300/60 dark:border-zinc-800/80 shadow-none'
     ]"
   >
-    <!-- Top Frameless Title Bar -->
     <TitleBar />
 
     <!-- Ambient background glow -->
     <div class="absolute top-0 right-0 w-[40%] h-[40%] bg-gradient-to-br from-sky-500/5 to-transparent blur-[120px] pointer-events-none" />
 
     <div class="flex-1 flex flex-col px-3 lg:px-4 pb-3 w-full relative z-10 min-h-0">
-      <!-- Main responsive layout -->
       <main class="flex-1 flex flex-col lg:flex-row gap-3 min-h-0 w-full overflow-y-auto lg:overflow-hidden hide-scrollbar pt-3">
         <!-- Left options panel -->
         <div class="w-full lg:w-[45%] lg:min-w-[400px] lg:max-w-[480px] shrink-0 flex flex-col bg-white/80 dark:bg-[#14161d]/85 backdrop-blur-2xl rounded-xl border border-zinc-200/80 dark:border-white/5 shadow-sm shadow-zinc-950/5 h-[55vh] max-h-[calc(100vh-160px)] lg:max-h-none lg:h-full overflow-hidden">
@@ -169,101 +197,18 @@ onUnmounted(() => {
 
           <div class="flex-1 min-h-0 flex flex-col relative">
             <Transition name="fade" mode="out-in">
-              <!-- Fix interface -->
               <div v-if="app.currentView === 'main'" key="main-view" class="flex flex-col flex-1 min-h-0 w-full">
-                <!-- Target folder selection and drop zone -->
                 <ModDropZone />
-
-                <!-- Options list -->
                 <FixOptions />
-
-                <!-- Bottom action button -->
-                <div class="p-4 shrink-0 border-t border-zinc-200/80 dark:border-white/5 bg-zinc-50/50 dark:bg-[#101115]/30 rounded-b-xl">
-                  <!-- Re-entry point: pending slot-state confirmations -->
-                  <button
-                    v-if="fix.slotItems.length > 0 && !fix.running"
-                    @click="fix.slotDrawerOpen = true"
-                    class="w-full mb-3 px-3 py-2 rounded-[10px] border border-sky-400/40 dark:border-sky-500/30 bg-sky-500/[0.06] dark:bg-sky-500/[0.08] hover:bg-sky-500/[0.12] dark:hover:bg-sky-500/[0.14] transition-colors flex items-center gap-2 text-left active:scale-[0.99]"
-                  >
-                    <span class="shrink-0 min-w-[1.35rem] h-[1.35rem] px-1 rounded-md bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[10.5px] font-bold flex items-center justify-center">
-                      {{ fix.slotModCount }}
-                    </span>
-                    <span class="flex-1 min-w-0 text-[11.5px] font-medium text-sky-700 dark:text-sky-300 truncate">
-                      {{ $t('slot.pending_banner', { count: fix.slotModCount }) }}
-                    </span>
-                    <span class="shrink-0 text-[10.5px] font-semibold text-sky-600 dark:text-sky-400 flex items-center gap-0.5">
-                      {{ $t('slot.pending_banner_action') }}
-                      <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
-                      </svg>
-                    </span>
-                  </button>
-
-                  <!-- Cancelling state -->
-                  <button
-                    v-if="fix.isCancelling"
-                    disabled
-                    class="w-full relative overflow-hidden bg-amber-600 text-white font-medium py-3 rounded-[10px] shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_1px_2px_rgba(0,0,0,0.1)] cursor-not-allowed opacity-80 flex items-center justify-center gap-2"
-                  >
-                    <svg class="animate-spin h-5 w-5 text-white" fill="none" viewBox="0 0 24 24">
-                      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
-                      <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-                    </svg>
-                    {{ $t('app.cancelling') }}
-                  </button>
-
-                  <!-- Running state -->
-                  <button
-                    v-else-if="fix.running"
-                    @click="fix.cancelFix()"
-                    class="group w-full relative overflow-hidden bg-rose-600 text-white font-medium py-3 rounded-[10px] shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_1px_2px_rgba(0,0,0,0.1)] active:scale-[0.98] transition-all hover:bg-rose-500 duration-200 flex items-center justify-center gap-2"
-                  >
-                    <svg class="w-5 h-5 text-rose-200 group-hover:text-white transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 18L18 6M6 6l12 12" />
-                    </svg>
-                    {{ $t('app.stop_fix') }}
-                  </button>
-
-                  <!-- Completed state -->
-                  <button
-                    v-else-if="fixFinished"
-                    @click="fixFinished = false"
-                    class="group w-full relative overflow-hidden bg-emerald-600 dark:bg-emerald-600 text-white font-medium py-3 rounded-[10px] shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_1px_2px_rgba(0,0,0,0.1)] active:scale-[0.98] transition-all hover:bg-emerald-500 dark:hover:bg-emerald-500 duration-200 flex items-center justify-center gap-2"
-                  >
-                    <svg class="w-5 h-5 text-emerald-250 dark:text-emerald-200 group-hover:text-white transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7" />
-                    </svg>
-                    {{ $t('app.fix_done') || 'Completed!' }}
-                  </button>
-
-                  <!-- Idle state -->
-                  <button
-                    v-else
-                    @click="handleMainButtonClick"
-                    :disabled="update.status?.mandatory"
-                    :title="!settings.last_folder ? $t('app.click_to_select') : ''"
-                    class="group w-full relative overflow-hidden bg-[#0066ff] dark:bg-[#0a84ff] text-white font-medium py-3 rounded-[10px] shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_1px_2px_rgba(0,0,0,0.1)] active:scale-[0.98] transition-all hover:bg-blue-500 disabled:cursor-not-allowed disabled:active:scale-100 disabled:bg-zinc-200 dark:disabled:bg-zinc-800 disabled:text-zinc-400 dark:disabled:text-zinc-500 disabled:shadow-none duration-200 flex items-center justify-center gap-2"
-                  >
-                    <span class="relative z-10 flex justify-center items-center gap-1.5 tracking-wider text-sm font-semibold">
-                      {{
-                        update.status?.mandatory
-                          ? $t('update.mandatory_btn_text') || 'Update Required'
-                          : (!settings.last_folder
-                              ? $t('app.select_directory_first') || 'Select Mod Directory'
-                              : $t('app.start_fix'))
-                      }}
-                      <svg v-if="!settings.last_folder" class="w-4 h-4 text-blue-100 dark:text-blue-100 transition-transform group-hover:scale-110" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2.5">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
-                      </svg>
-                      <svg v-else class="w-4 h-4 transform group-hover:translate-x-0.5 transition-transform duration-200 text-blue-200 dark:text-blue-200 group-disabled:text-zinc-400 dark:group-disabled:text-zinc-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
-                      </svg>
-                    </span>
-                  </button>
-                </div>
+                <FixActionBar
+                  :fix-finished="fixFinished"
+                  @start-fix="startFix"
+                  @preview-fix="previewFix"
+                  @verify-directory="verifyDirectory"
+                  @dismiss-finished="fixFinished = false"
+                />
               </div>
 
-              <!-- Rollback interface -->
               <Rollback v-else key="rollback-view" @back="app.currentView = 'main'" />
             </Transition>
           </div>
@@ -271,187 +216,22 @@ onUnmounted(() => {
 
         <!-- Right console panel -->
         <div class="w-full lg:flex-1 h-[40vh] min-h-[250px] lg:h-full shrink-0 lg:shrink min-h-0 min-w-0">
-          <LogConsole :modPath="settings.last_folder" @config-updated="() => handleConfigUpdated(true)" />
+          <LogConsole :modPath="settings.last_folder" :optionsInfo="optionsInfo" @apply-preview="startFix" @verify-directory="verifyDirectory" @config-updated="() => handleConfigUpdated(true)" />
         </div>
       </main>
 
-      <!-- Footer -->
-      <footer class="mt-2 flex justify-between items-center text-xs text-zinc-500 dark:text-zinc-400 shrink-0 px-1.5 select-none">
-        <!-- Status indicator & Version info -->
-        <div class="flex items-center gap-3">
-          <div class="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider">
-            <span
-              class="w-1.5 h-1.5 rounded-full"
-              :class="[fix.running ? 'bg-sky-500 animate-pulse' : (fix.isCancelling ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500')]"
-            />
-            <span class="text-zinc-500 dark:text-zinc-400 font-mono tracking-widest">
-              {{ fix.running ? 'FIXING' : (fix.isCancelling ? 'CANCELLING' : 'READY') }}
-            </span>
-          </div>
-          <span class="text-zinc-300 dark:text-zinc-800">|</span>
-          <span class="text-[10px] font-mono text-zinc-400 dark:text-zinc-500 font-semibold">
-            v{{ app.configMeta.app_version }} (cfg: {{ app.configMeta.version }})
-            <span v-if="app.configMeta.build_tag" class="text-sky-500 dark:text-sky-400 font-bold ml-1">
-              [TEST {{ app.configMeta.build_tag }}]
-            </span>
-            <span v-else-if="isDev" class="text-amber-500 dark:text-amber-400 font-bold ml-1">
-              [DEV]
-            </span>
-          </span>
-        </div>
-
-        <div class="flex items-center gap-2.5">
-          <!-- Support button -->
-          <button
-            @click="app.openSupport"
-            class="group px-2.5 py-1 rounded-full border border-pink-400/20 dark:border-pink-500/20 bg-pink-500/5 text-pink-600 dark:text-pink-400 hover:bg-pink-500/15 dark:hover:bg-pink-500/25 hover:border-pink-400/40 dark:hover:border-pink-500/40 transition-all font-bold text-[10px] flex items-center gap-1 select-none"
-          >
-            <svg class="w-3 h-3 group-hover:scale-110 transition-transform" fill="currentColor" viewBox="0 0 24 24">
-              <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
-            </svg>
-            {{ $t('app.support') }}
-          </button>
-
-          <!-- Check Update button -->
-          <button
-            @click="manualCheckUpdate"
-            :disabled="update.checking || showUpToDateFeedback"
-            class="group px-2.5 py-1 rounded-full border transition-all font-bold text-[10px] flex items-center gap-1 active:scale-[0.97]"
-            :class="[
-              update.checking
-                ? 'border-zinc-200 dark:border-zinc-800 bg-zinc-100/50 dark:bg-zinc-900/50 text-zinc-400 dark:text-zinc-500 cursor-not-allowed'
-                : showUpToDateFeedback
-                  ? 'border-emerald-500 bg-emerald-500 text-white shadow-emerald-500/20'
-                  : 'border-sky-400/30 dark:border-sky-500/30 bg-sky-500/5 text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 dark:hover:bg-sky-500/25 hover:border-sky-400/50 dark:hover:border-sky-500/50'
-            ]"
-          >
-            <svg v-if="update.checking" class="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
-              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" />
-              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-            </svg>
-            <svg v-else-if="showUpToDateFeedback" class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" />
-            </svg>
-            <svg v-else class="w-3 h-3 group-hover:rotate-180 transition-transform duration-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-            </svg>
-            <span>
-              {{
-                update.checking
-                  ? $t('update.checking')
-                  : showUpToDateFeedback
-                    ? $t('update.up_to_date')
-                    : $t('update.check')
-              }}
-            </span>
-          </button>
-
-          <span class="text-zinc-300 dark:text-zinc-800">|</span>
-
-          <!-- Language select -->
-          <div class="flex items-center gap-1.5">
-            <svg class="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 5h12M9 3v2m1.048 9.5A18.022 18.022 0 016.412 9m6.088 9h7M11 21l5-10 5 10M12.751 5C11.783 10.77 8.07 15.61 3 18.129" />
-            </svg>
-            <select
-              :value="locale"
-              @change="changeLang"
-              class="bg-transparent border-none outline-none font-bold cursor-pointer appearance-none text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white transition-colors text-[11px]"
-            >
-              <option value="en" class="bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white">English</option>
-              <option value="zh" class="bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white">简体中文</option>
-              <option value="zh-Hant" class="bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white">繁體中文</option>
-              <option value="ja" class="bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white">日本語</option>
-              <option value="ko" class="bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white">한국어</option>
-              <option value="ua" class="bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white">Українська</option>
-            </select>
-          </div>
-
-          <span class="text-zinc-300 dark:text-zinc-800">|</span>
-
-          <!-- GitHub button -->
-          <button
-            @click="app.openGithub"
-            class="flex items-center justify-center w-6 h-6 hover:text-zinc-900 dark:hover:text-white transition-colors rounded hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60"
-            title="GitHub Repository"
-          >
-            <svg class="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24">
-              <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
-            </svg>
-          </button>
-
-          <!-- Theme toggle button -->
-          <button
-            @click="toggleTheme"
-            class="flex items-center justify-center w-6 h-6 hover:text-zinc-900 dark:hover:text-white transition-colors rounded hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60"
-            :title="$t('settings.theme')"
-          >
-            <svg v-if="!settings.light_theme" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
-            </svg>
-            <svg v-else class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-            </svg>
-          </button>
-        </div>
-      </footer>
+      <AppFooter
+        :is-dev="isDev"
+        :show-up-to-date-feedback="showUpToDateFeedback"
+        @check-update="manualCheckUpdate"
+        @change-lang="changeLang"
+        @toggle-theme="toggleTheme"
+      />
     </div>
   </div>
 
   <UpdateModal />
   <SlotOverlapDrawer />
-
-  <!-- Window-level Drag and Drop Overlay -->
-  <Transition name="fade">
-    <div
-      v-if="app.isDragging"
-      class="fixed inset-x-0 top-8 bottom-0 z-[80] bg-zinc-950/50 dark:bg-black/70 backdrop-blur-md flex items-center justify-center p-6 select-none pointer-events-none"
-    >
-      <div class="max-w-sm w-full bg-white/95 dark:bg-[#12141c]/95 border-2 border-dashed border-sky-500/80 dark:border-sky-400/80 rounded-2xl p-7 flex flex-col items-center gap-3.5 text-center shadow-2xl shadow-sky-500/10">
-        <div class="w-14 h-14 rounded-2xl bg-sky-500/10 dark:bg-sky-400/10 border border-sky-500/20 dark:border-sky-400/20 flex items-center justify-center text-sky-500 dark:text-sky-400 shadow-inner">
-          <svg class="w-7 h-7 animate-pulse" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
-            <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v6m-3-3l3 3 3-3" />
-          </svg>
-        </div>
-        <div>
-          <h3 class="text-base font-bold text-zinc-900 dark:text-white tracking-wide">
-            {{ $t('app.drop_folder_here') }}
-          </h3>
-          <p class="text-[11.5px] text-zinc-500 dark:text-zinc-400 mt-1 font-mono">
-            {{ $t('app.drag_hint') }}
-          </p>
-        </div>
-      </div>
-    </div>
-  </Transition>
-
-  <!-- Toast notifications -->
-  <div class="fixed top-12 right-4 z-[999] flex flex-col gap-2 pointer-events-none max-w-sm w-full px-4 select-none">
-    <TransitionGroup name="toast" tag="div" class="flex flex-col gap-2 w-full items-end">
-      <div
-        v-for="t in app.toasts"
-        :key="t.id"
-        class="pointer-events-auto px-4 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 backdrop-blur-md shadow-lg flex items-center gap-2.5 animate-in slide-in-from-right duration-200 font-sans text-xs font-bold leading-none"
-        :class="[
-          t.type === 'success'
-            ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-600 dark:text-emerald-400 shadow-emerald-500/5'
-            : t.type === 'error'
-              ? 'bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400 shadow-rose-500/5'
-              : 'bg-sky-500/10 border-sky-500/20 text-sky-600 dark:text-sky-400 shadow-sky-500/5'
-        ]"
-      >
-        <svg v-if="t.type === 'success'" class="w-4 h-4 text-emerald-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-        </svg>
-        <svg v-else-if="t.type === 'error'" class="w-4 h-4 text-rose-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
-        </svg>
-        <svg v-else class="w-4 h-4 text-sky-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-        </svg>
-        <span class="truncate pr-1">{{ t.message }}</span>
-      </div>
-    </TransitionGroup>
-  </div>
+  <DragOverlay />
+  <ToastStack />
 </template>

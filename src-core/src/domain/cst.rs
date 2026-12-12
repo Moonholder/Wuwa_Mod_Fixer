@@ -1,8 +1,11 @@
 // src-core/src/domain/cst.rs
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::{domain::control_flow::ControlFlowBlock, utils::ini_parser::parse_line_ref};
+use crate::{
+    domain::control_flow::ControlFlowBlock,
+    infra::ini_syntax::{parse_line, parse_line_ref},
+};
 
 /// Concrete Syntax Tree representation of an INI section.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,6 +242,12 @@ impl IniCstSection {
         self.name.to_ascii_lowercase().starts_with("textureoverrideshapekey")
     }
 
+    /// Returns true if section represents a dhash `[Filter*]` section.
+    #[inline]
+    pub fn is_filter_section(&self) -> bool {
+        self.name.to_ascii_lowercase().starts_with("filter")
+    }
+
     /// Checks whether section matches the specified texture hash.
     #[inline]
     pub fn matches_texture_hash(&self, target_hash: &str) -> bool {
@@ -263,6 +272,18 @@ impl IniCstSection {
     pub fn as_component_view_mut(&mut self) -> crate::domain::sections::ComponentSectionView<'_> {
         let comp_id = self.component_id().unwrap_or(0);
         crate::domain::sections::ComponentSectionView::new(self, comp_id)
+    }
+
+    /// Returns true if the section contains any `ps-t[...]` dhash filter binding.
+    #[inline]
+    pub fn has_any_filter_binding(&self) -> bool {
+        self.lines.iter().any(|line| {
+            let (k, _, _) = parse_line_ref(line);
+            k.is_some_and(|key| {
+                let t = key.trim();
+                t.len() >= 6 && t[..5].eq_ignore_ascii_case("ps-t[") && t.ends_with(']')
+            })
+        })
     }
 
     /// Checks whether section matches any hash in the provided set.
@@ -577,6 +598,10 @@ impl IniCstDocument {
         self.sections.iter().filter(|s| s.is_texture_override())
     }
 
+    pub fn iter_filters(&self) -> impl Iterator<Item = &IniCstSection> {
+        self.sections.iter().filter(|s| s.is_filter_section())
+    }
+
     pub fn iter_texture_overrides_mut(&mut self) -> impl Iterator<Item = &mut IniCstSection> {
         self.sections.iter_mut().filter(|s| s.is_texture_override())
     }
@@ -663,9 +688,11 @@ impl IniCstDocument {
     /// Extracts resource buffer paths and strides matching the buffer type.
     pub fn collect_resource_buffers(
         &self,
-        buf_type: crate::collector::BufferType,
+        buf_type: crate::domain::mesh_buffer::BufferType,
         ini_path: &std::path::Path,
     ) -> Vec<(std::path::PathBuf, Option<usize>)> {
+        use crate::domain::mesh_buffer::BufferType;
+
         let mut results = Vec::new();
         let base_dir = ini_path.parent().unwrap_or_else(|| std::path::Path::new("."));
 
@@ -680,18 +707,16 @@ impl IniCstDocument {
             }
 
             match buf_type {
-                crate::collector::BufferType::Blend => lower.starts_with("resourceblendbuffer"),
-                crate::collector::BufferType::TexCoord => lower.starts_with("resourcetexcoordbuffer"),
-                crate::collector::BufferType::Position => lower.starts_with("resourcepositionbuffer"),
-                crate::collector::BufferType::Index => lower.starts_with("resourceindexbuffer"),
-                crate::collector::BufferType::BlendRemapForward => lower.starts_with("resourceblendremapforwardbuffer"),
-                crate::collector::BufferType::Color => lower.starts_with("resourcecolorbuffer"),
-                crate::collector::BufferType::Vector => lower.starts_with("resourcevectorbuffer"),
-                crate::collector::BufferType::ShapeKeyOffset => lower.starts_with("resourceshapekeyoffsetbuffer"),
-                crate::collector::BufferType::ShapeKeyVertexId => lower.starts_with("resourceshapekeyvertexidbuffer"),
-                crate::collector::BufferType::ShapeKeyVertexOffset => {
-                    lower.starts_with("resourceshapekeyvertexoffsetbuffer")
-                }
+                BufferType::Blend => lower.starts_with("resourceblendbuffer"),
+                BufferType::TexCoord => lower.starts_with("resourcetexcoordbuffer"),
+                BufferType::Position => lower.starts_with("resourcepositionbuffer"),
+                BufferType::Index => lower.starts_with("resourceindexbuffer"),
+                BufferType::BlendRemapForward => lower.starts_with("resourceblendremapforwardbuffer"),
+                BufferType::Color => lower.starts_with("resourcecolorbuffer"),
+                BufferType::Vector => lower.starts_with("resourcevectorbuffer"),
+                BufferType::ShapeKeyOffset => lower.starts_with("resourceshapekeyoffsetbuffer"),
+                BufferType::ShapeKeyVertexId => lower.starts_with("resourceshapekeyvertexidbuffer"),
+                BufferType::ShapeKeyVertexOffset => lower.starts_with("resourceshapekeyvertexoffsetbuffer"),
             }
         };
 
@@ -708,8 +733,8 @@ impl IniCstDocument {
     }
 
     /// Collects draw indexed ranges across component override sections.
-    pub fn collect_component_indices(&self) -> std::collections::HashMap<u8, (usize, usize)> {
-        let mut comp_map = std::collections::HashMap::new();
+    pub fn collect_component_indices(&self) -> HashMap<u8, (usize, usize)> {
+        let mut comp_map = HashMap::new();
 
         for sec in &self.sections {
             if let Some(comp_id) = sec.component_id() {
@@ -717,19 +742,9 @@ impl IniCstDocument {
                 let mut max_end_offset = 0;
 
                 for line in &sec.lines {
-                    if let Some(pos) = line.find("drawindexed") {
-                        if let Some(eq_pos) = line[pos..].find('=') {
-                            let val_str = &line[pos + eq_pos + 1..];
-                            let parts: Vec<&str> = val_str.split(',').collect();
-                            if parts.len() >= 2 {
-                                if let (Ok(count), Ok(offset)) =
-                                    (parts[0].trim().parse::<usize>(), parts[1].trim().parse::<usize>())
-                                {
-                                    min_offset = min_offset.min(offset);
-                                    max_end_offset = max_end_offset.max(offset + count);
-                                }
-                            }
-                        }
+                    if let Some((count, offset)) = parse_drawindexed_pair(line) {
+                        min_offset = min_offset.min(offset);
+                        max_end_offset = max_end_offset.max(offset + count);
                     }
                 }
 
@@ -741,19 +756,112 @@ impl IniCstDocument {
         comp_map
     }
 
-    /// Collects vertex group offsets across component override sections.
-    pub fn collect_vg_offsets(&self) -> std::collections::HashMap<u8, u16> {
-        let mut offsets = std::collections::HashMap::new();
+    /// Collects draw indexed ranges restricted to `$swapvar == <draw_block_index>` branches.
+    pub fn collect_component_indices_for_swapvar(&self, draw_block_index: &str) -> HashMap<u8, (usize, usize)> {
+        let mut comp_map = HashMap::new();
+        let target = draw_block_index.trim();
+
+        for sec in &self.sections {
+            let Some(comp_id) = sec.component_id() else {
+                continue;
+            };
+            let mut min_offset = usize::MAX;
+            let mut max_end_offset = 0;
+            let mut branch_stack: Vec<Option<bool>> = Vec::new();
+
+            for line in &sec.lines {
+                let trimmed = line.split(';').next().unwrap_or("").trim();
+                let lower = trimmed.to_ascii_lowercase();
+
+                if let Some(cond) = strip_if_prefix(&lower) {
+                    branch_stack.push(eval_swapvar_branch(cond, target));
+                } else if let Some(cond) = strip_elif_prefix(&lower) {
+                    if let Some(top) = branch_stack.last_mut() {
+                        if top.is_some() {
+                            *top = eval_swapvar_branch(cond, target);
+                        }
+                    }
+                } else if lower == "else" {
+                    if let Some(top) = branch_stack.last_mut() {
+                        if top.is_some() {
+                            *top = Some(false);
+                        }
+                    }
+                } else if lower == "endif" {
+                    branch_stack.pop();
+                } else if branch_stack.iter().any(|f| *f == Some(true))
+                    && !branch_stack.iter().any(|f| *f == Some(false))
+                {
+                    if let Some((count, offset)) = parse_drawindexed_pair(line) {
+                        min_offset = min_offset.min(offset);
+                        max_end_offset = max_end_offset.max(offset + count);
+                    }
+                }
+            }
+
+            if min_offset != usize::MAX {
+                comp_map.insert(comp_id as u8, (max_end_offset - min_offset, min_offset));
+            }
+        }
+
+        comp_map
+    }
+
+    /// Collects all unique lowercase `hash = ...` values from already-parsed sections without re-scanning raw text.
+    pub fn extract_hashes(&self) -> HashSet<String> {
+        let mut hashes = HashSet::new();
+        for sec in &self.sections {
+            for line in &sec.lines {
+                let (k, v, _) = parse_line_ref(line);
+                if let (Some(key), Some(val)) = (k, v) {
+                    if key.eq_ignore_ascii_case("hash") {
+                        let h = val.trim().to_ascii_lowercase();
+                        if !h.is_empty() {
+                            hashes.insert(h);
+                        }
+                    }
+                }
+            }
+        }
+        hashes
+    }
+
+    /// Collects vertex group offsets across component override sections (including namespaced `$\...\vg_offset`).
+    pub fn collect_vg_offsets(&self) -> HashMap<u8, u16> {
+        let mut offsets = HashMap::new();
         for sec in &self.sections {
             if let Some(comp_id) = sec.component_id() {
-                if let Some(val_str) = sec.get_unquoted_value("vg_offset") {
-                    if let Ok(offset_val) = val_str.trim().parse::<u16>() {
-                        offsets.insert(comp_id as u8, offset_val);
+                for line in &sec.lines {
+                    let (k, v, _) = parse_line_ref(line);
+                    if let (Some(key), Some(val)) = (k, v) {
+                        if key.to_ascii_lowercase().ends_with("vg_offset") {
+                            if let Ok(offset_val) = val.trim().parse::<u16>() {
+                                offsets.insert(comp_id as u8, offset_val);
+                            }
+                        }
                     }
                 }
             }
         }
         offsets
+    }
+
+    /// Collects custom shapekey IDs explicitly registered in the INI (e.g. `$\WWMIv1\shapekey_id = 105`).
+    pub fn collect_custom_shapekey_ids(&self) -> HashSet<u32> {
+        let mut ids = HashSet::new();
+        for sec in &self.sections {
+            for line in &sec.lines {
+                let (k, v, _) = parse_line_ref(line);
+                if let (Some(key), Some(val)) = (k, v) {
+                    if key.to_ascii_lowercase().ends_with("shapekey_id") {
+                        if let Ok(id) = val.trim().parse::<u32>() {
+                            ids.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        ids
     }
 
     /// Replaces values for the specified key across lines while preserving indentation and comments.
@@ -774,7 +882,7 @@ impl IniCstDocument {
                 (line.as_str(), None)
             };
 
-            let (k, v, comment) = crate::utils::ini_parser::parse_line(clean_line);
+            let (k, v, comment) = parse_line(clean_line);
             if let (Some(key), Some(val)) = (k, v) {
                 if key.eq_ignore_ascii_case(target_key) {
                     if let Some(new_val) = replacer(val.trim()) {
@@ -960,6 +1068,123 @@ k3 = v3
         let mut legacy_doc = IniCstDocument::parse(legacy_ini);
         assert!(legacy_doc.rewrite_section_content("CommandListSetupShapeKeys", setup_yaml));
         let rendered = legacy_doc.to_string();
-        assert!(!IniCstDocument::parse(&rendered).rewrite_section_content("CommandListSetupShapeKeysBatch", setup_yaml));
+        assert!(
+            !IniCstDocument::parse(&rendered).rewrite_section_content("CommandListSetupShapeKeysBatch", setup_yaml)
+        );
+    }
+
+    #[test]
+    fn collect_vg_offsets_matches_namespaced_and_skips_comments() {
+        let ini = r#"
+[TextureOverrideComponent0]
+$\WWMIv1\vg_offset = 10
+
+[TextureOverrideComponent6]
+$\WWMIv1\vg_offset = 139
+
+[TextureOverrideComponent7]
+; $\WWMIv1\vg_offset = 250
+vg_offset = 42
+"#;
+        let doc = IniCstDocument::parse(ini);
+        let offsets = doc.collect_vg_offsets();
+        assert_eq!(offsets.get(&0), Some(&10));
+        assert_eq!(offsets.get(&6), Some(&139));
+        assert_eq!(offsets.get(&7), Some(&42));
+    }
+
+    #[test]
+    fn collect_component_indices_for_swapvar_isolates_matching_branch() {
+        let ini = r#"
+[TextureOverrideComponent0]
+if $swapvar == 0
+    drawindexed = 100, 50, 0
+else if $swapvar == 1
+    if $nested
+        drawindexed = 300, 200, 0
+    endif
+elif $swapvar == 10
+    drawindexed = 999, 900, 0
+else
+    drawindexed = 50, 600, 0
+endif
+"#;
+        let doc = IniCstDocument::parse(ini);
+        let branch0 = doc.collect_component_indices_for_swapvar("0");
+        assert_eq!(branch0.get(&0), Some(&(100, 50)));
+
+        let branch1 = doc.collect_component_indices_for_swapvar("1");
+        assert_eq!(branch1.get(&0), Some(&(300, 200)));
+
+        let branch10 = doc.collect_component_indices_for_swapvar("10");
+        assert_eq!(branch10.get(&0), Some(&(999, 900)));
+    }
+
+    #[test]
+    fn collect_custom_shapekey_ids_extracts_active_assignments_only() {
+        let ini = r#"
+[CommandListSetShapeKey105]
+$\WWMIv1\shapekey_id = 105
+$\WWMIv1\shapekey_value = 1.000000
+
+[CommandListCustomSlider108]
+; Some comment
+shapekey_id = 108 ; trailing comment
+
+[CommentedOut]
+; $\WWMIv1\shapekey_id = 120
+
+[AnotherKey]
+$\WWMIv1\shapekey_id = 161
+"#;
+        let doc = IniCstDocument::parse(ini);
+        let parsed = doc.collect_custom_shapekey_ids();
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.contains(&105));
+        assert!(parsed.contains(&108));
+        assert!(parsed.contains(&161));
+        assert!(!parsed.contains(&120));
+    }
+}
+
+fn parse_drawindexed_pair(line: &str) -> Option<(usize, usize)> {
+    let (k, v, _) = parse_line_ref(line);
+    if k.is_some_and(|key| key.eq_ignore_ascii_case("drawindexed")) {
+        let mut parts = v?.split(',');
+        let count = parts.next()?.trim().parse::<usize>().ok()?;
+        let offset = parts.next()?.trim().parse::<usize>().ok()?;
+        return Some((count, offset));
+    }
+    None
+}
+
+fn strip_if_prefix(lower: &str) -> Option<&str> {
+    let rest = lower.strip_prefix("if")?;
+    if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+fn strip_elif_prefix(lower: &str) -> Option<&str> {
+    if let Some(rest) = lower.strip_prefix("else if") {
+        if rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim());
+        }
+    } else if let Some(rest) = lower.strip_prefix("elif") {
+        if rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn eval_swapvar_branch(cond: &str, target: &str) -> Option<bool> {
+    let (lhs, rhs) = cond.split_once("==")?;
+    if lhs.trim() == "$swapvar" {
+        Some(rhs.trim() == target)
+    } else {
+        None
     }
 }

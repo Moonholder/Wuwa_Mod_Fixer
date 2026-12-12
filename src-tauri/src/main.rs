@@ -5,6 +5,7 @@ mod commands;
 pub mod error;
 pub mod lifecycle;
 pub mod platform;
+pub mod services;
 pub mod settings;
 
 use tauri::Emitter;
@@ -51,7 +52,7 @@ fn run_gui_mode(is_dev: bool) {
     // Load local config synchronously before GUI starts
     {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(core::config_loader::init_config());
+        rt.block_on(core::config::init_config());
     }
 
     if !platform::check_single_instance() {
@@ -134,9 +135,9 @@ fn run_gui_mode(is_dev: bool) {
                     std::thread::spawn(move || {
                         loop {
                             std::thread::sleep(std::time::Duration::from_millis(300));
-                            if core::config_loader::CONFIG_CHANGED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            if core::config::CONFIG_CHANGED.swap(false, std::sync::atomic::Ordering::SeqCst) {
                                 let _ = handle_dev.emit("config:reloaded", ());
-                                println!(
+                                log::info!(
                                     "[TAURI] Auto-reload signal captured! Emitted config:reloaded to Vue frontend."
                                 );
                             }
@@ -149,15 +150,15 @@ fn run_gui_mode(is_dev: bool) {
                     tauri::async_runtime::spawn(async move {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(8),
-                            core::config_loader::force_reload_remote_config(),
+                            core::config::force_reload_remote_config(),
                         )
                         .await;
-                        let status = core::config_loader::check_update_status();
+                        let status = core::config::check_update_status();
                         let _ = handle.emit("config:reloaded", ());
                         let _ = handle.emit("startup:done", status);
                     });
                 } else {
-                    let _ = handle.emit("startup:done", core::config_loader::check_update_status());
+                    let _ = handle.emit("startup:done", core::config::check_update_status());
                 }
                 Ok(())
             })
@@ -201,7 +202,7 @@ fn run_gui_mode(is_dev: bool) {
 
 // ── Logger ──────────────────────────────────────────────────────────────────
 
-pub static GUI_LOG_TX: arc_swap::ArcSwapOption<tokio::sync::broadcast::Sender<String>> =
+pub static GUI_LOG_TX: arc_swap::ArcSwapOption<tokio::sync::broadcast::Sender<commands::fix::LogPayload>> =
     arc_swap::ArcSwapOption::const_empty();
 
 struct DualLogger {
@@ -220,7 +221,10 @@ impl log::Log for DualLogger {
         if self.is_cli {
             eprintln!("{msg}");
         } else if let Some(tx) = &*GUI_LOG_TX.load() {
-            let _ = tx.send(msg);
+            let _ = tx.send(commands::fix::LogPayload {
+                level: record.level().as_str().to_string(),
+                message: msg,
+            });
         }
     }
     fn flush(&self) {}

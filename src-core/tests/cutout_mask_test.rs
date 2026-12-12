@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use wuwa_mod_core::{
-    config_loader::{CharacterConfig, FallbackMaskRule, TextureNode},
-    domain::{context::ModContext, pipeline::PipelineFixer},
+    config::{CharacterConfig, FallbackMaskRule, TextureNode},
+    domain::{context::ModContext, options::FixerOptions, pipeline::PipelineFixer},
     fixers::{cutout_mask::CutoutMaskFixer, traits::FixerContext},
 };
 
@@ -14,6 +14,7 @@ fn make_test_config(hash: &str) -> CharacterConfig {
         hash: hash.to_string(),
         resource_name: "Resource_Mask_White".to_string(),
         filename: "Textures/mask_white.png".to_string(),
+        ..Default::default()
     }]);
 
     let mut node = TextureNode::default();
@@ -45,15 +46,11 @@ hash = 7e400733
 
     // Initial run: automatically injects missing mask
     {
-        let mut mod_ctx = ModContext::new(
+        let mut mod_ctx = ModContext::with_options(
             &ini_path,
             ini_content.to_string(),
             original_hashes.clone(),
-            true,
-            false,
-            false,
-            0,
-            true,
+            FixerOptions::new(true, true, false, false, 0),
         );
 
         let mut ctx = FixerContext::new(&mut mod_ctx, &config, "TestChar");
@@ -76,7 +73,12 @@ hash = 7e400733
     // Second run: idempotence test with zero modifications
     {
         let current_ini = std::fs::read_to_string(&ini_path).unwrap();
-        let mut mod_ctx2 = ModContext::new(&ini_path, current_ini, original_hashes, true, false, false, 0, true);
+        let mut mod_ctx2 = ModContext::with_options(
+            &ini_path,
+            current_ini,
+            original_hashes,
+            FixerOptions::new(true, true, false, false, 0),
+        );
 
         let mut ctx2 = FixerContext::new(&mut mod_ctx2, &config, "TestChar");
         let fixer = CutoutMaskFixer;
@@ -114,15 +116,11 @@ this = null
     let config = make_test_config("d63a624a");
     let original_hashes = HashSet::new();
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "TestChar");
@@ -170,15 +168,11 @@ filename = Textures/CustomMask.png
     let config = make_test_config("d63a624a");
     let original_hashes = HashSet::new();
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "TestChar");
@@ -217,15 +211,11 @@ this = ResourceMyCutout
     let config = make_test_config("d63a624a");
     let original_hashes = HashSet::new();
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        0,
-        true,
+        FixerOptions::new(true, true, false, false, 0),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "TestChar");

@@ -116,7 +116,10 @@ mod tests {
                 sig: sig.clone(),
             },
         );
-        assert_eq!(anchor_line, format!("    ; @wmf(rule=r,rev=2,base_rev=1,orig=ps-t6,sig={sig})"));
+        assert_eq!(
+            anchor_line,
+            format!("    ; @wmf(rule=r,rev=2,base_rev=1,orig=ps-t6,sig={sig})")
+        );
         let parsed = parse_wmf_anchor_line(&anchor_line).unwrap();
         assert_eq!(parsed.rule_id, "r");
         assert_eq!(parsed.rev, 2);

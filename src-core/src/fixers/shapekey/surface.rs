@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    rebuilder::f16_to_f32,
+    math::f16_to_f32,
     transplant::{ComponentPartition, ReferenceAsset, SurfaceTransfer},
 };
 
@@ -237,7 +237,15 @@ pub fn repair_face_color(
     face_component: u32,
     colors: &mut [u8],
 ) -> usize {
-    repair_face_color_aligned(asset, positions, texcoords, candidates, face_component, [0.0; 3], colors)
+    repair_face_color_aligned(
+        asset,
+        positions,
+        texcoords,
+        candidates,
+        face_component,
+        [0.0; 3],
+        colors,
+    )
 }
 
 /// Variant of [`repair_face_color`] that shifts mod positions by `head_shift` before
@@ -383,7 +391,7 @@ pub fn repair_skin_tooth_red(colors: &mut [u8], texcoords: &[u8], teeth: &[u32])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::rebuilder::f32_to_f16;
+    use crate::fixers::shapekey::math::f32_to_f16;
 
     fn bytes(p: &[[f32; 3]]) -> Vec<u8> {
         p.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
@@ -430,10 +438,16 @@ mod tests {
             ..Default::default()
         };
         let mut p_shifted = bytes(&[[0.15, 2., 10.], [0., 2., 10.], [0.2, 2., 15.]]);
-        assert_eq!(repair_mouth_rest(&a, &shifted_map, &part, &[], &mut p_shifted, 1), (1, 0));
+        assert_eq!(
+            repair_mouth_rest(&a, &shifted_map, &part, &[], &mut p_shifted, 1),
+            (1, 0)
+        );
         assert_eq!(position(&p_shifted, 0), Some([-0.1, 2., 10.]));
         assert_eq!(&p_shifted[24..36], outside);
-        assert_eq!(repair_mouth_rest(&a, &shifted_map, &part, &[], &mut p_shifted, 1), (0, 0));
+        assert_eq!(
+            repair_mouth_rest(&a, &shifted_map, &part, &[], &mut p_shifted, 1),
+            (0, 0)
+        );
 
         // Fully custom-UV heads must leave mouth vertices untouched.
         let custom_map = SurfaceTransfer {
@@ -495,7 +509,10 @@ mod tests {
             uv_matched: (0..20).collect(),
             ..map
         };
-        assert_eq!(repair_mouth_rest(&a, &shifted_map, &part, &ib, &mut shifted_p, 1), (0, 20));
+        assert_eq!(
+            repair_mouth_rest(&a, &shifted_map, &part, &ib, &mut shifted_p, 1),
+            (0, 20)
+        );
         for (i, r) in rp.iter().enumerate() {
             assert!(distance(position(&shifted_p, i).unwrap(), [r[0] - 0.10, r[1], r[2]]) < 1e-8);
         }
@@ -525,7 +542,12 @@ mod tests {
                 [0.1, 2.0, 10.02], // inner-lip pocket
                 [0.0, 4.0, 12.0],  // official nose (must not touch custom UV overlay)
             ],
-            vec![([0.5, 0.95], 1), ([0.52, 0.50], 1), ([0.055, 0.495], 1), ([0.50, 0.81], 1)],
+            vec![
+                ([0.5, 0.95], 1),
+                ([0.52, 0.50], 1),
+                ([0.055, 0.495], 1),
+                ([0.50, 0.81], 1),
+            ],
         );
         a.colors = vec![
             [176, 51, 0, 255],

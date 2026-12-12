@@ -1,20 +1,21 @@
 // src-core/src/slot_fix/resolve.rs
 
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
-use serde::{Deserialize, Serialize};
 
 use crate::{
-    config_loader::{CharacterConfig, CompiledSlotRule},
+    config::{CharacterConfig, CompiledSlotRule},
     domain::cst::IniCstDocument,
     errors::FixerError,
-    utils::fs_utils,
+    infra::fs as fs_utils,
 };
 
 use super::{
-    engine::{apply_to_document_filtered, ComponentState},
+    analyzer::ComponentState,
+    engine::apply_to_document_filtered,
     manifest::{clear_session_manifest, load_session_manifest},
     session::{AmbiguousSlotItem, OverlapPolicy, SlotFixSession},
 };

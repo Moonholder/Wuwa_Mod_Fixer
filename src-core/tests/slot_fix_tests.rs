@@ -28,8 +28,8 @@ use std::{
 
 use wuwa_mod_core::{
     ModFixer,
-    config_loader::{CharacterConfig, CompiledSlotRule},
-    domain::cst::IniCstDocument,
+    config::{CharacterConfig, CompiledSlotRule},
+    domain::{cst::IniCstDocument, options::FixerOptions},
     events::NullEventSink,
     slot_fix::{self, AmbiguousSlotItem, OverlapDecision, OverlapPolicy, SlotFixSession},
 };
@@ -37,8 +37,8 @@ use wuwa_mod_core::{
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
 async fn hiyuki() -> (CharacterConfig, CompiledSlotRule) {
-    wuwa_mod_core::config_loader::init_config().await;
-    let cfg = wuwa_mod_core::config_loader::config();
+    wuwa_mod_core::config::init_config().await;
+    let cfg = wuwa_mod_core::config::config();
     let char_cfg = cfg
         .characters_ref()
         .get("Hiyuki")
@@ -49,9 +49,18 @@ async fn hiyuki() -> (CharacterConfig, CompiledSlotRule) {
         .clone()
         .expect("Hiyuki.slot_fix must be compiled into config.json by scripts/compile_config.js");
     assert_eq!(rule.latest_rev, 1);
-    assert_eq!(rule.closures.get(&0).unwrap().get("ps-t6").map(|s| s.as_str()), Some("ps-t7"));
-    assert_eq!(rule.closures.get(&0).unwrap().get("ps-t7").map(|s| s.as_str()), Some("ps-t8"));
-    assert_eq!(rule.closures.get(&0).unwrap().get("ps-t9").map(|s| s.as_str()), Some("ps-t10"));
+    assert_eq!(
+        rule.closures.get(&0).unwrap().get("ps-t6").map(|s| s.as_str()),
+        Some("ps-t7")
+    );
+    assert_eq!(
+        rule.closures.get(&0).unwrap().get("ps-t7").map(|s| s.as_str()),
+        Some("ps-t8")
+    );
+    assert_eq!(
+        rule.closures.get(&0).unwrap().get("ps-t9").map(|s| s.as_str()),
+        Some("ps-t10")
+    );
     assert_eq!(rule.valid_epochs.get("ps-t6"), Some(&vec![0]));
     assert_eq!(rule.valid_epochs.get("ps-t7"), Some(&vec![0, 1]));
     assert_eq!(rule.valid_epochs.get("ps-t8"), Some(&vec![1]));
@@ -88,19 +97,14 @@ fn apply(
 
 /// Runs the real production pipeline (hash replace -> slot fix -> ...) over a dir.
 async fn run_full_fix(dir: &Path, policy: OverlapPolicy) -> wuwa_mod_core::FixSummary {
-    wuwa_mod_core::config_loader::init_config().await;
-    let cfg = wuwa_mod_core::config_loader::config();
-    let fixer = ModFixer::with_event_sink(
+    wuwa_mod_core::config::init_config().await;
+    let cfg = wuwa_mod_core::config::config();
+    let fixer = ModFixer::from_options(
         cfg.characters_ref(),
-        false,
-        false,
-        false,
-        false,
-        0,
+        FixerOptions::default().with_slot_overlap_policy(policy),
         Arc::new(NullEventSink),
         Arc::new(AtomicBool::new(false)),
-    )
-    .with_slot_overlap_policy(policy);
+    );
     fixer.process_directory(dir)
 }
 
@@ -920,12 +924,7 @@ fn hiyuki_rev2(base_rule: &CompiledSlotRule) -> CompiledSlotRule {
                 ("ps-t9".to_string(), "ps-t10".to_string()),
             ]),
         ),
-        (
-            1,
-            HashMap::from([
-                ("ps-t8".to_string(), "ps-t9".to_string()),
-            ]),
-        ),
+        (1, HashMap::from([("ps-t8".to_string(), "ps-t9".to_string())])),
         (2, HashMap::new()),
     ]);
     rev2.valid_epochs = HashMap::from([
@@ -1100,4 +1099,154 @@ ps-t8 = ResourceB\n";
     assert!(items[0].candidate_epochs.is_empty());
     assert!(items[0].conflict_reason.is_some());
     assert_eq!(doc.to_string(), content, "file must remain pristine");
+}
+
+#[tokio::test]
+async fn cross_file_namespace_and_null_clear_in_command_list() {
+    let dir = temp_dir("cross_file_ns");
+    let mod_ini = dir.join("mod.ini");
+    let main_ini = dir.join("Main.ini");
+
+    let mod_content = "namespace = Hiyuki2\n\n\
+[TextureOverrideComponent3]\n\
+hash = 91cff509\n\
+match_first_index = 75486\n\
+match_index_count = 115707\n\
+run = CommandList\\HiyukiMain\\DrawComp3\n\n\
+[TextureOverrideComponent5]\n\
+hash = 91cff509\n\
+match_first_index = 289329\n\
+match_index_count = 56400\n\
+run = CommandList\\HiyukiMain\\DrawComp5\n";
+
+    // Main.ini intentionally carries zero `hash = ...` lines so character matching
+    // must traverse the cross-file namespace graph from mod.ini.
+    let main_content = "namespace = HiyukiMain\n\n\
+[CommandListDrawComp3]\n\
+run = CommandListSkin\n\n\
+[CommandListSkin]\n\
+run = CommandListSetTex4\n\n\
+[CommandListSetTex4]\n\
+ps-t0 = ResourceN\n\
+ps-t2 = ResourceM\n\
+ps-t1 = ResourceL\n\
+ps-t3 = ResourceD\n\
+; ps-t9 = ResourceWhite\n\
+ps-t8 = null\n\
+ps-t7 = null\n\
+ps-t6 = ResourceWhite\n\
+; ps-t5 = null\n\
+; ps-t4 = null\n\n\
+[CommandListDrawComp5]\n\
+run = CommandListSkirt\n\n\
+[CommandListSkirt]\n\
+run = CommandListSetTex5\n\n\
+[CommandListSetTex5]\n\
+if ps == 702\n\
+ps-t0 = ResourceL\n\
+ps-t1 = ResourceD\n\
+else\n\
+ps-t0 = ResourceN\n\
+ps-t2 = ResourceM\n\
+ps-t1 = ResourceL\n\
+ps-t3 = ResourceD\n\
+ps-t6 = ResourceWhite\n\
+ps-t7 = null\n\
+endif\n";
+
+    std::fs::write(&mod_ini, mod_content).unwrap();
+    std::fs::write(&main_ini, main_content).unwrap();
+
+    let summary = run_full_fix(&dir, OverlapPolicy::Ask).await;
+    assert_eq!(
+        summary.success_count, 1,
+        "Main.ini must be updated via mod.ini namespace link"
+    );
+    assert!(
+        summary.ambiguous_items.is_empty(),
+        "must resolve deterministically without prompt"
+    );
+
+    let updated_main = std::fs::read_to_string(&main_ini).unwrap();
+    assert_no_inline_anchor(&updated_main);
+    let doc = IniCstDocument::parse(&updated_main);
+
+    let set_tex4 = doc.get_section("CommandListSetTex4").unwrap();
+    assert_anchor_epoch(anchor_above(&set_tex4.lines, "ps-t7 = ResourceWhite"), "ps-t6", 1, 0);
+    assert!(
+        set_tex4.lines.iter().any(|l| l.trim() == "ps-t8 = null"),
+        "ps-t7 = null must shift to ps-t8 = null: {:#?}",
+        set_tex4.lines
+    );
+    assert!(
+        !set_tex4.lines.iter().any(|l| l.trim().starts_with("ps-t6 =")),
+        "ps-t6 must be replaced in CommandListSetTex4: {:#?}",
+        set_tex4.lines
+    );
+    assert!(
+        !set_tex4.lines.iter().any(|l| l.trim().starts_with("ps-t7 = null")),
+        "ps-t7 = null must be replaced in CommandListSetTex4: {:#?}",
+        set_tex4.lines
+    );
+
+    let set_tex5 = doc.get_section("CommandListSetTex5").unwrap();
+    assert_anchor_epoch(anchor_above(&set_tex5.lines, "ps-t7 = ResourceWhite"), "ps-t6", 1, 0);
+    assert_anchor_epoch(anchor_above(&set_tex5.lines, "ps-t8 = null"), "ps-t7", 1, 0);
+    assert!(
+        !set_tex5.lines.iter().any(|l| l.trim().starts_with("ps-t6 =")),
+        "ps-t6 must be replaced in CommandListSetTex5"
+    );
+
+    // Second run must be strictly idempotent.
+    let second = run_full_fix(&dir, OverlapPolicy::Ask).await;
+    assert_eq!(second.success_count, 0, "second run must be a no-op");
+    assert_eq!(std::fs::read_to_string(&main_ini).unwrap(), updated_main);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cross_file_shared_section_isolation() {
+    let dir = temp_dir("cross_file_shared");
+    let mod_ini = dir.join("mod.ini");
+    let main_ini = dir.join("Main.ini");
+
+    let mod_content = "namespace = Hiyuki2\n\n\
+[TextureOverrideComponent3]\n\
+hash = 91cff509\n\
+run = CommandList\\HiyukiMain\\DrawComp3\n\n\
+[TextureOverrideForeign]\n\
+hash = deadbeef\n\
+run = CommandList\\HiyukiMain\\SharedTex\n";
+
+    let main_content = "namespace = HiyukiMain\n\n\
+[CommandListDrawComp3]\n\
+run = CommandListSharedTex\n\n\
+[CommandListSharedTex]\n\
+ps-t6 = ResourceWhite\n\
+ps-t7 = null\n";
+
+    std::fs::write(&mod_ini, mod_content).unwrap();
+    std::fs::write(&main_ini, main_content).unwrap();
+
+    let summary = run_full_fix(&dir, OverlapPolicy::Ask).await;
+    assert_eq!(summary.success_count, 1);
+
+    let updated_main = std::fs::read_to_string(&main_ini).unwrap();
+    let doc = IniCstDocument::parse(&updated_main);
+
+    let shared_orig = doc.get_section("CommandListSharedTex").unwrap();
+    assert!(
+        shared_orig.lines.iter().any(|l| l.trim() == "ps-t6 = ResourceWhite"),
+        "foreign caller's shared section must stay untouched"
+    );
+    let shared_clone = doc
+        .get_section("CommandListSharedTex_hiyuki_slot_fix")
+        .expect("Hiyuki clone must be created in Main.ini");
+    assert!(
+        shared_clone.lines.iter().any(|l| l.trim() == "ps-t7 = ResourceWhite"),
+        "Hiyuki clone must be shifted"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

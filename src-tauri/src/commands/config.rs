@@ -5,7 +5,7 @@ use crate::error::AppError;
 
 #[tauri::command]
 pub async fn reload_remote_config() -> Result<String, AppError> {
-    core::config_loader::force_reload_remote_config()
+    core::config::force_reload_remote_config()
         .await
         .map(|_| "Config updated".to_string())
         .map_err(|e| AppError::Network(e.to_string()))
@@ -14,15 +14,15 @@ pub async fn reload_remote_config() -> Result<String, AppError> {
 // Emulates the original Iced "Refresh Config" feature
 #[tauri::command]
 pub async fn refresh_config() -> Result<ConfigMeta, AppError> {
-    core::config_loader::force_reload_remote_config()
+    core::config::force_reload_remote_config()
         .await
         .map_err(|e| AppError::Network(e.to_string()))?;
     Ok(get_config_meta())
 }
 
 #[tauri::command]
-pub fn get_update_status() -> core::config_loader::UpdateStatus {
-    core::config_loader::check_update_status()
+pub fn get_update_status() -> core::config::UpdateStatus {
+    core::config::check_update_status()
 }
 
 #[derive(Serialize)]
@@ -36,7 +36,7 @@ pub struct ConfigMeta {
 
 #[tauri::command]
 pub fn get_config_meta() -> ConfigMeta {
-    let cfg = core::config_loader::config();
+    let cfg = core::config::config();
     let ver = cfg.version_ref();
     ConfigMeta {
         version: ver.current_version.clone(),

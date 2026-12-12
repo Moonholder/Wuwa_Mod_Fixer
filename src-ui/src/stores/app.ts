@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { invoke } from '@tauri-apps/api/core'
 import { useSettingsStore } from './settings'
 import { useFixStore } from './fix'
-import { i18n } from '../i18n'
+import { getCurrentLocale, i18n } from '../i18n'
 
 export interface ToastItem {
   id: number
@@ -19,6 +19,7 @@ export interface ConfigMeta {
 }
 
 export interface FixOptionsState {
+  enableDhashConvert: boolean
   enableTextureOverride: boolean
   enableStableTexture: boolean
   enableRendering33Fix: boolean
@@ -42,6 +43,7 @@ export const useAppStore = defineStore('app', {
       build_tag: null as string | null,
     } as ConfigMeta,
     options: {
+      enableDhashConvert: false,
       enableTextureOverride: false,
       enableStableTexture: false,
       enableRendering33Fix: false,
@@ -106,6 +108,24 @@ export const useAppStore = defineStore('app', {
       invoke('open_url', { url })
     },
 
+    syncFromSettings(enableDhashConvert: boolean | null) {
+      this.options.enableDhashConvert = enableDhashConvert ?? true
+      this.options.enableStableTexture = false
+      if (this.options.enableDhashConvert) {
+        this.options.enableTextureOverride = false
+      }
+    },
+
+    async toggleDhashConvert() {
+      this.options.enableDhashConvert = !this.options.enableDhashConvert
+      if (this.options.enableDhashConvert) {
+        this.options.enableTextureOverride = false
+      }
+      const settings = useSettingsStore()
+      settings.enable_dhash_convert = this.options.enableDhashConvert
+      await settings.save()
+    },
+
     toggleTextureOverride() {
       if (this.options.enableStableTexture) return
       this.options.enableTextureOverride = !this.options.enableTextureOverride
@@ -156,7 +176,7 @@ export const useAppStore = defineStore('app', {
       if (force) {
         fix.clearLogs()
       }
-      const lang = currentLocale || (i18n.global.locale as any).value || 'en'
+      const lang = currentLocale || getCurrentLocale()
       try {
         const logs = await invoke<string[]>('get_intro_logs', { lang })
         const sections = logs

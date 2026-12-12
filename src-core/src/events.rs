@@ -4,13 +4,12 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
     mpsc::{Receiver, SyncSender, sync_channel},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ProgressReporter, domain::pipeline::PipelineStage};
+use crate::domain::pipeline::PipelineStage;
 
 /// Severity level for structured log / alert events
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,94 +308,6 @@ impl EventSink for MultiEventSink {
         for sink in &self.sinks {
             sink.emit(event.clone());
         }
-    }
-}
-
-/// Adapter: wraps a legacy `ProgressReporter` as an `EventSink` for backward compatibility
-pub struct LegacyProgressAdapter {
-    inner: Arc<dyn ProgressReporter>,
-}
-
-impl LegacyProgressAdapter {
-    pub fn new(inner: Arc<dyn ProgressReporter>) -> Self {
-        Self { inner }
-    }
-}
-
-impl EventSink for LegacyProgressAdapter {
-    fn emit(&self, event: PipelineEvent) {
-        match event {
-            PipelineEvent::Start { total, .. } => {
-                self.inner.set_total(total);
-            }
-            PipelineEvent::FileSuccess { .. } | PipelineEvent::FileSkipped { .. } | PipelineEvent::FileError { .. } => {
-                self.inner.increment();
-            }
-            PipelineEvent::Progress { current, total, .. } => {
-                let cur = self.inner.current();
-                if current > cur {
-                    for _ in 0..(current - cur) {
-                        self.inner.increment();
-                    }
-                }
-                if self.inner.total() != total {
-                    self.inner.set_total(total);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Adapter: wraps an `EventSink` as a `ProgressReporter`
-pub struct ProgressReporterSinkAdapter {
-    sink: Arc<dyn EventSink>,
-    current: AtomicUsize,
-    total: AtomicUsize,
-}
-
-impl ProgressReporterSinkAdapter {
-    pub fn new(sink: Arc<dyn EventSink>) -> Self {
-        Self {
-            sink,
-            current: AtomicUsize::new(0),
-            total: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl ProgressReporter for ProgressReporterSinkAdapter {
-    fn set_total(&self, total: usize) {
-        self.total.store(total, Ordering::Relaxed);
-        self.sink.emit(PipelineEvent::Start {
-            mode: "fix".to_string(),
-            total,
-            session_time: None,
-        });
-    }
-
-    fn increment(&self) {
-        let cur = self.current.fetch_add(1, Ordering::Relaxed) + 1;
-        let tot = self.total.load(Ordering::Relaxed);
-        let percent = if tot > 0 {
-            (cur as f64 / tot as f64 * 1000.0).round() / 10.0
-        } else {
-            100.0
-        };
-        self.sink.emit(PipelineEvent::Progress {
-            current: cur,
-            total: tot,
-            percent,
-            status_text: None,
-        });
-    }
-
-    fn current(&self) -> usize {
-        self.current.load(Ordering::Relaxed)
-    }
-
-    fn total(&self) -> usize {
-        self.total.load(Ordering::Relaxed)
     }
 }
 

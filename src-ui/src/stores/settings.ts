@@ -1,38 +1,19 @@
 import { defineStore } from 'pinia'
 import { invoke } from '@tauri-apps/api/core'
-import { i18n, SUPPORTED_LOCALES, type SupportedLocale } from '../i18n'
-
-/**
- * the closest supported locale code.
- */
-function mapLocale(raw: string): SupportedLocale {
-  const normalized = raw.trim()
-  if ((SUPPORTED_LOCALES as readonly string[]).includes(normalized)) {
-    return normalized as SupportedLocale
-  }
-  // Language-region matching
-  const upper = normalized.toUpperCase()
-  if (upper.startsWith('ZH')) {
-    if (upper.includes('TW') || upper.includes('HK') || upper.includes('HANT')) {
-      return 'zh-Hant'
-    }
-    return 'zh'
-  }
-  if (upper.startsWith('JA')) return 'ja'
-  if (upper.startsWith('KO')) return 'ko'
-  if (upper.startsWith('UA') || upper.startsWith('UK')) return 'ua'
-  return 'en'
-}
+import { setCurrentLocale } from '../i18n'
+import type { SlotOverlapPolicyPayload } from '../types/ipc'
 
 export interface Settings {
-  last_folder:    string | null
-  light_theme:    boolean | null
-  window_width:   number | null
-  window_height:  number | null
-  window_x:       number | null
-  window_y:       number | null
-  proxy_node:     string | null
-  language:       string | null
+  last_folder:           string | null
+  light_theme:           boolean | null
+  window_width:          number | null
+  window_height:         number | null
+  window_x:              number | null
+  window_y:              number | null
+  proxy_node:            string | null
+  language:              string | null
+  enable_dhash_convert:  boolean | null
+  slot_overlap_policy:   string | null
 }
 
 export const useSettingsStore = defineStore('settings', {
@@ -42,6 +23,8 @@ export const useSettingsStore = defineStore('settings', {
     window_x: null, window_y: null,
     proxy_node: 'direct',
     language: null,
+    enable_dhash_convert: null,
+    slot_overlap_policy: null,
   }),
 
   actions: {
@@ -49,19 +32,15 @@ export const useSettingsStore = defineStore('settings', {
       const s = await invoke<Settings>('get_settings')
       Object.assign(this, s)
       if (this.language) {
-        // @ts-ignore
-        i18n.global.locale.value = this.language
+        setCurrentLocale(this.language)
       } else {
         // Ask the Rust backend for the system-detected locale
         // (uses sys_locale which reads the real OS setting)
         try {
           const detected = await invoke<string>('get_detected_locale')
-          // @ts-ignore
-          i18n.global.locale.value = mapLocale(detected)
+          setCurrentLocale(detected)
         } catch {
-          const navLang = navigator.language
-          // @ts-ignore
-          i18n.global.locale.value = mapLocale(navLang)
+          setCurrentLocale(navigator.language)
         }
       }
     },
@@ -73,9 +52,11 @@ export const useSettingsStore = defineStore('settings', {
       await this.save()
     },
     async setLanguage(lang: string) {
-      this.language = lang
-      // @ts-ignore
-      i18n.global.locale.value = lang
+      this.language = setCurrentLocale(lang)
+      await this.save()
+    },
+    async setSlotOverlapPolicy(policy: SlotOverlapPolicyPayload) {
+      this.slot_overlap_policy = policy
       await this.save()
     }
   },

@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use wuwa_mod_core::{
-    config_loader::CharacterConfig,
-    domain::{context::ModContext, pipeline::PipelineFixer},
+    config::CharacterConfig,
+    domain::{context::ModContext, options::FixerOptions, pipeline::PipelineFixer},
     fixers::{aero_fix::AeroFixer, traits::FixerContext},
 };
 
@@ -65,15 +65,11 @@ filename = Index.buf
 
     // Initial run: applies fix and writes back TexCoord.buf
     {
-        let mut mod_ctx = ModContext::new(
+        let mut mod_ctx = ModContext::with_options(
             &ini_path,
             ini_content.clone(),
             original_hashes.clone(),
-            true,
-            false,
-            false,
-            1, // aero_fix_mode = 1 (TexCoord)
-            false,
+            FixerOptions::new(false, true, false, false, 1), // aero_fix_mode = 1 (TexCoord)
         );
 
         let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverFemale");
@@ -97,15 +93,11 @@ filename = Index.buf
     // Second run: must be idempotent and perform zero writes
     {
         let current_ini_content = std::fs::read_to_string(&ini_path).unwrap();
-        let mut mod_ctx2 = ModContext::new(
+        let mut mod_ctx2 = ModContext::with_options(
             &ini_path,
             current_ini_content,
             original_hashes.clone(),
-            true,
-            false,
-            false,
-            1,
-            false,
+            FixerOptions::new(false, true, false, false, 1),
         );
 
         let mut ctx2 = FixerContext::new(&mut mod_ctx2, &config, "RoverFemale");
@@ -144,15 +136,11 @@ drawindexed = 6, 0, 0
 
     // Initial run: Mode 2 texture override injection
     {
-        let mut mod_ctx = ModContext::new(
+        let mut mod_ctx = ModContext::with_options(
             &ini_path,
             ini_content.to_string(),
             original_hashes.clone(),
-            true,
-            false,
-            false,
-            2, // aero_fix_mode = 2 (Texture)
-            false,
+            FixerOptions::new(false, true, false, false, 2), // aero_fix_mode = 2 (Texture)
         );
 
         let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverFemale");
@@ -180,15 +168,11 @@ drawindexed = 6, 0, 0
     // Second run: must be strictly idempotent with zero modifications
     {
         let current_ini_content = std::fs::read_to_string(&ini_path).unwrap();
-        let mut mod_ctx2 = ModContext::new(
+        let mut mod_ctx2 = ModContext::with_options(
             &ini_path,
             current_ini_content,
             original_hashes.clone(),
-            true,
-            false,
-            false,
-            2,
-            false,
+            FixerOptions::new(false, true, false, false, 2),
         );
 
         let mut ctx2 = FixerContext::new(&mut mod_ctx2, &config, "RoverFemale");
@@ -225,15 +209,11 @@ drawindexed = 100, 0, 0
     let mut original_hashes = HashSet::new();
     original_hashes.insert("e5d5062a".to_string());
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        2, // Texture mode
-        false,
+        FixerOptions::new(false, true, false, false, 2), // Texture mode
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverFemale");
@@ -268,15 +248,11 @@ drawindexed = 6, 0, 0
     let config = CharacterConfig::default();
     let original_hashes = HashSet::new();
 
-    let mut mod_ctx = ModContext::new(
+    let mut mod_ctx = ModContext::with_options(
         &ini_path,
         ini_content.to_string(),
         original_hashes,
-        true,
-        false,
-        false,
-        1,
-        false,
+        FixerOptions::new(false, true, false, false, 1),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverMale");

@@ -1,22 +1,31 @@
 //! Shapekey pipeline fixer and unified subsystem facade.
+pub mod math;
 pub mod partition;
 pub mod rebuilder;
+pub mod reference_asset;
 pub mod surface;
+pub mod surface_transfer;
 pub mod transplant;
+
+use std::sync::LazyLock;
 
 use log::info;
 pub use partition::*;
 pub use rebuilder::*;
+use regex::Regex;
 pub use surface::*;
 pub use transplant::*;
 
 use crate::{
-    collector,
-    domain::pipeline::{PipelineFixer, PipelineStage},
+    domain::{
+        mesh_buffer::BufferType,
+        pipeline::{PipelineFixer, PipelineStage},
+    },
     errors::FixerError,
     fixers::traits::FixerContext,
-    utils::regex_patterns::*,
 };
+
+static RE_ARRAY_VAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^(\s*array\s*=\s*)\d+").unwrap());
 
 pub struct ShapeKeyFixer;
 
@@ -103,9 +112,9 @@ impl PipelineFixer for ShapeKeyFixer {
             ctx.mark_ini_modified();
         }
 
-        let offsets = ctx.collect_resource_buffers(collector::BufferType::ShapeKeyOffset);
-        let vertex_ids = ctx.collect_resource_buffers(collector::BufferType::ShapeKeyVertexId);
-        let vertex_offsets = ctx.collect_resource_buffers(collector::BufferType::ShapeKeyVertexOffset);
+        let offsets = ctx.collect_resource_buffers(BufferType::ShapeKeyOffset);
+        let vertex_ids = ctx.collect_resource_buffers(BufferType::ShapeKeyVertexId);
+        let vertex_offsets = ctx.collect_resource_buffers(BufferType::ShapeKeyVertexOffset);
 
         if offsets.is_empty() || vertex_ids.is_empty() || vertex_offsets.is_empty() {
             return Ok(ini_modified);
@@ -120,7 +129,7 @@ impl PipelineFixer for ShapeKeyFixer {
         }
 
         if let Some(mut fixer) = ShapeKeyRebuilder::new(config, ctx.char_name) {
-            let custom_shapekeys = collector::parse_custom_shapekey_ids(&ctx.ini().to_string());
+            let custom_shapekeys = ctx.ini().collect_custom_shapekey_ids();
             fixer.set_custom_shapekeys(custom_shapekeys);
             let off_bytes = ctx.read_buffer(offset_path)?.to_vec();
             let id_bytes = ctx.read_buffer(id_path)?.to_vec();
@@ -128,7 +137,7 @@ impl PipelineFixer for ShapeKeyFixer {
 
             let layout = ShapeKeyLayout::detect(&off_bytes);
             if fixer.needs_fix(&off_bytes) {
-                let positions = ctx.collect_resource_buffers(collector::BufferType::Position);
+                let positions = ctx.collect_resource_buffers(BufferType::Position);
                 let pos_path = positions.first().map(|(p, _)| p.clone()).or_else(|| {
                     offset_path
                         .parent()
@@ -140,23 +149,20 @@ impl PipelineFixer for ShapeKeyFixer {
                     _ => None,
                 };
 
-                let index_buffers = ctx.collect_resource_buffers(collector::BufferType::Index);
+                let index_buffers = ctx.collect_resource_buffers(BufferType::Index);
                 let index_bytes = index_buffers
                     .first()
                     .and_then(|(p, _)| ctx.read_buffer(p).ok())
                     .map(|s| s.to_vec());
 
-                let texcoord_buffers = ctx.collect_resource_buffers(collector::BufferType::TexCoord);
+                let texcoord_buffers = ctx.collect_resource_buffers(BufferType::TexCoord);
                 let tc_bytes = texcoord_buffers
                     .first()
                     .and_then(|(p, _)| ctx.read_buffer(p).ok())
                     .map(|s| s.to_vec());
 
-                let partition = partition::extract_component_partition(
-                    ctx,
-                    index_bytes.as_deref(),
-                    tc_bytes.as_deref(),
-                );
+                let partition =
+                    partition::extract_component_partition(ctx, index_bytes.as_deref(), tc_bytes.as_deref());
 
                 let result = fixer
                     .rebuild_buffers_partitioned(
@@ -171,11 +177,9 @@ impl PipelineFixer for ShapeKeyFixer {
                 if let (Some(part), Some(pos), Some(path), Some(ib), Some(reference)) =
                     (&partition, &pos_bytes, &pos_path, &index_bytes, &config.reference_asset)
                 {
-                    let face = match ctx.char_name {
-                        "RoverFemale" | "FRoverSkin1" => Some((2, 5)),
-                        "RoverMale" | "MRoverSkin1" => Some((1, 4)),
-                        _ => None,
-                    };
+                    let face = config
+                        .resolve_face_partition_components(ctx.char_name)
+                        .map(|(f, e)| (f as u32, e as u32));
                     if let (Some((face, eyes)), Ok(asset)) = (face, transplant::load_asset(reference)) {
                         // The rebuilt AA field carries the upper/lower identity,
                         // including when the input was historically converted.
@@ -194,19 +198,11 @@ impl PipelineFixer for ShapeKeyFixer {
                         let mut corrected = pos.clone();
                         let mut head_shift = [0.0f32; 3];
                         let mut color_include_face = true;
-                        if let Some(map) =
-                            transplant::transfer_legacy_surface(&asset, pos, &aligned, face, eyes)
-                        {
+                        if let Some(map) = transplant::transfer_legacy_surface(&asset, pos, &aligned, face, eyes) {
                             head_shift = map.head_shift;
                             color_include_face = !map.uv_untrusted || map.uv_coverage >= 0.50;
-                            let (lips, teeth) = surface::repair_mouth_rest(
-                                &asset,
-                                &map,
-                                &aligned,
-                                ib,
-                                &mut corrected,
-                                face,
-                            );
+                            let (lips, teeth) =
+                                surface::repair_mouth_rest(&asset, &map, &aligned, ib, &mut corrected, face);
                             if corrected != *pos {
                                 ctx.write_buffer_bytes(path, corrected.clone());
                                 info!("Aligned Rover neutral mouth: {lips} lip vertices, {teeth} rigid tooth vertices");
@@ -216,7 +212,7 @@ impl PipelineFixer for ShapeKeyFixer {
                         // Restore official face and tooth vertex colors (outline suppression masks,
                         // oral cavity tone masks, and ambient cavity shading).
                         // Crucial for idempotency: pass &corrected so spatial distances match on the 1st run.
-                        let color_buffers = ctx.collect_resource_buffers(collector::BufferType::Color);
+                        let color_buffers = ctx.collect_resource_buffers(BufferType::Color);
                         if let Some((color_path, stride)) = color_buffers.first() {
                             if stride.is_none_or(|s| s == 4) && color_path.exists() {
                                 let mut colors = ctx.read_buffer(color_path)?.to_vec();
@@ -256,8 +252,7 @@ impl PipelineFixer for ShapeKeyFixer {
                         }
 
                         if ctx.char_name == "MRoverSkin1" {
-                            let components = collector::parse_component_indices(&ctx.ini().to_string());
-                            if let Some(&(count, start)) = components.get(&0) {
+                            if let Some(&(count, start)) = ctx.component_indices().get(&0) {
                                 if let Some(raw) = ib.get(start * 4..(start + count) * 4) {
                                     let mut hair: Vec<u32> = raw
                                         .chunks_exact(4)
@@ -265,7 +260,7 @@ impl PipelineFixer for ShapeKeyFixer {
                                         .collect();
                                     hair.sort_unstable();
                                     hair.dedup();
-                                    let buffers = ctx.collect_resource_buffers(collector::BufferType::Vector);
+                                    let buffers = ctx.collect_resource_buffers(BufferType::Vector);
                                     if let Some((path, stride)) = buffers.first() {
                                         if stride.is_none_or(|s| s == 8) && path.exists() {
                                             let mut vectors = ctx.read_buffer(path)?.to_vec();

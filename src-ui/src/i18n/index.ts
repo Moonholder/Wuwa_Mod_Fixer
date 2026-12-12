@@ -22,3 +22,31 @@ export const i18n = createI18n({
     ua
   }
 })
+
+export function normalizeLocale(raw: string | null | undefined): SupportedLocale {
+  const normalized = (raw ?? '').trim()
+  if ((SUPPORTED_LOCALES as readonly string[]).includes(normalized)) {
+    return normalized as SupportedLocale
+  }
+  const upper = normalized.toUpperCase()
+  if (upper.startsWith('ZH')) {
+    if (upper.includes('TW') || upper.includes('HK') || upper.includes('HANT')) {
+      return 'zh-Hant'
+    }
+    return 'zh'
+  }
+  if (upper.startsWith('JA')) return 'ja'
+  if (upper.startsWith('KO')) return 'ko'
+  if (upper.startsWith('UA') || upper.startsWith('UK')) return 'ua'
+  return 'en'
+}
+
+export function getCurrentLocale(): SupportedLocale {
+  return normalizeLocale(i18n.global.locale.value)
+}
+
+export function setCurrentLocale(raw: string | null | undefined): SupportedLocale {
+  const next = normalizeLocale(raw)
+  i18n.global.locale.value = next
+  return next
+}

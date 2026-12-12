@@ -6,12 +6,12 @@ use std::{
 };
 
 use crate::{
-    config_loader::{CharacterConfig, CompiledSlotRule},
+    config::{CharacterConfig, CompiledSlotRule},
     domain::cst::IniCstDocument,
-    utils::regex_patterns::RE_HASH,
+    infra::ini_syntax::extract_ini_hashes,
 };
 
-use super::{engine::ComponentState, statement::parse_slot_statement};
+use super::{analyzer::ComponentState, statement::parse_slot_statement};
 
 /// Locates the earliest `.BAK` snapshot of the given .ini (same directory).
 pub fn find_earliest_backup(ini_path: &Path) -> Option<PathBuf> {
@@ -68,7 +68,10 @@ pub fn lineage_state(
     if let Some(c0) = rule.closures.get(&0) {
         let moved_away = slots.iter().any(|s_bak| {
             !current_slots.contains(s_bak)
-                && c0.get(s_bak).map(|s_dst| current_slots.contains(s_dst)).unwrap_or(false)
+                && c0
+                    .get(s_bak)
+                    .map(|s_dst| current_slots.contains(s_dst))
+                    .unwrap_or(false)
         });
         if moved_away {
             return Some(ComponentState::DeterminedEpoch(rule.latest_rev));
@@ -84,10 +87,7 @@ pub fn lineage_state(
         .map(|h| h.to_ascii_lowercase())
         .collect();
     if !old_hashes.is_empty() {
-        let backup_hashes: HashSet<String> = RE_HASH
-            .captures_iter(&text)
-            .map(|cap| cap[1].to_ascii_lowercase())
-            .collect();
+        let backup_hashes = extract_ini_hashes(&text);
         if backup_hashes.iter().any(|h| old_hashes.contains(h)) {
             return Some(ComponentState::DeterminedEpoch(0));
         }

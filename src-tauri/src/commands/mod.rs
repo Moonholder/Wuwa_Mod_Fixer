@@ -9,11 +9,15 @@ pub fn generate_handlers() -> impl Fn(tauri::ipc::Invoke) -> bool {
     tauri::generate_handler![
         // Fix operations
         fix::start_fix,
+        fix::preview_fix,
+        fix::verify_directory,
         fix::cancel_fix,
         fix::resolve_ambiguous_slots,
         // Rollback
         rollback::scan_backups,
+        rollback::scan_backups_by_package,
         rollback::do_rollback,
+        rollback::rollback_package,
         rollback::get_backup_size,
         rollback::clean_backups,
         // Config & locale

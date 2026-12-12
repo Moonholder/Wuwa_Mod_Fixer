@@ -1,13 +1,15 @@
 // src-core/src/slot_fix/session.rs
 
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use serde::{Deserialize, Serialize};
 
 use crate::events::{EventSink, PipelineEvent, SlotFixEvent};
+
+use super::cross_file::CrossFileIndex;
 
 /// What phase 1 does with a genuinely undecidable overlap slot
 /// (`Dom(M) ∩ Cod(M)`, e.g. a lone `ps-t7`).
@@ -112,7 +114,9 @@ pub struct SlotFixSession {
     pub policy: OverlapPolicy,
     pub root: PathBuf,
     sink: Option<Arc<dyn EventSink>>,
-    ambiguous: Mutex<Vec<AmbiguousSlotItem>>,
+    ambiguous: Arc<Mutex<Vec<AmbiguousSlotItem>>>,
+    skipped_slots: Arc<Mutex<Vec<(String, String, String)>>>,
+    pub cross_file: Option<Arc<CrossFileIndex>>,
 }
 
 impl Default for SlotFixSession {
@@ -122,7 +126,9 @@ impl Default for SlotFixSession {
             policy: OverlapPolicy::Ask,
             root: PathBuf::new(),
             sink: None,
-            ambiguous: Mutex::new(Vec::new()),
+            ambiguous: Arc::new(Mutex::new(Vec::new())),
+            skipped_slots: Arc::new(Mutex::new(Vec::new())),
+            cross_file: None,
         }
     }
 }
@@ -144,12 +150,33 @@ impl SlotFixSession {
             policy,
             root,
             sink: None,
-            ambiguous: Mutex::new(Vec::new()),
+            ambiguous: Arc::new(Mutex::new(Vec::new())),
+            skipped_slots: Arc::new(Mutex::new(Vec::new())),
+            cross_file: None,
+        }
+    }
+
+    /// Forks a per-package session sharing the batch ambiguity and skipped-slot queues
+    /// while attaching a package-scoped [`CrossFileIndex`].
+    pub fn fork_with_cross_file(&self, cross_file: Option<Arc<CrossFileIndex>>) -> Self {
+        Self {
+            session_ts: self.session_ts.clone(),
+            policy: self.policy,
+            root: self.root.clone(),
+            sink: self.sink.clone(),
+            ambiguous: Arc::clone(&self.ambiguous),
+            skipped_slots: Arc::clone(&self.skipped_slots),
+            cross_file,
         }
     }
 
     pub fn with_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.sink = Some(sink);
+        self
+    }
+
+    pub fn with_cross_file(mut self, cross_file: Arc<CrossFileIndex>) -> Self {
+        self.cross_file = Some(cross_file);
         self
     }
 
@@ -180,6 +207,31 @@ impl SlotFixSession {
 
     pub fn has_ambiguous(&self) -> bool {
         self.ambiguous.lock().map(|guard| !guard.is_empty()).unwrap_or(false)
+    }
+
+    pub fn record_skipped_slots(
+        &self,
+        abs_ini_path: &str,
+        section_name: &str,
+        slots: impl IntoIterator<Item = String>,
+    ) {
+        if let Ok(mut guard) = self.skipped_slots.lock() {
+            let sec_low = section_name.to_ascii_lowercase();
+            for slot in slots {
+                guard.push((abs_ini_path.to_string(), sec_low.clone(), slot.to_ascii_lowercase()));
+            }
+        }
+    }
+
+    pub fn skipped_slots_for_file(&self, file_path: &Path) -> HashSet<(String, String)> {
+        let Ok(guard) = self.skipped_slots.lock() else {
+            return HashSet::new();
+        };
+        guard
+            .iter()
+            .filter(|(abs, _, _)| Path::new(abs) == file_path)
+            .map(|(_, sec_low, slot_low)| (sec_low.clone(), slot_low.clone()))
+            .collect()
     }
 
     /// Path of `ini_path` relative to the session root (forward slashes).

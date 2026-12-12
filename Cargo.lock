@@ -6104,7 +6104,6 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "tokio",
- "walkdir",
  "windows-sys 0.59.0",
  "wuwa-mod-core",
 ]

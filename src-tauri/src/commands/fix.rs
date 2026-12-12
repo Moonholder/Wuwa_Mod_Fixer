@@ -1,29 +1,27 @@
-// fix.rs — start_fix command
-// Spawns ModFixer in blocking thread, streams log+progress via Tauri events
+// fix.rs — Typed Tauri commands driving core::FixApplicationService
+// Streams PipelineEvent + structured LogPayload via Tauri events and returns FixReport / VerifyReport.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use wuwa_mod_core as core;
-use wuwa_mod_core::{EventSink, ProgressReporter};
 
-#[derive(Clone, Serialize)]
+use crate::error::AppError;
+
+#[derive(Clone, Debug, Serialize)]
 pub struct LogPayload {
     pub level: String,
     pub message: String,
 }
 
-#[derive(Clone, Serialize)]
-pub struct ProgressPayload {
-    pub current: usize,
-    pub total: usize,
-}
-
-// Tauri-side EventSink & ProgressReporter: emits structured events and progress to frontend
 struct TauriEventSink {
     app: AppHandle,
     current: Arc<AtomicUsize>,
@@ -38,13 +36,6 @@ impl core::EventSink for TauriEventSink {
             core::PipelineEvent::Start { total, .. } => {
                 self.total.store(total, Ordering::Relaxed);
                 let _ = self.app.emit("fix:pipeline_event", &event);
-                let _ = self.app.emit(
-                    "fix:progress",
-                    ProgressPayload {
-                        current: self.current.load(Ordering::Relaxed),
-                        total,
-                    },
-                );
             }
             core::PipelineEvent::Progress { current, total, .. } => {
                 self.current.store(current, Ordering::Relaxed);
@@ -62,7 +53,6 @@ impl core::EventSink for TauriEventSink {
 
                 if should_emit {
                     let _ = self.app.emit("fix:pipeline_event", &event);
-                    let _ = self.app.emit("fix:progress", ProgressPayload { current, total });
                 }
             }
             core::PipelineEvent::FileStart { current, total, .. } => {
@@ -79,45 +69,11 @@ impl core::EventSink for TauriEventSink {
                     let _ = self.app.emit("fix:pipeline_event", &event);
                 }
             }
-            // Critical lifecycle and completion events are always dispatched immediately
+            // Critical lifecycle and completion events are always dispatched immediately.
             _ => {
                 let _ = self.app.emit("fix:pipeline_event", &event);
             }
         }
-    }
-}
-
-impl ProgressReporter for TauriEventSink {
-    fn set_total(&self, total: usize) {
-        self.emit(core::PipelineEvent::Start {
-            mode: "fix".to_string(),
-            total,
-            session_time: None,
-        });
-    }
-
-    fn increment(&self) {
-        let cur = self.current.fetch_add(1, Ordering::Relaxed) + 1;
-        let tot = self.total.load(Ordering::Relaxed);
-        let percent = if tot > 0 {
-            (cur as f64 / tot as f64 * 1000.0).round() / 10.0
-        } else {
-            100.0
-        };
-        self.emit(core::PipelineEvent::Progress {
-            current: cur,
-            total: tot,
-            percent,
-            status_text: None,
-        });
-    }
-
-    fn current(&self) -> usize {
-        self.current.load(Ordering::Relaxed)
-    }
-
-    fn total(&self) -> usize {
-        self.total.load(Ordering::Relaxed)
     }
 }
 
@@ -139,7 +95,122 @@ impl Drop for FixTaskCleanupGuard {
     }
 }
 
-use crate::error::AppError;
+pub fn validate_fix_request(request: &core::FixRequest) -> Result<(), AppError> {
+    if !request.target_dir.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "Target directory does not exist or is not a directory: {}",
+            request.target_dir.display()
+        )));
+    }
+    if request.options.enable_texture_override && request.options.enable_stable_texture {
+        return Err(AppError::InvalidInput(
+            "enable_texture_override and enable_stable_texture cannot be enabled together".to_string(),
+        ));
+    }
+    if request.options.aero_fix_mode > 2 {
+        return Err(AppError::InvalidInput(format!(
+            "Unsupported aero_fix_mode {}, expected 0..=2",
+            request.options.aero_fix_mode
+        )));
+    }
+    Ok(())
+}
+
+async fn execute_fix_request(
+    app: AppHandle,
+    state: tauri::State<'_, FixTaskState>,
+    mut request: core::FixRequest,
+    force_dry_run: bool,
+) -> Result<core::FixReport, AppError> {
+    if force_dry_run {
+        request.dry_run = true;
+        request.options.dry_run = true;
+    }
+    validate_fix_request(&request)?;
+
+    let cancel_token = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.cancel_flag.lock() {
+        if guard.is_some() {
+            return Err(AppError::FileLocked(core::localization::get_text_for_current_lang(
+                "app.task_already_running",
+                "已有修复任务正在运行，请勿重复触发！",
+            )));
+        }
+        *guard = Some(cancel_token.clone());
+    }
+
+    // Stream structured log payloads directly from `DualLogger`.
+    let (tx, mut rx) = tokio::sync::broadcast::channel::<LogPayload>(512);
+    crate::GUI_LOG_TX.store(Some(Arc::new(tx)));
+
+    let app_log = app.clone();
+    let log_task = tokio::spawn(async move {
+        let mut batch = Vec::new();
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(50));
+        loop {
+            tokio::select! {
+                res = rx.recv() => match res {
+                    Ok(payload) => {
+                        batch.push(payload);
+                        if batch.len() >= 200 {
+                            let _ = app_log.emit("fix:logs", std::mem::take(&mut batch));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                },
+                _ = interval.tick() => {
+                    if !batch.is_empty() {
+                        let _ = app_log.emit("fix:logs", std::mem::take(&mut batch));
+                    }
+                }
+            }
+        }
+        if !batch.is_empty() {
+            let _ = app_log.emit("fix:logs", batch);
+        }
+    });
+
+    let app_sink = app.clone();
+    let cancel_flag_clone = state.cancel_flag.clone();
+    let blocking_result = tokio::task::spawn_blocking(move || {
+        let _guard = FixTaskCleanupGuard {
+            cancel_flag: cancel_flag_clone,
+        };
+
+        let event_sink = Arc::new(TauriEventSink {
+            app: app_sink,
+            current: Arc::new(AtomicUsize::new(0)),
+            total: Arc::new(AtomicUsize::new(0)),
+            last_emit: std::sync::Mutex::new(std::time::Instant::now()),
+            last_filestart: std::sync::Mutex::new(std::time::Instant::now()),
+        });
+
+        let service = core::FixApplicationService::from_global_config();
+        if request.dry_run || request.options.dry_run {
+            service.preview(&request, event_sink, cancel_token)
+        } else {
+            service.execute(&request, event_sink, cancel_token)
+        }
+    })
+    .await;
+
+    // Ensure the broadcast sender is cleared so `log_task` drains and exits cleanly.
+    crate::GUI_LOG_TX.store(None);
+    let _ = log_task.await;
+
+    match blocking_result {
+        Ok(report) => {
+            let _ = app.emit("fix:report", &report);
+            let _ = app.emit("fix:done", ());
+            Ok(report)
+        }
+        Err(_) => {
+            let _ = app.emit("fix:done", ());
+            Err(AppError::Internal("Fix task panicked".to_string()))
+        }
+    }
+}
 
 #[tauri::command]
 pub async fn cancel_fix(state: tauri::State<'_, FixTaskState>) -> Result<(), AppError> {
@@ -155,104 +226,32 @@ pub async fn cancel_fix(state: tauri::State<'_, FixTaskState>) -> Result<(), App
 pub async fn start_fix(
     app: AppHandle,
     state: tauri::State<'_, FixTaskState>,
-    path: String,
-    enable_texture_override: bool,
-    enable_stable_texture: bool,
-    enable_fix_aemeath_mech: bool,
-    enable_rendering33_fix: bool,
-    aero_fix_mode: u8,
-    slot_overlap: Option<String>,
-) -> Result<(), AppError> {
-    let app2 = app.clone();
-    let slot_overlap_policy = slot_overlap
-        .as_deref()
-        .and_then(core::slot_fix::OverlapPolicy::parse)
-        .unwrap_or_default();
+    request: core::FixRequest,
+) -> Result<core::FixReport, AppError> {
+    execute_fix_request(app, state, request, false).await
+}
 
-    let cancel_token = Arc::new(AtomicBool::new(false));
-    if let Ok(mut guard) = state.cancel_flag.lock() {
-        if guard.is_some() {
-            return Err(AppError::FileLocked(core::localization::get_text_for_current_lang(
-                "app.task_already_running",
-                "已有修复任务正在运行，请勿重复触发！",
-            )));
-        }
-        *guard = Some(cancel_token.clone());
+#[tauri::command]
+pub async fn preview_fix(
+    app: AppHandle,
+    state: tauri::State<'_, FixTaskState>,
+    request: core::FixRequest,
+) -> Result<core::FixReport, AppError> {
+    execute_fix_request(app, state, request, true).await
+}
+
+#[tauri::command]
+pub async fn verify_directory(path: String) -> Result<core::VerifyReport, AppError> {
+    let target = Path::new(&path);
+    if !target.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "Target directory does not exist or is not a directory: {path}"
+        )));
     }
-
-    // Tap into broadcast log channel
-    let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(512);
-    crate::GUI_LOG_TX.store(Some(Arc::new(tx)));
-
-    // Forward log messages to frontend (Batched to prevent IPC bottleneck)
-    let app_log = app.clone();
-    tokio::spawn(async move {
-        let mut batch = Vec::new();
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(50));
-        loop {
-            tokio::select! {
-                res = rx.recv() => match res {
-                    Ok(msg) => {
-                        let level = if msg.contains("[ERROR]") { "ERROR" }
-                                    else if msg.contains("[WARN]") { "WARN" }
-                                    else if msg.contains("[DEBUG]") { "DEBUG" }
-                                    else { "INFO" };
-                        batch.push(LogPayload {
-                            level:   level.to_string(),
-                            message: msg,
-                        });
-                        if batch.len() >= 200 {
-                            let _ = app_log.emit("fix:logs", std::mem::take(&mut batch));
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                },
-                _ = interval.tick() => {
-                    if !batch.is_empty() {
-                        let _ = app_log.emit("fix:logs", std::mem::take(&mut batch));
-                    }
-                }
-            }
-        }
-        // Emit any remaining logs
-        if !batch.is_empty() {
-            let _ = app_log.emit("fix:logs", batch);
-        }
-        let _ = app_log.emit("fix:done", ());
-    });
-
-    let cancel_flag_clone = state.cancel_flag.clone();
-    // Run fix in blocking thread
-    tokio::task::spawn_blocking(move || {
-        let _guard = FixTaskCleanupGuard {
-            cancel_flag: cancel_flag_clone,
-        };
-
-        let event_sink = Arc::new(TauriEventSink {
-            app: app2.clone(),
-            current: Arc::new(AtomicUsize::new(0)),
-            total: Arc::new(AtomicUsize::new(0)),
-            last_emit: std::sync::Mutex::new(std::time::Instant::now()),
-            last_filestart: std::sync::Mutex::new(std::time::Instant::now()),
-        });
-
-        let cfg = core::config_loader::config();
-        let fixer = core::ModFixer::with_event_sink(
-            cfg.characters_ref(),
-            enable_texture_override,
-            enable_stable_texture,
-            enable_fix_aemeath_mech,
-            enable_rendering33_fix,
-            aero_fix_mode,
-            event_sink,
-            cancel_token,
-        )
-        .with_slot_overlap_policy(slot_overlap_policy);
-        let _ = fixer.process_directory(std::path::Path::new(&path));
-    });
-
-    Ok(())
+    let dir = target.to_path_buf();
+    tokio::task::spawn_blocking(move || core::FixApplicationService::new(HashMap::new()).verify_directory(&dir))
+        .await
+        .map_err(|_| AppError::Internal("Verify task panicked".to_string()))
 }
 
 /// Phase 2 of the two-phase slot-fix session.
@@ -265,7 +264,7 @@ pub async fn resolve_ambiguous_slots(
     shift_ids: Vec<String>,
     keep_ids: Vec<String>,
 ) -> Result<SlotResolvePayload, AppError> {
-    let cfg = core::config_loader::config();
+    let cfg = core::config::config();
     match core::slot_fix::resolve_session(&session_ts, cfg.characters_ref(), &shift_ids, &keep_ids) {
         Ok((touched, changed)) => Ok(SlotResolvePayload {
             session_ts,
@@ -281,4 +280,55 @@ pub struct SlotResolvePayload {
     pub session_ts: String,
     pub touched: usize,
     pub changed: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fix_request_json_deserialization_and_validation() {
+        let temp_dir = std::env::temp_dir();
+        let raw = serde_json::json!({
+            "target_dir": temp_dir,
+            "dry_run": true,
+            "options": {
+                "enable_texture_override": false,
+                "enable_stable_texture": false,
+                "enable_fix_aemeath_mech": false,
+                "enable_rendering33_fix": true,
+                "aero_fix_mode": 0,
+                "enable_dhash_convert": true,
+                "slot_overlap_policy": "shift_all",
+                "dry_run": true
+            }
+        });
+        let req: core::FixRequest = serde_json::from_value(raw).unwrap();
+        assert!(req.dry_run);
+        assert!(req.options.enable_rendering33_fix);
+        assert_eq!(req.options.slot_overlap_policy, core::slot_fix::OverlapPolicy::ShiftAll);
+        assert!(validate_fix_request(&req).is_ok());
+
+        let mut bad_missing = req.clone();
+        bad_missing.target_dir = temp_dir.join("definitely_missing_wmf_dir_xyz");
+        assert!(matches!(
+            validate_fix_request(&bad_missing),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        let mut bad_mutex = req.clone();
+        bad_mutex.options.enable_texture_override = true;
+        bad_mutex.options.enable_stable_texture = true;
+        assert!(matches!(
+            validate_fix_request(&bad_mutex),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        let mut bad_aero = req;
+        bad_aero.options.aero_fix_mode = 3;
+        assert!(matches!(
+            validate_fix_request(&bad_aero),
+            Err(AppError::InvalidInput(_))
+        ));
+    }
 }
