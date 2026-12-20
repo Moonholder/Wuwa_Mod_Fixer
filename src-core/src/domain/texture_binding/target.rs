@@ -17,6 +17,7 @@ pub struct TextureTarget {
     pub component_ids: Vec<u32>,
     pub slots_by_component: HashMap<u32, Vec<u32>>,
     pub role_type: Option<String>,
+    pub no_dhash: bool,
 }
 
 impl TextureTarget {
@@ -69,6 +70,7 @@ impl TextureTarget {
                 if !meta.type_.trim().is_empty() {
                     target.role_type = Some(meta.type_.trim().to_ascii_uppercase());
                 }
+                target.no_dhash = meta.is_dhash_disabled();
             }
             return target;
         }
@@ -96,11 +98,15 @@ impl TextureTarget {
             ..Self::default()
         };
 
+        let mut matched_any = false;
+        let mut all_no_dhash = true;
         for (base_hash, node) in &config.textures {
             let Some(meta) = &node.meta else {
                 continue;
             };
             if meta.id.contains(&comp_id) && meta.type_.eq_ignore_ascii_case(role_type) {
+                matched_any = true;
+                all_no_dhash &= meta.is_dhash_disabled();
                 target.all_hashes.insert(base_hash.to_ascii_lowercase());
                 for old_h in &node.replace {
                     target.all_hashes.insert(old_h.to_ascii_lowercase());
@@ -125,6 +131,7 @@ impl TextureTarget {
                 }
             }
         }
+        target.no_dhash = matched_any && all_no_dhash;
         target.dh_specs = expand_dh_specs(&target.dh);
         target
     }

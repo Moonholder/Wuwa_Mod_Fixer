@@ -126,6 +126,9 @@ pub struct TextureMeta {
     /// Explicit `CheckTextureOverride = ps-t*` slots preserved when keeping this texture in hash mode.
     #[serde(default, deserialize_with = "deserialize_opt_u32_or_vec")]
     pub legacy_slots: Option<Vec<u32>>,
+    /// Optional visual/gameplay form label (e.g. `normal`, `ult`) used to disambiguate state branches.
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 impl TextureMeta {

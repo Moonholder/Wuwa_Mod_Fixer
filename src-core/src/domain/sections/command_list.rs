@@ -80,6 +80,36 @@ impl<'a> CommandListSectionView<'a> {
         true
     }
 
+    fn is_post_run_key(key: &str) -> bool {
+        let mut parts = key.split_whitespace();
+        matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None)
+            if a.eq_ignore_ascii_case("post") && b.eq_ignore_ascii_case("run"))
+    }
+
+    /// Ensures `post run = <target>` at the tight end and strips synchronous `run = <target>`
+    /// (required for drawless companion cleanup command lists).
+    pub fn ensure_post_run_at_end(&mut self, target: &str) -> bool {
+        let before_len = self.section.lines.len();
+        self.section.lines.retain(|line| {
+            let (k, v, _) = parse_line_ref(line);
+            !matches!((k, v), (Some(key), Some(val))
+                if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(target))
+        });
+        let mut modified = self.section.lines.len() != before_len;
+
+        let has_post = self.section.lines.iter().any(|line| {
+            let (k, v, _) = parse_line_ref(line);
+            matches!((k, v), (Some(key), Some(val))
+                if Self::is_post_run_key(key) && val.trim().eq_ignore_ascii_case(target))
+        });
+        if !has_post {
+            let indent = self.detected_indent();
+            self.section.push_key_value_tight("post run", target, &indent);
+            modified = true;
+        }
+        modified
+    }
+
     /// Removes all `run = <target>` statements from the section.
     pub fn remove_run_target(&mut self, target: &str) -> bool {
         let before = self.section.lines.len();

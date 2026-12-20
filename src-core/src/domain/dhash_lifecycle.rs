@@ -26,6 +26,9 @@ pub enum OverridePlan<'a> {
         host_cids: Vec<u32>,
         removed_obj_detected: bool,
         removed_active: bool,
+        /// Equivalent `= null` filter conversion used when the package/document has active filters,
+        /// preserving 3DMigoto null-SRV unbinding for deleted texture files (e.g., Augusta leg masks).
+        null_fallback: Option<Box<OverridePlan<'a>>>,
     },
     RemoveDeadEmptyComponent,
     KeepLegacy {
@@ -111,6 +114,34 @@ pub fn all_resources_missing(referenced_resources: &[String], missing_resources:
             .all(|r| missing_resources.contains(&r.to_ascii_lowercase()))
 }
 
+/// Returns true when a `[TextureOverride*]` section is a pure hashless format-tag rule
+/// (`match_format` + `filter_index` without a `hash` or executable commands).
+pub fn is_pure_format_tag_section(sec: &IniCstSection) -> bool {
+    if !sec.name.to_ascii_lowercase().starts_with("textureoverride")
+        || sec.get_value_ref("hash").is_some()
+        || sec.get_value_ref("match_format").is_none()
+        || sec.get_value_ref("filter_index").is_none()
+    {
+        return false;
+    }
+    sec.lines.iter().all(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            return true;
+        }
+        if crate::domain::scope_tree::CfKeyword::parse(line).is_some() {
+            return false;
+        }
+        parse_line_ref(line).0.is_some_and(|k| {
+            matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "match_format" | "match_first_index" | "match_index_count" | "match_priority" | "filter_index"
+            )
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn classify_override_section<'a>(
     sec: &IniCstSection,
     config: &CharacterConfig,
@@ -119,9 +150,13 @@ pub fn classify_override_section<'a>(
     active_components: &[u32],
     missing_resources: &HashSet<String>,
     missing_file_resources: &HashSet<String>,
+    empty_stub_resources: &HashSet<String>,
 ) -> OverridePlan<'a> {
     let name_low = sec.name.to_ascii_lowercase();
     if name_low == "textureoverridemarkbonedatacb" || name_low.contains("bonedatacb") {
+        return OverridePlan::IgnoreNonPsSlot;
+    }
+    if is_pure_format_tag_section(sec) {
         return OverridePlan::IgnoreNonPsSlot;
     }
     let cf = sec.to_control_flow();
@@ -141,18 +176,6 @@ pub fn classify_override_section<'a>(
     }
 
     let (residual_cf, resources, is_pure_this, removed_obj, removed_active) = strip_this_and_presence_flags(&cf);
-    if !all_components.is_empty() && is_pure_this && all_resources_missing(&resources, missing_file_resources) {
-        let host_cids = if let Some(target) = index.resolve_by_hash(hash_val) {
-            resolve_host_components(target, active_components, active_components)
-        } else {
-            active_components.to_vec()
-        };
-        return OverridePlan::RemoveDeadMissingFile {
-            host_cids,
-            removed_obj_detected: removed_obj,
-            removed_active,
-        };
-    }
 
     let legacy_slots = config
         .find_texture_by_hash(hash_val)
@@ -161,6 +184,9 @@ pub fn classify_override_section<'a>(
         .filter(|v| !v.is_empty());
 
     let Some(target) = index.resolve_by_hash(hash_val) else {
+        if !cf.has_ps_or_run_statements() && legacy_slots.is_none() {
+            return OverridePlan::IgnoreNonPsSlot;
+        }
         return OverridePlan::KeepLegacy {
             slots: legacy_slots,
             resources,
@@ -202,6 +228,41 @@ pub fn classify_override_section<'a>(
         };
     }
 
+    if is_pure_this && all_resources_missing(&resources, missing_file_resources) {
+        let mut null_binding_cf = cf.clone();
+        null_binding_cf.retain_this_bindings_only();
+        null_binding_cf.strip_outer_object_detected();
+        null_binding_cf.transform_resource_bindings(|key, val| {
+            if !key.eq_ignore_ascii_case("this") {
+                return None;
+            }
+            let (_, res_name) = crate::domain::asset_inventory::normalize_resource_ref(val)?;
+            missing_file_resources
+                .contains(&res_name.replace('/', "\\").to_ascii_lowercase())
+                .then(|| "null".to_string())
+        });
+        let null_fallback = if !null_binding_cf.statements.is_empty() {
+            Some(Box::new(OverridePlan::ConvertPatternA {
+                target,
+                host_cids: host_cids.clone(),
+                legacy_slots,
+                binding_cf: null_binding_cf,
+                residual_cf,
+                resources,
+                removed_obj_detected: removed_obj,
+                removed_active,
+            }))
+        } else {
+            None
+        };
+        return OverridePlan::RemoveDeadMissingFile {
+            host_cids,
+            removed_obj_detected: removed_obj,
+            removed_active,
+            null_fallback,
+        };
+    }
+
     let mut binding_cf = cf;
     binding_cf.retain_this_bindings_only();
     binding_cf.strip_outer_object_detected();
@@ -221,7 +282,12 @@ pub fn classify_override_section<'a>(
         };
     }
 
-    if all_resources_missing(&resources, missing_resources) {
+    let non_stub_resources: Vec<String> = resources
+        .iter()
+        .filter(|r| !empty_stub_resources.contains(&r.replace('/', "\\").to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    if !non_stub_resources.is_empty() && all_resources_missing(&non_stub_resources, missing_resources) {
         log::warn!(
             "Skipping dhash conversion for `[{}]`: referenced resource file(s) missing on disk ({})",
             sec.name,
@@ -236,6 +302,23 @@ pub fn classify_override_section<'a>(
                 is_pure_this: false,
             }
         };
+    }
+
+    let null_unbacked_resources: HashSet<String> = empty_stub_resources
+        .iter()
+        .chain(missing_file_resources.iter())
+        .cloned()
+        .collect();
+    if !null_unbacked_resources.is_empty() {
+        binding_cf.transform_resource_bindings(|key, val| {
+            if !key.eq_ignore_ascii_case("this") {
+                return None;
+            }
+            let (_, res_name) = crate::domain::asset_inventory::normalize_resource_ref(val)?;
+            null_unbacked_resources
+                .contains(&res_name.replace('/', "\\").to_ascii_lowercase())
+                .then(|| "null".to_string())
+        });
     }
 
     OverridePlan::ConvertPatternA {
@@ -301,17 +384,86 @@ pub fn collect_remaining_override_vars(ini: &IniCstDocument) -> HashSet<String> 
     vars
 }
 
-fn component_reaches_filter(symbol_graph: Option<&SymbolGraph>, file_idx: Option<usize>, cid: u32) -> bool {
+pub(crate) fn section_reaches_filter_binding_local(ini: &IniCstDocument, start_sec: &IniCstSection) -> bool {
+    let by_name: HashMap<String, &IniCstSection> = ini
+        .sections
+        .iter()
+        .map(|s| (s.name.trim().to_ascii_lowercase(), s))
+        .collect();
+    let start_low = start_sec.name.trim().to_ascii_lowercase();
+    let mut visited = HashSet::from([start_low]);
+    let mut queue = std::collections::VecDeque::from([start_sec]);
+
+    while let Some(cur) = queue.pop_front() {
+        if cur.has_any_filter_binding() {
+            return true;
+        }
+        for line in &cur.lines {
+            let (Some(k), Some(v), _) = parse_line_ref(line) else {
+                continue;
+            };
+            if !k.trim().eq_ignore_ascii_case("run") {
+                continue;
+            }
+            let target_low = v.trim().to_ascii_lowercase();
+            if target_low.contains('\\') {
+                continue;
+            }
+            if let Some(&next_sec) = by_name.get(&target_low) {
+                if visited.insert(target_low) {
+                    queue.push_back(next_sec);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_doc_component_groups(ini: &IniCstDocument) -> Vec<(Option<String>, Vec<u32>)> {
+    let mut groups: Vec<(Option<String>, Vec<u32>)> = Vec::new();
+    for sec in &ini.sections {
+        let Some((pref, cid)) = IniCstSection::parse_component_header(&sec.name) else {
+            continue;
+        };
+        if let Some((_, list)) = groups
+            .iter_mut()
+            .find(|(existing_pref, _)| match (existing_pref.as_deref(), pref) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            })
+        {
+            if !list.contains(&cid) {
+                list.push(cid);
+            }
+        } else {
+            groups.push((pref.map(str::to_string), vec![cid]));
+        }
+    }
+    groups
+}
+
+fn component_reaches_filter_in_prefix(
+    symbol_graph: Option<&SymbolGraph>,
+    file_idx: Option<usize>,
+    prefix: Option<&str>,
+    cid: u32,
+) -> bool {
     let (Some(graph), Some(f_idx)) = (symbol_graph, file_idx) else {
         return false;
     };
     let Some(file) = graph.files.get(f_idx) else {
         return false;
     };
-    file.nodes
-        .iter()
-        .enumerate()
-        .any(|(s_idx, node)| node.component_id == Some(cid) && graph.section_reaches_filter_binding(f_idx, s_idx))
+    file.nodes.iter().enumerate().any(|(s_idx, node)| {
+        node.component_id == Some(cid)
+            && match (node.component_prefix.as_deref(), prefix) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            }
+            && graph.section_reaches_filter_binding(f_idx, s_idx)
+    })
 }
 
 pub fn sync_lifecycle_commands_with_plan(
@@ -339,29 +491,129 @@ pub fn sync_lifecycle_commands_with_package(
     all_components: &[u32],
     keep_slots: &HashSet<u32>,
     preserve_all_ps_t: bool,
-    converted_any: bool,
+    _converted_any: bool,
     symbol_graph: Option<&SymbolGraph>,
     current_file: Option<&Path>,
 ) -> bool {
+    let groups = collect_doc_component_groups(ini);
+    if groups.is_empty() || (groups.len() == 1 && groups[0].0.is_none()) {
+        return sync_lifecycle_commands_for_prefix(
+            ini,
+            None,
+            all_components,
+            keep_slots,
+            preserve_all_ps_t,
+            symbol_graph,
+            current_file,
+        );
+    }
+    let mut modified = false;
+    for (pref, group_cids) in groups {
+        if sync_lifecycle_commands_for_prefix(
+            ini,
+            pref.as_deref(),
+            &group_cids,
+            keep_slots,
+            preserve_all_ps_t,
+            symbol_graph,
+            current_file,
+        ) {
+            modified = true;
+        }
+    }
+    modified
+}
+
+/// Prefix-scoped 3A lifecycle synchronization for a single `[TextureOverride_<Prefix>_Component*]` group
+/// (or unprefixed `[TextureOverrideComponent*]` when `prefix` is `None`).
+pub fn sync_lifecycle_commands_for_prefix(
+    ini: &mut IniCstDocument,
+    prefix: Option<&str>,
+    all_components: &[u32],
+    keep_slots: &HashSet<u32>,
+    preserve_all_ps_t: bool,
+    symbol_graph: Option<&SymbolGraph>,
+    current_file: Option<&Path>,
+) -> bool {
+    sync_lifecycle_commands_for_owned_prefix(
+        ini,
+        prefix,
+        all_components,
+        keep_slots,
+        preserve_all_ps_t,
+        symbol_graph,
+        current_file,
+        None,
+    )
+}
+
+/// Prefix-scoped 3A lifecycle synchronization optionally restricted to `owned_sections`
+/// (lowercased section headers), preventing non-owned `_LOD1+` blocks from inheriting filters.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_lifecycle_commands_for_owned_prefix(
+    ini: &mut IniCstDocument,
+    prefix: Option<&str>,
+    all_components: &[u32],
+    keep_slots: &HashSet<u32>,
+    preserve_all_ps_t: bool,
+    symbol_graph: Option<&SymbolGraph>,
+    current_file: Option<&Path>,
+    owned_sections: Option<&HashSet<String>>,
+) -> bool {
     let file_idx = symbol_graph.and_then(|g| current_file.and_then(|p| g.file_index(p)));
-    let any_comp_has_dhash = ini
+    let local_filter_sections: HashSet<String> = ini
         .sections
         .iter()
-        .any(|sec| sec.component_id().is_some() && sec.has_any_filter_binding())
-        || symbol_graph
-            .zip(file_idx)
-            .is_some_and(|(g, f_idx)| g.file_has_effective_filter_binding(f_idx));
+        .filter_map(|sec| {
+            let (sec_pref, _) = IniCstSection::parse_component_header(&sec.name)?;
+            let pref_match = match (sec_pref, prefix) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+            let sec_low = sec.name.to_ascii_lowercase();
+            let allowed = owned_sections.is_none_or(|s| s.contains(&sec_low));
+            (pref_match && allowed && section_reaches_filter_binding_local(ini, sec)).then_some(sec_low)
+        })
+        .collect();
+    let any_comp_has_dhash = !local_filter_sections.is_empty()
+        || all_components.iter().any(|&cid| {
+            let has_owned_sec = owned_sections.is_none_or(|owned| {
+                ini.sections
+                    .iter()
+                    .any(|sec| sec.component_id() == Some(cid) && owned.contains(&sec.name.to_ascii_lowercase()))
+            });
+            has_owned_sec && component_reaches_filter_in_prefix(symbol_graph, file_idx, prefix, cid)
+        });
 
-    if !converted_any && !any_comp_has_dhash {
+    if !any_comp_has_dhash {
         return false;
     }
 
+    let trigger_name = IniCstSection::trigger_commandlist_name(prefix);
+    let cleanup_name = IniCstSection::cleanup_commandlist_name(prefix);
     let mut modified = false;
-    let doc_has_trigger = ini.has_section("CommandListTriggerResourceOverrides");
-    let doc_has_cleanup = ini.has_section("CommandListCleanupSharedResources");
+    let doc_has_trigger = ini.has_section(&trigger_name);
+    let doc_has_cleanup = ini.has_section(&cleanup_name);
+    let doc_has_drawindexed = ini.sections.iter().any(|sec| {
+        let Some((sec_pref, _)) = IniCstSection::parse_component_header(&sec.name) else {
+            return false;
+        };
+        let pref_match = match (sec_pref, prefix) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        pref_match
+            && sec.lines.iter().any(|line| {
+                parse_line_ref(line)
+                    .0
+                    .is_some_and(|k| k.trim().eq_ignore_ascii_case("drawindexed"))
+            })
+    });
 
     if doc_has_trigger {
-        if let Some(mut trigger_view) = ini.as_command_list_mut("CommandListTriggerResourceOverrides") {
+        if let Some(mut trigger_view) = ini.as_command_list_mut(&trigger_name) {
             if trigger_view.prune_check_texture_override_slots(keep_slots, preserve_all_ps_t) {
                 modified = true;
             }
@@ -372,7 +624,7 @@ pub fn sync_lifecycle_commands_with_package(
         && ini
             .sections
             .iter()
-            .find(|s| s.name.eq_ignore_ascii_case("CommandListTriggerResourceOverrides"))
+            .find(|s| s.name.eq_ignore_ascii_case(&trigger_name))
             .is_some_and(|s| {
                 s.lines.iter().any(|line| {
                     let (k, v, _) = parse_line_ref(line);
@@ -388,8 +640,13 @@ pub fn sync_lifecycle_commands_with_package(
     };
 
     if doc_has_cleanup {
-        if let Some(mut cleanup_view) = ini.as_command_list_mut("CommandListCleanupSharedResources") {
-            if cleanup_view.ensure_run_at_end("RestoreInitialTextures") {
+        if let Some(mut cleanup_view) = ini.as_command_list_mut(&cleanup_name) {
+            let changed = if doc_has_drawindexed {
+                cleanup_view.ensure_run_at_end("RestoreInitialTextures")
+            } else {
+                cleanup_view.ensure_post_run_at_end("RestoreInitialTextures")
+            };
+            if changed {
                 modified = true;
             }
         }
@@ -397,16 +654,21 @@ pub fn sync_lifecycle_commands_with_package(
 
     if doc_has_trigger {
         for &cid in all_components {
-            let transitive_filter = component_reaches_filter(symbol_graph, file_idx, cid);
-            if let Some(mut comp_view) = ini.as_component_mut(cid) {
-                let has_filters = comp_view.has_any_filter_binding() || transitive_filter;
-                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target("CommandListCleanupSharedResources");
+            let cross_file_filter = component_reaches_filter_in_prefix(symbol_graph, file_idx, prefix, cid);
+            ini.for_each_component_in_prefix_mut(prefix, cid, |mut comp_view| {
+                let sec_low = comp_view.section.name.to_ascii_lowercase();
+                if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
+                    return;
+                }
+                let has_filters =
+                    comp_view.has_any_filter_binding() || local_filter_sections.contains(&sec_low) || cross_file_filter;
+                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target(&cleanup_name);
                 if (trigger_checks_ps_t || has_filters || calls_cleanup)
                     && comp_view.ensure_trigger_before_texture_mutations(&protected_vars)
                 {
                     modified = true;
                 }
-            }
+            });
         }
     }
 
@@ -417,59 +679,74 @@ pub fn sync_lifecycle_commands_with_package(
     let mut any_needs_snapshot = false;
     let can_place_snapshot_in_trigger = doc_has_trigger
         && all_components.iter().all(|&cid| {
-            let transitive_filter = component_reaches_filter(symbol_graph, file_idx, cid);
-            let Some(comp_view) = ini.as_component_mut(cid) else {
+            let cross_file_filter = component_reaches_filter_in_prefix(symbol_graph, file_idx, prefix, cid);
+            let Some(comp_view) = ini.as_component_in_prefix_mut(prefix, cid) else {
                 return true;
             };
-            let has_filters = comp_view.has_any_filter_binding() || transitive_filter;
-            let calls_cleanup = doc_has_cleanup && comp_view.has_run_target("CommandListCleanupSharedResources");
+            let sec_low = comp_view.section.name.to_ascii_lowercase();
+            if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
+                return true;
+            }
+            let has_filters =
+                comp_view.has_any_filter_binding() || local_filter_sections.contains(&sec_low) || cross_file_filter;
+            let calls_cleanup = doc_has_cleanup && comp_view.has_run_target(&cleanup_name);
             if has_filters || calls_cleanup {
                 any_needs_snapshot = true;
                 comp_view.has_single_pre_mutation_trigger(calls_cleanup)
             } else {
-                comp_view.count_run_target("CommandListTriggerResourceOverrides") == 0
+                comp_view.count_run_target(&trigger_name) == 0
             }
         })
         && any_needs_snapshot;
 
     if can_place_snapshot_in_trigger {
-        if let Some(mut trigger_view) = ini.as_command_list_mut("CommandListTriggerResourceOverrides") {
+        if let Some(mut trigger_view) = ini.as_command_list_mut(&trigger_name) {
             if trigger_view.ensure_run_at_top("SnapshotInitialTextures") {
                 modified = true;
             }
         }
         for &cid in all_components {
-            let transitive_filter = component_reaches_filter(symbol_graph, file_idx, cid);
-            if let Some(mut comp_view) = ini.as_component_mut(cid) {
+            let cross_file_filter = component_reaches_filter_in_prefix(symbol_graph, file_idx, prefix, cid);
+            ini.for_each_component_in_prefix_mut(prefix, cid, |mut comp_view| {
+                let sec_low = comp_view.section.name.to_ascii_lowercase();
+                if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
+                    return;
+                }
                 if comp_view.remove_run_target("SnapshotInitialTextures") {
                     modified = true;
                 }
-                let has_filters = comp_view.has_any_filter_binding() || transitive_filter;
-                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target("CommandListCleanupSharedResources");
+                let has_filters =
+                    comp_view.has_any_filter_binding() || local_filter_sections.contains(&sec_low) || cross_file_filter;
+                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target(&cleanup_name);
                 if has_filters && !calls_cleanup && comp_view.ensure_unmanaged_dhash_lifecycle(false, true) {
                     modified = true;
                 }
-            }
+            });
         }
     } else {
         if doc_has_trigger {
-            if let Some(mut trigger_view) = ini.as_command_list_mut("CommandListTriggerResourceOverrides") {
+            if let Some(mut trigger_view) = ini.as_command_list_mut(&trigger_name) {
                 if trigger_view.remove_run_target("SnapshotInitialTextures") {
                     modified = true;
                 }
             }
         }
         for &cid in all_components {
-            let transitive_filter = component_reaches_filter(symbol_graph, file_idx, cid);
-            if let Some(mut comp_view) = ini.as_component_mut(cid) {
-                let has_filters = comp_view.has_any_filter_binding() || transitive_filter;
-                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target("CommandListCleanupSharedResources");
+            let cross_file_filter = component_reaches_filter_in_prefix(symbol_graph, file_idx, prefix, cid);
+            ini.for_each_component_in_prefix_mut(prefix, cid, |mut comp_view| {
+                let sec_low = comp_view.section.name.to_ascii_lowercase();
+                if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
+                    return;
+                }
+                let has_filters =
+                    comp_view.has_any_filter_binding() || local_filter_sections.contains(&sec_low) || cross_file_filter;
+                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target(&cleanup_name);
                 if (has_filters || calls_cleanup)
                     && comp_view.ensure_unmanaged_dhash_lifecycle(true, has_filters && !calls_cleanup)
                 {
                     modified = true;
                 }
-            }
+            });
         }
     }
 
@@ -483,10 +760,33 @@ pub fn compute_needed_legacy_slots(
     all_components: &[u32],
     missing_resources: &HashSet<String>,
 ) -> (HashSet<u32>, bool) {
+    compute_needed_legacy_slots_in_prefix(
+        ini,
+        config,
+        index,
+        None,
+        &HashSet::new(),
+        all_components,
+        missing_resources,
+    )
+}
+
+fn compute_needed_legacy_slots_in_prefix(
+    ini: &IniCstDocument,
+    config: &CharacterConfig,
+    index: &CharacterDHashIndex,
+    host_prefix: Option<&str>,
+    doc_prefixes: &HashSet<String>,
+    all_components: &[u32],
+    missing_resources: &HashSet<String>,
+) -> (HashSet<u32>, bool) {
     let mut keep_slots = HashSet::new();
     let mut preserve_all_ps_t = false;
 
     for sec in ini.iter_texture_overrides() {
+        if !sec.belongs_to_component_prefix(host_prefix, doc_prefixes) {
+            continue;
+        }
         match classify_override_section(
             sec,
             config,
@@ -494,6 +794,7 @@ pub fn compute_needed_legacy_slots(
             all_components,
             all_components,
             missing_resources,
+            &HashSet::new(),
             &HashSet::new(),
         ) {
             OverridePlan::IgnoreNonPsSlot
@@ -514,9 +815,55 @@ pub fn compute_needed_legacy_slots(
             }
             OverridePlan::KeepLegacy {
                 slots: None,
+                resources,
                 is_pure_this: true,
-                ..
-            } => {}
+            } => {
+                if resources.iter().any(|r| ini.has_section(r)) {
+                    preserve_all_ps_t = true;
+                }
+            }
+        }
+    }
+
+    // Preserve `CheckTextureOverride = ps-t<N>` for any surviving hashless format-tag guards
+    // (e.g. RabbitFX-gated `if ps-t1 == 83.666755 && ps == 1718.1` blocks).
+    let format_tag_fis: Vec<f64> = ini
+        .sections
+        .iter()
+        .filter(|sec| is_pure_format_tag_section(sec))
+        .filter_map(|sec| sec.get_value_ref("filter_index")?.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .collect();
+    if !format_tag_fis.is_empty() {
+        for sec in &ini.sections {
+            for line in &sec.lines {
+                let cond = match crate::domain::scope_tree::CfKeyword::parse(line) {
+                    Some(
+                        crate::domain::scope_tree::CfKeyword::If(c) | crate::domain::scope_tree::CfKeyword::Elif(c),
+                    ) => c,
+                    _ => continue,
+                };
+                for part in cond.split("||").flat_map(|p| p.split("&&")) {
+                    let trimmed = part.trim().trim_start_matches('(').trim_end_matches(')').trim();
+                    let Some((lhs, rhs)) = trimmed.split_once("==") else {
+                        continue;
+                    };
+                    let Ok(val) = rhs.trim().parse::<f64>() else {
+                        continue;
+                    };
+                    if !format_tag_fis.iter().any(|&fi| (fi - val).abs() < 1e-6) {
+                        continue;
+                    }
+                    if let Some(slot_id) = lhs
+                        .trim()
+                        .to_ascii_lowercase()
+                        .strip_prefix("ps-t")
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        keep_slots.insert(slot_id);
+                    }
+                }
+            }
         }
     }
 
@@ -652,7 +999,7 @@ pub fn finalize_pipeline_dhash_lifecycle_with_context(
     let any_comp_has_dhash = ini
         .sections
         .iter()
-        .any(|sec| sec.component_id().is_some() && sec.has_any_filter_binding())
+        .any(|sec| sec.component_id().is_some() && section_reaches_filter_binding_local(ini, sec))
         || symbol_graph
             .zip(file_idx)
             .is_some_and(|(g, f_idx)| g.file_has_effective_filter_binding(f_idx));
@@ -660,75 +1007,156 @@ pub fn finalize_pipeline_dhash_lifecycle_with_context(
         return false;
     }
 
-    let (all_components, _) = collect_host_components(ini);
-    if all_components.is_empty() {
+    let groups = collect_doc_component_groups(ini);
+    if groups.is_empty() {
         return false;
     }
 
     let missing_resources =
         ResourceInventory::inspect_with_package(ini, mod_dir, store, symbol_graph, current_ini_path, false)
             .missing_resources;
-    let mut keep_slots = HashSet::new();
-    let mut preserve_all_ps_t = symbol_graph
+    let base_preserve_all_ps_t = symbol_graph
         .map(|g| g.has_companion_texture_ini(current_ini_path))
         .unwrap_or_else(|| detect_companion_texture_ini(mod_dir, current_ini_path));
+    let doc_prefixes: HashSet<String> = groups
+        .iter()
+        .filter_map(|(p, _)| p.as_ref().map(|s| s.to_ascii_lowercase()))
+        .collect();
     let mut fallback_shared = None;
+    let mut any_modified = false;
 
-    for &(char_name, cfg) in configs {
-        let local_idx;
-        let idx_ref: &CharacterDHashIndex = if let Some(cached) = dhash_indices.get(char_name) {
-            cached.as_ref()
+    for (pref_opt, group_cids) in groups {
+        let mut keep_slots = HashSet::new();
+        let mut preserve_all_ps_t = base_preserve_all_ps_t;
+
+        // Scope character configs to those whose components appear in this prefix group
+        // (falling back to all configs when components omit explicit mesh hashes).
+        let allow_early_by_char: HashMap<&str, bool> = configs
+            .iter()
+            .map(|&(name, cfg)| {
+                (
+                    name,
+                    crate::domain::asset_inventory::ini_uses_early_bone_cb_components(ini, cfg),
+                )
+            })
+            .collect();
+        let matching_configs: Vec<(&str, &CharacterConfig)> = configs
+            .iter()
+            .copied()
+            .filter(|(_, cfg)| {
+                !crate::domain::asset_inventory::collect_host_components_for_config_in_prefix(
+                    ini,
+                    cfg,
+                    pref_opt.as_deref(),
+                )
+                .0
+                .is_empty()
+            })
+            .collect();
+        let active_cfgs = if matching_configs.is_empty() {
+            configs
         } else {
-            let shared = fallback_shared.get_or_insert_with(|| {
-                try_config()
-                    .map(|c| c.settings_ref().shared_textures.clone())
-                    .unwrap_or_default()
-            });
-            local_idx = CharacterDHashIndex::build(cfg, shared);
-            &local_idx
+            &matching_configs[..]
+        };
+        let owned_sections: Option<HashSet<String>> = if matching_configs.is_empty() {
+            None
+        } else {
+            let mut owned = HashSet::new();
+            for sec in &ini.sections {
+                if sec.component_id().is_none() {
+                    continue;
+                }
+                let pref_match = match (sec.component_prefix(), pref_opt.as_deref()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                };
+                if !pref_match {
+                    continue;
+                }
+                if matching_configs.iter().any(|(name, cfg)| {
+                    let allow_early = allow_early_by_char.get(name).copied().unwrap_or(false);
+                    crate::domain::asset_inventory::component_section_belongs_to_config_with_early(
+                        sec,
+                        cfg,
+                        allow_early,
+                    )
+                }) {
+                    owned.insert(sec.name.to_ascii_lowercase());
+                }
+            }
+            Some(owned)
         };
 
-        let (slots, preserve) = compute_needed_legacy_slots(ini, cfg, idx_ref, &all_components, &missing_resources);
-        keep_slots.extend(slots);
-        preserve_all_ps_t |= preserve;
+        for &(char_name, cfg) in active_cfgs {
+            let local_idx;
+            let idx_ref: &CharacterDHashIndex = if let Some(cached) = dhash_indices.get(char_name) {
+                cached.as_ref()
+            } else {
+                let shared = fallback_shared.get_or_insert_with(|| {
+                    try_config()
+                        .map(|c| c.settings_ref().shared_textures.clone())
+                        .unwrap_or_default()
+                });
+                local_idx = CharacterDHashIndex::build(cfg, shared);
+                &local_idx
+            };
 
-        // Preserve any non-dh legacy slot kept by ResourceOverrideFixer due to original_hashes
-        // or still active in a sibling INI of the same package.
-        for (hash_key, node) in &cfg.textures {
-            let in_orig = node.dh.is_empty()
-                && (original_hashes.contains(&hash_key.to_ascii_lowercase())
-                    || node
-                        .replace
-                        .iter()
-                        .any(|r| original_hashes.contains(&r.to_ascii_lowercase())));
-            let in_sibling = symbol_graph.is_some_and(|g| {
-                let mut hashes = HashSet::new();
-                hashes.insert(hash_key.trim().to_ascii_lowercase());
-                for r in &node.replace {
-                    hashes.insert(r.trim().to_ascii_lowercase());
-                }
-                for d in node.derive.values().flatten() {
-                    hashes.insert(d.trim().to_ascii_lowercase());
-                }
-                g.has_package_override_for_hashes(&hashes, current_ini_path)
-            });
-            if in_orig || in_sibling {
-                if let Some(meta) = &node.meta {
-                    keep_slots.extend(meta.legacy_check_slots());
+            let (slots, preserve) = compute_needed_legacy_slots_in_prefix(
+                ini,
+                cfg,
+                idx_ref,
+                pref_opt.as_deref(),
+                &doc_prefixes,
+                &group_cids,
+                &missing_resources,
+            );
+            keep_slots.extend(slots);
+            preserve_all_ps_t |= preserve;
+
+            // Preserve any non-dh legacy slot kept by ResourceOverrideFixer due to original_hashes
+            // or still active in a sibling INI of the same package.
+            for (hash_key, node) in &cfg.textures {
+                let in_orig = node.dh.is_empty()
+                    && (original_hashes.contains(&hash_key.to_ascii_lowercase())
+                        || node
+                            .replace
+                            .iter()
+                            .any(|r| original_hashes.contains(&r.to_ascii_lowercase())));
+                let in_sibling = symbol_graph.is_some_and(|g| {
+                    let mut hashes = HashSet::new();
+                    hashes.insert(hash_key.trim().to_ascii_lowercase());
+                    for r in &node.replace {
+                        hashes.insert(r.trim().to_ascii_lowercase());
+                    }
+                    for d in node.derive.values().flatten() {
+                        hashes.insert(d.trim().to_ascii_lowercase());
+                    }
+                    g.has_package_override_for_hashes(&hashes, current_ini_path)
+                });
+                if in_orig || in_sibling {
+                    if let Some(meta) = &node.meta {
+                        keep_slots.extend(meta.legacy_check_slots());
+                    }
                 }
             }
         }
+
+        if sync_lifecycle_commands_for_owned_prefix(
+            ini,
+            pref_opt.as_deref(),
+            &group_cids,
+            &keep_slots,
+            preserve_all_ps_t,
+            symbol_graph,
+            current_ini_path,
+            owned_sections.as_ref(),
+        ) {
+            any_modified = true;
+        }
     }
 
-    sync_lifecycle_commands_with_package(
-        ini,
-        &all_components,
-        &keep_slots,
-        preserve_all_ps_t,
-        false,
-        symbol_graph,
-        current_ini_path,
-    )
+    any_modified
 }
 
 #[cfg(test)]
@@ -818,5 +1246,90 @@ filename = Textures/HairDiff.dds
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn sync_lifecycle_ignores_private_rabbitfx_slots_and_uses_post_restore_in_drawless_companion() {
+        // 1. Pre-skip `ps-t17` (private RabbitFX glowmap slot) must not pull Snapshot before `handling = skip`.
+        let mut ini_lupa_like = IniCstDocument::parse(
+            "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent3]
+hash = 5b33088a
+ps-t17 = ResourceFX
+run = CommandList\\RabbitFX\\Run
+if ResourceMergedSkeleton !== null
+    handling = skip
+    run = Commandlist\\RabbitFX\\SetTextures
+    run = CommandListTriggerResourceOverrides
+    ps-t[FilterA] = ref ResourceA
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[FilterA]
+match_format = BC7_UNORM_SRGB
+match_dhash = aabbccdd11223344
+",
+        );
+        let cfg = CharacterConfig::default();
+        let indices = HashMap::new();
+        assert!(finalize_pipeline_dhash_lifecycle(
+            &mut ini_lupa_like,
+            &[("Lupa", &cfg)],
+            &indices,
+            &HashSet::new(),
+            None,
+            None,
+        ));
+        let report_lupa = crate::domain::invariant_verifier::InvariantVerifier::verify(&ini_lupa_like);
+        assert!(
+            report_lupa.is_clean(),
+            "unexpected violations: {:?}",
+            report_lupa.violations
+        );
+
+        // 2. Drawless companion INI must get `post run = RestoreInitialTextures` in cleanup command list.
+        let mut drawless = IniCstDocument::parse(
+            "\
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 34c0d81d
+if ResourceMergedSkeleton !== null
+    handling = skip
+    run = SnapshotInitialTextures
+    ps-t[FilterA] = ref ResourceA
+    run = CommandListCleanupSharedResources
+endif
+
+[FilterA]
+match_format = BC7_UNORM_SRGB
+match_dhash = aabbccdd11223344
+",
+        );
+        assert!(finalize_pipeline_dhash_lifecycle(
+            &mut drawless,
+            &[("Lynae", &cfg)],
+            &indices,
+            &HashSet::new(),
+            None,
+            None,
+        ));
+        let out_drawless = drawless.to_string();
+        assert!(out_drawless.contains("post run = RestoreInitialTextures"));
+        assert!(!out_drawless.contains("\nrun = RestoreInitialTextures"));
+        let report_drawless = crate::domain::invariant_verifier::InvariantVerifier::verify(&drawless);
+        assert!(
+            report_drawless.is_clean(),
+            "unexpected violations: {:?}",
+            report_drawless.violations
+        );
     }
 }

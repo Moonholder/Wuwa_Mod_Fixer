@@ -6,7 +6,11 @@ use std::{
 };
 
 use crate::{
-    domain::{cst::IniCstDocument, scope_tree::ScopeTree, symbol_graph::SymbolGraph},
+    domain::{
+        cst::IniCstDocument,
+        scope_tree::ScopeTree,
+        symbol_graph::{SymbolGraph, is_external_framework_ref},
+    },
     infra::ini_syntax::parse_line_ref,
 };
 
@@ -104,6 +108,17 @@ impl InvariantReport {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+fn is_submesh_draw_boundary(line: &str) -> bool {
+    let trimmed = line.trim_start().trim_start_matches(';').trim_start();
+    trimmed
+        .get(..11)
+        .is_some_and(|head| head.eq_ignore_ascii_case("drawindexed"))
+        && trimmed
+            .as_bytes()
+            .get(11)
+            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'=')
 }
 
 fn is_post_run_key(key: &str) -> bool {
@@ -210,7 +225,10 @@ impl InvariantVerifier {
                     let resolved_remotely = graph
                         .zip(file_idx)
                         .is_some_and(|(g, f_idx)| g.resolve_filter(f_idx, &filter_low).is_some());
-                    if !declared_filters.contains(&filter_low) && !resolved_remotely {
+                    let is_external = is_external_framework_ref(&filter_low)
+                        || (filter_low.contains('\\')
+                            && !graph.is_some_and(|g| g.references_known_namespace(&filter_low)));
+                    if !declared_filters.contains(&filter_low) && !resolved_remotely && !is_external {
                         violations.push(InvariantViolation {
                             severity: InvariantSeverity::Error,
                             kind: InvariantKind::DanglingFilterRef {
@@ -222,7 +240,12 @@ impl InvariantVerifier {
                     }
 
                     let bucket = seen_by_filter_key.entry(key_low).or_default();
-                    if let Some(&first_idx) = bucket.iter().find(|&&prev_idx| scope.same_branch(prev_idx, line_idx)) {
+                    if let Some(&first_idx) = bucket.iter().find(|&&prev_idx| {
+                        scope.same_branch(prev_idx, line_idx)
+                            && !sec.lines[(prev_idx + 1)..line_idx]
+                                .iter()
+                                .any(|l| is_submesh_draw_boundary(l))
+                    }) {
                         violations.push(InvariantViolation {
                             severity: InvariantSeverity::Error,
                             kind: InvariantKind::DuplicateSameBranchFilterBinding {
@@ -279,55 +302,61 @@ impl InvariantVerifier {
             }
         }
 
-        // 4. Inspect Trigger/Cleanup shared lifecycle command lists.
-        let trigger_sec = doc.get_section("CommandListTriggerResourceOverrides");
-        let cleanup_sec = doc.get_section("CommandListCleanupSharedResources");
-
-        let trigger_has_snapshot = trigger_sec.is_some_and(|s| {
-            s.lines.iter().any(|l| {
-                let (k, v, _) = parse_line_ref(l);
-                matches!((k, v), (Some(key), Some(val))
-                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case("SnapshotInitialTextures"))
-            })
-        });
-
-        let mut cleanup_has_sync_restore = false;
-        let mut cleanup_has_post_restore = false;
-        if let Some(csec) = cleanup_sec {
+        // 4. Inspect Trigger/Cleanup shared lifecycle command lists (including prefixed merged-INI groups).
+        let is_prefixed_cleanup = |name: &str| -> bool {
+            let low = name.trim().to_ascii_lowercase();
+            low == "commandlistcleanupsharedresources"
+                || (low.starts_with("commandlist_") && low.ends_with("_cleanupsharedresources"))
+        };
+        for csec in doc.sections.iter().filter(|s| is_prefixed_cleanup(&s.name)) {
             for (idx, line) in csec.lines.iter().enumerate() {
                 let (k, v, _) = parse_line_ref(line);
                 if let (Some(key), Some(val)) = (k, v) {
-                    if val.trim().eq_ignore_ascii_case("RestoreInitialTextures") {
-                        if key.eq_ignore_ascii_case("run") {
-                            cleanup_has_sync_restore = true;
-                            if has_component_section && !doc_has_drawindexed {
-                                violations.push(InvariantViolation {
-                                    severity: InvariantSeverity::Error,
-                                    kind: InvariantKind::SyncRestoreInDrawlessCompanion {
-                                        section: csec.name.clone(),
-                                        line: idx + 1,
-                                    },
-                                    message: format!(
-                                        "[{}] uses synchronous `run = RestoreInitialTextures` at line {} in a drawless companion INI",
-                                        csec.name,
-                                        idx + 1
-                                    ),
-                                });
-                            }
-                        } else if is_post_run_key(key) {
-                            cleanup_has_post_restore = true;
-                        }
+                    if val.trim().eq_ignore_ascii_case("RestoreInitialTextures")
+                        && key.eq_ignore_ascii_case("run")
+                        && has_component_section
+                        && !doc_has_drawindexed
+                    {
+                        violations.push(InvariantViolation {
+                            severity: InvariantSeverity::Error,
+                            kind: InvariantKind::SyncRestoreInDrawlessCompanion {
+                                section: csec.name.clone(),
+                                line: idx + 1,
+                            },
+                            message: format!(
+                                "[{}] uses synchronous `run = RestoreInitialTextures` at line {} in a drawless companion INI",
+                                csec.name,
+                                idx + 1
+                            ),
+                        });
                     }
                 }
             }
         }
-        let cleanup_has_restore = cleanup_has_sync_restore || cleanup_has_post_restore;
 
         // 5. Inspect component lifecycle pairing and snapshot guard ordering.
         for sec in &doc.sections {
-            if !sec.is_component_section() {
+            let Some((comp_prefix, _)) = crate::domain::cst::IniCstSection::parse_component_header(&sec.name) else {
                 continue;
-            }
+            };
+            let trigger_name = crate::domain::cst::IniCstSection::trigger_commandlist_name(comp_prefix);
+            let cleanup_name = crate::domain::cst::IniCstSection::cleanup_commandlist_name(comp_prefix);
+            let trigger_has_snapshot = doc.get_section(&trigger_name).is_some_and(|s| {
+                s.lines.iter().any(|l| {
+                    let (k, v, _) = parse_line_ref(l);
+                    matches!((k, v), (Some(key), Some(val))
+                        if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case("SnapshotInitialTextures"))
+                })
+            });
+            let cleanup_has_restore = doc.get_section(&cleanup_name).is_some_and(|csec| {
+                csec.lines.iter().any(|line| {
+                    let (k, v, _) = parse_line_ref(line);
+                    matches!((k, v), (Some(key), Some(val))
+                        if val.trim().eq_ignore_ascii_case("RestoreInitialTextures")
+                            && (key.eq_ignore_ascii_case("run") || is_post_run_key(key)))
+                })
+            });
+
             let mut has_filter_binding = false;
             let mut direct_snapshots = Vec::new();
             let mut trigger_calls = Vec::new();
@@ -335,6 +364,7 @@ impl InvariantVerifier {
             let mut direct_post_restores = Vec::new();
             let mut calls_cleanup = false;
             let mut guard_lines: Vec<(&str, usize)> = Vec::new();
+            let mut override_lines: Vec<usize> = Vec::new();
 
             for (idx, line) in sec.lines.iter().enumerate() {
                 let (Some(k), Some(v), _) = parse_line_ref(line) else {
@@ -345,6 +375,14 @@ impl InvariantVerifier {
 
                 if key_low.starts_with("ps-t[") && key_low.ends_with(']') {
                     has_filter_binding = true;
+                    override_lines.push(idx);
+                } else if key_low
+                    .strip_prefix("ps-t")
+                    .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n <= 15))
+                    && !val_trim.eq_ignore_ascii_case("null")
+                    && !val_trim.eq_ignore_ascii_case("none")
+                {
+                    override_lines.push(idx);
                 }
                 if key_low == "hash" {
                     guard_lines.push(("hash", idx));
@@ -355,11 +393,11 @@ impl InvariantVerifier {
                 if key_low == "run" {
                     if val_trim.eq_ignore_ascii_case("SnapshotInitialTextures") {
                         direct_snapshots.push(idx);
-                    } else if val_trim.eq_ignore_ascii_case("CommandListTriggerResourceOverrides") {
+                    } else if val_trim.eq_ignore_ascii_case(&trigger_name) {
                         trigger_calls.push(idx);
                     } else if val_trim.eq_ignore_ascii_case("RestoreInitialTextures") {
                         direct_sync_restores.push(idx);
-                    } else if val_trim.eq_ignore_ascii_case("CommandListCleanupSharedResources") {
+                    } else if val_trim.eq_ignore_ascii_case(&cleanup_name) {
                         calls_cleanup = true;
                     }
                 } else if is_post_run_key(k) && val_trim.eq_ignore_ascii_case("RestoreInitialTextures") {
@@ -391,7 +429,11 @@ impl InvariantVerifier {
             };
             for snap_idx in effective_snap_lines {
                 for &(guard_key, guard_idx) in &guard_lines {
-                    if snap_idx < guard_idx {
+                    let has_pre_skip_override = guard_key == "handling = skip"
+                        && override_lines
+                            .iter()
+                            .any(|&ov_idx| snap_idx < ov_idx && ov_idx < guard_idx);
+                    if snap_idx < guard_idx && !has_pre_skip_override {
                         violations.push(InvariantViolation {
                             severity: InvariantSeverity::Error,
                             kind: InvariantKind::SnapshotBeforeHeaderGuard {
@@ -421,6 +463,8 @@ impl InvariantVerifier {
                     {
                         has_filter_binding = g.section_reaches_filter_binding(f_idx, s_idx);
                     }
+                } else {
+                    has_filter_binding = crate::domain::dhash_lifecycle::section_reaches_filter_binding_local(doc, sec);
                 }
             }
 
@@ -591,5 +635,76 @@ match_dhash = 0123456789abcdef
                 .replace("run = RestoreInitialTextures", "post run = RestoreInitialTextures"),
         );
         assert!(InvariantVerifier::verify(&ok_drawless).is_clean());
+    }
+
+    #[test]
+    fn allows_multi_submesh_filter_rebinding_across_drawindexed() {
+        let multi_submesh = IniCstDocument::parse(
+            "\
+[TextureOverrideComponent3]
+hash = 46159a16
+run = SnapshotInitialTextures
+ps-t[FilterDiffuse] = ref ResourceA
+drawindexed = 100, 0, 0
+ps-t[FilterDiffuse] = ref ResourceB
+;drawindexed = 200, 100, 0
+ps-t[FilterDiffuse] = ref ResourceC
+drawindexed = 300, 300, 0
+post run = RestoreInitialTextures
+
+[FilterDiffuse]
+match_format = BC7_UNORM_SRGB
+match_dhash = aabbccdd11223344
+",
+        );
+        assert!(InvariantVerifier::verify(&multi_submesh).is_clean());
+    }
+
+    #[test]
+    fn allows_snapshot_before_handling_skip_only_when_override_precedes_skip() {
+        let with_pre_skip_override = IniCstDocument::parse(
+            "\
+[TextureOverrideComponent2]
+hash = efd45ce3
+run = SnapshotInitialTextures
+if $mod_enabled
+    if $M == 0
+        ps-t[FilterM] = ref ResourceM
+    endif
+    if ResourceMergedSkeleton !== null
+        handling = skip
+        drawindexed = 100, 0, 0
+    endif
+endif
+post run = RestoreInitialTextures
+
+[FilterM]
+match_format = BC7_UNORM_SRGB
+match_dhash = aabbccdd11223344
+",
+        );
+        assert!(InvariantVerifier::verify(&with_pre_skip_override).is_clean());
+
+        let without_pre_skip_override = IniCstDocument::parse(
+            "\
+[TextureOverrideComponent2]
+hash = efd45ce3
+run = SnapshotInitialTextures
+handling = skip
+ps-t[FilterM] = ref ResourceM
+drawindexed = 100, 0, 0
+post run = RestoreInitialTextures
+
+[FilterM]
+match_format = BC7_UNORM_SRGB
+match_dhash = aabbccdd11223344
+",
+        );
+        let rep = InvariantVerifier::verify(&without_pre_skip_override);
+        assert!(rep.has_errors());
+        assert!(rep.violations.iter().any(|v| matches!(
+            &v.kind,
+            InvariantKind::SnapshotBeforeHeaderGuard { guard_key, .. } if guard_key == "handling = skip"
+        )));
     }
 }

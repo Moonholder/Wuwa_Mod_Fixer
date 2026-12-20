@@ -12,11 +12,14 @@ pub struct ResolvedDHashTarget {
     pub dh: Vec<DHashEntry>,
     pub explicit_dh_bps: Vec<Option<u16>>,
     pub meta_type: String,
+    pub state: Option<String>,
     pub component_ids: Vec<u32>,
     pub is_shared: bool,
     pub no_dhash: bool,
     /// Non-LOD derived states (e.g. `Charged`, `wet`, `injured`, `Gacha`) carrying distinct dHashes.
     pub state_variants: Vec<(String, Vec<DHashEntry>)>,
+    /// Canonical lowercase hashes of non-LOD state variant nodes linked into `state_variants`.
+    pub state_variant_hashes: Vec<String>,
 }
 
 /// Precomputed reverse-lookup indexes for dHash conversion and downstream fixers.
@@ -52,6 +55,12 @@ impl CharacterDHashIndex {
             let canon_low = canon_key.trim().to_ascii_lowercase();
             let comp_ids = node.meta.as_ref().map(|m| m.component_ids()).unwrap_or_default();
             let meta_type = node.meta.as_ref().map(|m| m.type_.clone()).unwrap_or_default();
+            let state = node
+                .meta
+                .as_ref()
+                .and_then(|m| m.state.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
             let explicit_mc_bps = node
                 .meta
                 .as_ref()
@@ -68,6 +77,7 @@ impl CharacterDHashIndex {
 
             // Collect non-LOD state derive entries whose target nodes also possess `dh`.
             let mut state_variants: Vec<(String, Vec<DHashEntry>)> = Vec::new();
+            let mut state_variant_hashes: Vec<String> = Vec::new();
             let mut derive_states: Vec<&String> = node.derive.keys().collect();
             derive_states.sort();
             for state_name in derive_states {
@@ -86,6 +96,9 @@ impl CharacterDHashIndex {
                         .map(|(_, tn)| tn)
                         .filter(|tn| !tn.dh.is_empty());
                     if let Some(state_node) = found_node {
+                        if !state_variant_hashes.contains(&sh_low) {
+                            state_variant_hashes.push(sh_low.clone());
+                        }
                         let mut variant_dh = state_node.dh.clone();
                         let state_mc_bps = state_node
                             .meta
@@ -111,10 +124,12 @@ impl CharacterDHashIndex {
                 dh: dh_list,
                 explicit_dh_bps,
                 meta_type,
+                state,
                 component_ids: comp_ids.clone(),
                 is_shared: false,
                 no_dhash,
                 state_variants,
+                state_variant_hashes,
             });
 
             index.by_hash.insert(canon_low, target_idx);
@@ -178,10 +193,12 @@ impl CharacterDHashIndex {
                 dh: sh_node.dh.clone(),
                 explicit_dh_bps,
                 meta_type: String::new(),
+                state: None,
                 component_ids: Vec::new(),
                 is_shared: true,
                 no_dhash: false,
                 state_variants: Vec::new(),
+                state_variant_hashes: Vec::new(),
             });
             index.by_hash.entry(sh_low).or_insert(target_idx);
             for rep in &sh_node.replace {
@@ -357,6 +374,23 @@ impl CharacterDHashIndex {
     /// Returns true if no character or shared texture carries a `dhash` entry.
     pub fn is_empty(&self) -> bool {
         self.by_dhash.is_empty()
+    }
+
+    /// Returns true if at least one character-owned (non-shared) texture carries a `dhash` entry.
+    pub fn has_character_dhashes(&self) -> bool {
+        self.targets.iter().any(|t| !t.is_shared && !t.dh.is_empty())
+    }
+
+    /// Returns true if any character-owned or shared target carries a `DHashEntry` with `fmt_upper`.
+    pub fn has_any_dh_format(&self, fmt_upper: &str) -> bool {
+        self.targets.iter().any(|t| {
+            t.dh.iter()
+                .any(|e| expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(fmt_upper))
+                || t.state_variants.iter().any(|(_, list)| {
+                    list.iter()
+                        .any(|e| expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(fmt_upper))
+                })
+        })
     }
 }
 

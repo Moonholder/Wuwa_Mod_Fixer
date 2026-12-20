@@ -11,7 +11,8 @@ pub enum CfKeyword<'a> {
 }
 
 fn strip_keyword_arg<'a>(code: &'a str, keyword: &str) -> Option<&'a str> {
-    if code.len() <= keyword.len() || !code[..keyword.len()].eq_ignore_ascii_case(keyword) {
+    let head = code.get(..keyword.len())?;
+    if !head.eq_ignore_ascii_case(keyword) {
         return None;
     }
     let rest = &code[keyword.len()..];
@@ -26,9 +27,11 @@ fn matches_bare_or_trailing_keyword(code: &str, keyword: &str) -> bool {
     if code.eq_ignore_ascii_case(keyword) {
         return true;
     }
-    if code.len() > keyword.len() && code[..keyword.len()].eq_ignore_ascii_case(keyword) {
-        let rest = &code[keyword.len()..];
-        return rest.starts_with(char::is_whitespace);
+    if let Some(head) = code.get(..keyword.len()) {
+        if head.eq_ignore_ascii_case(keyword) {
+            let rest = &code[keyword.len()..];
+            return rest.starts_with(char::is_whitespace);
+        }
     }
     false
 }
@@ -137,7 +140,7 @@ struct LineScopeInfo {
     kind: LineCfKind,
     depth: usize,
     is_unconditional: bool,
-    branch_path: Vec<u32>,
+    branch_path: Vec<(u32, u32)>,
 }
 
 /// Lossless control-flow overlay indexed by source line number without rewriting CST lines.
@@ -151,20 +154,25 @@ impl ScopeTree {
     pub fn parse(lines: &[String]) -> Self {
         struct CondFrame {
             is_boilerplate: bool,
+            if_id: u32,
             branch_seq: u32,
         }
 
         let mut stack: Vec<CondFrame> = Vec::new();
+        let mut next_if_id: u32 = 1;
         let mut next_branch_id: u32 = 1;
         let mut infos = Vec::with_capacity(lines.len());
 
         for line in lines {
             let kind = match CfKeyword::parse(line) {
                 Some(CfKeyword::If(cond)) => {
+                    let if_id = next_if_id;
+                    next_if_id += 1;
                     let seq = next_branch_id;
                     next_branch_id += 1;
                     stack.push(CondFrame {
                         is_boilerplate: is_boilerplate_component_guard(cond),
+                        if_id,
                         branch_seq: seq,
                     });
                     LineCfKind::If
@@ -187,7 +195,7 @@ impl ScopeTree {
 
             let depth = stack.len();
             let is_unconditional = stack.iter().all(|f| f.is_boilerplate);
-            let branch_path = stack.iter().map(|f| f.branch_seq).collect();
+            let branch_path = stack.iter().map(|f| (f.if_id, f.branch_seq)).collect();
             infos.push(LineScopeInfo {
                 kind,
                 depth,
@@ -248,6 +256,18 @@ impl ScopeTree {
     pub fn same_branch(&self, a: usize, b: usize) -> bool {
         match (self.lines.get(a), self.lines.get(b)) {
             (Some(la), Some(lb)) => la.branch_path == lb.branch_path,
+            _ => false,
+        }
+    }
+
+    /// Returns true if two lines sit in mutually exclusive branches of a shared enclosing `if`.
+    pub fn mutually_exclusive(&self, a: usize, b: usize) -> bool {
+        match (self.lines.get(a), self.lines.get(b)) {
+            (Some(la), Some(lb)) => la
+                .branch_path
+                .iter()
+                .zip(lb.branch_path.iter())
+                .any(|(&(if_a, br_a), &(if_b, br_b))| if_a == if_b && br_a != br_b),
             _ => false,
         }
     }
@@ -430,7 +450,41 @@ mod tests {
         assert!(tree.same_block(2, 8));
         assert!(tree.same_branch(2, 8));
         assert!(!tree.same_branch(4, 6));
+        assert!(!tree.mutually_exclusive(2, 8));
+        assert!(tree.mutually_exclusive(4, 6));
+        assert!(tree.mutually_exclusive(4, 10));
         assert_eq!(tree.depth_at(12), 0);
+    }
+
+    #[test]
+    fn scope_tree_mutually_exclusive_distinguishes_branches_from_sequential_ifs() {
+        let lines = to_lines(
+            "if $state == 0\n\
+                 if $nested == 1\n\
+                     ps-t3 = ref A\n\
+                 endif\n\
+             elif $state == 1\n\
+                 ps-t3 = ref B\n\
+             else\n\
+                 if $deep == 1\n\
+                     ps-t3 = ref C\n\
+                 endif\n\
+             endif\n\
+             if $state == 0\n\
+                 ps-t3 = ref D\n\
+             endif",
+        );
+        let tree = ScopeTree::parse(&lines);
+
+        // Nested lines inside `if` (2), `elif` (5), and nested inside `else` (8) are pairwise exclusive.
+        assert!(tree.mutually_exclusive(2, 5));
+        assert!(tree.mutually_exclusive(2, 8));
+        assert!(tree.mutually_exclusive(5, 8));
+
+        // Same-branch and separate sequential `if` blocks are not mutually exclusive.
+        assert!(!tree.mutually_exclusive(2, 2));
+        assert!(!tree.mutually_exclusive(2, 12));
+        assert!(!tree.mutually_exclusive(8, 12));
     }
 
     #[test]

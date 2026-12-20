@@ -732,3 +732,449 @@ filename = Textures/Shared.dds
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn companion_hoisting_across_multiple_main_hash_hosts_is_deterministic_and_idempotent() {
+    let dir = temp_dir("companion_multi_host_determinism");
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_dx10_dds_header(&dir.join("Textures/Diff3.dds"), 99);
+
+    let console_ini = "\
+[ResourceSharedDiff3]
+filename = Textures/Diff3.dds
+
+[TextureOverrideDiff3]
+hash = 22932116
+match_priority = 0
+if $object_detected
+    this = ResourceSharedDiff3
+endif
+";
+    let host_a_ini = "\
+[TextureOverrideComponent3]
+hash = 1111aaaa
+match_first_index = 0
+match_index_count = 100
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 100, 0, 0
+endif
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t3
+CheckTextureOverride = vs-cb3
+";
+    let host_b_ini = "\
+[TextureOverrideComponent3]
+hash = 2222bbbb
+match_first_index = 0
+match_index_count = 100
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 100, 0, 0
+endif
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t3
+CheckTextureOverride = vs-cb3
+";
+
+    let mut cfg_a = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["1111aaaa".to_string()],
+            new: "1111aaaa".to_string(),
+        }],
+        ..Default::default()
+    };
+    cfg_a.textures.insert(
+        "22932116".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("123456789abcdef0:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+
+    let mut cfg_b = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["2222bbbb".to_string()],
+            new: "2222bbbb".to_string(),
+        }],
+        ..Default::default()
+    };
+    cfg_b.textures.insert(
+        "22932116".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("fedcba9876543210:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+
+    let mut configs = HashMap::new();
+    configs.insert("CharA".to_string(), cfg_a);
+    configs.insert("CharB".to_string(), cfg_b);
+
+    let mut baseline: Option<(String, String, String)> = None;
+    for run_idx in 0..8 {
+        let run_dir = dir.join(format!("run_{run_idx}"));
+        std::fs::create_dir_all(run_dir.join("Textures")).unwrap();
+        write_dx10_dds_header(&run_dir.join("Textures/Diff3.dds"), 99);
+        std::fs::write(run_dir.join("Console.ini"), console_ini).unwrap();
+        std::fs::write(run_dir.join("HostA.ini"), host_a_ini).unwrap();
+        std::fs::write(run_dir.join("HostB.ini"), host_b_ini).unwrap();
+
+        let service = FixApplicationService::new(configs.clone());
+        let opts = FixerOptions::default().with_dhash_convert(true);
+        let p1 = service.execute(
+            &FixRequest::new(&run_dir, opts),
+            Arc::new(NullEventSink),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(p1.summary.failure_count, 0);
+
+        let console_out = std::fs::read_to_string(run_dir.join("Console.ini")).unwrap();
+        let a_out = std::fs::read_to_string(run_dir.join("HostA.ini")).unwrap();
+        let b_out = std::fs::read_to_string(run_dir.join("HostB.ini")).unwrap();
+
+        assert!(!console_out.contains("[TextureOverrideDiff3]"), "{console_out}");
+        assert!(a_out.contains("match_dhash = 123456789abcdef0"), "{a_out}");
+        assert!(!a_out.contains("fedcba9876543210"), "{a_out}");
+        assert!(b_out.contains("match_dhash = fedcba9876543210"), "{b_out}");
+        assert!(!b_out.contains("123456789abcdef0"), "{b_out}");
+
+        // Pass 2 must be a strict no-op with zero cross-character leakage.
+        let p2 = service.execute(
+            &FixRequest::new(&run_dir, opts),
+            Arc::new(NullEventSink),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(p2.summary.success_count, 0, "run {run_idx} triggered Pass 2!");
+
+        if let Some(ref base) = baseline {
+            assert_eq!(&(console_out, a_out, b_out), base, "non-deterministic on run {run_idx}");
+        } else {
+            baseline = Some((console_out, a_out, b_out));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn skip_override_fixer_injects_once_and_respects_sibling_skip_and_footer() {
+    let dir = temp_dir("skip_override_fixer");
+    let cfg = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["7e400733".to_string()],
+            new: "7e400733".to_string(),
+        }],
+        skip_overrides: Some(vec!["34c0d81d".to_string()]),
+        ..Default::default()
+    };
+    let service = FixApplicationService::new(HashMap::from([("Lynae".to_string(), cfg)]));
+    let opts = FixerOptions::default().with_dhash_convert(true);
+
+    // Case 1: Single INI missing skip override gets `[TextureOverrideSkip]` and keeps footer intact.
+    let single_dir = dir.join("single");
+    std::fs::create_dir_all(&single_dir).unwrap();
+    let single_ini = "\
+[TextureOverrideComponent0]
+hash = 7e400733
+drawindexed = 100, 0, 0
+
+; Autogenerated -------------------------
+; Keep me at EOF
+";
+    std::fs::write(single_dir.join("mod.ini"), single_ini).unwrap();
+    let r1 = service.execute(
+        &FixRequest::new(&single_dir, opts),
+        Arc::new(NullEventSink),
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(r1.summary.failure_count, 0);
+    let out_single = std::fs::read_to_string(single_dir.join("mod.ini")).unwrap();
+    assert!(
+        out_single.contains("[TextureOverrideSkip]\nhash = 34c0d81d\nhandling = skip"),
+        "{out_single}"
+    );
+    assert!(out_single.trim_end().ends_with("; Keep me at EOF"), "{out_single}");
+    let r1_pass2 = service.execute(
+        &FixRequest::new(&single_dir, opts),
+        Arc::new(NullEventSink),
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(r1_pass2.summary.success_count, 0);
+    verify_dir_clean(&service, &single_dir);
+
+    // Case 2: Sibling INI already skipping 34c0d81d conditionally prevents injection.
+    let sibling_dir = dir.join("sibling_skip");
+    std::fs::create_dir_all(sibling_dir.join("BlackShirt")).unwrap();
+    std::fs::write(
+        sibling_dir.join("mod.ini"),
+        "[TextureOverrideComponent0]\nhash = 7e400733\ndrawindexed = 100, 0, 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sibling_dir.join("BlackShirt/mod.ini"),
+        "[TextureOverrideComponent0.A]\nhash = 34c0d81d\nif $slot == 1\n    handling = skip\nendif\n",
+    )
+    .unwrap();
+    let r2 = service.execute(
+        &FixRequest::new(&sibling_dir, opts),
+        Arc::new(NullEventSink),
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(r2.summary.success_count, 0);
+    assert!(
+        !std::fs::read_to_string(sibling_dir.join("mod.ini"))
+            .unwrap()
+            .contains("[TextureOverrideSkip]")
+    );
+
+    // Case 3: Multi-INI package matching the same character injects `[TextureOverrideSkip]` only once.
+    let multi_dir = dir.join("multi_host");
+    std::fs::create_dir_all(multi_dir.join("Alt")).unwrap();
+    std::fs::write(
+        multi_dir.join("mod.ini"),
+        "[TextureOverrideComponent0]\nhash = 7e400733\ndrawindexed = 100, 0, 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        multi_dir.join("Alt/mod.ini"),
+        "[TextureOverrideComponent1]\nhash = 7e400733\ndrawindexed = 200, 0, 0\n",
+    )
+    .unwrap();
+    let r3 = service.execute(
+        &FixRequest::new(&multi_dir, opts),
+        Arc::new(NullEventSink),
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(r3.summary.failure_count, 0);
+    let main_out = std::fs::read_to_string(multi_dir.join("mod.ini")).unwrap();
+    let alt_out = std::fs::read_to_string(multi_dir.join("Alt/mod.ini")).unwrap();
+    assert_eq!(
+        main_out.matches("handling = skip").count() + alt_out.matches("handling = skip").count(),
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_file_companion_prefers_later_and_higher_priority_override_over_earlier_canonical() {
+    let dir = temp_dir("companion_later_beats_earlier");
+    let sub_dir = dir.join("Sub");
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::write(dir.join("Textures/Vanilla.dds"), SAMPLE_DDS_BYTES).unwrap();
+    std::fs::write(dir.join("Textures/Custom.dds"), SAMPLE_DDS_BYTES).unwrap();
+
+    let tex_ini = "\
+[ResourceTexture12]
+filename = Textures/Vanilla.dds
+
+[TextureOverrideTexture12]
+hash = 7a411663
+match_priority = 0
+this = ResourceTexture12
+
+[Resource_BT_Texture6]
+filename = Textures/Custom.dds
+
+[TextureOverride_BT_Texture6]
+hash = 7a411663
+match_priority = 0
+this = Resource_BT_Texture6
+";
+    let host_ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 3b64306a
+handling = skip
+run = CommandListTriggerResourceOverrides
+drawindexed = 100, 0, 0
+run = CommandListCleanupSharedResources
+";
+    std::fs::write(dir.join("Tex.ini"), tex_ini).unwrap();
+    std::fs::write(sub_dir.join("mod.ini"), host_ini).unwrap();
+
+    let cfg = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["3b64306a".to_string()],
+            new: "3b64306a".to_string(),
+        }],
+        textures: HashMap::from([(
+            "7a411663".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![0],
+                    type_: "L".to_string(),
+                    slot: Some(vec![1]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("1234567890abcdef:1u").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let service = FixApplicationService::new(HashMap::from([("TestChar".to_string(), cfg)]));
+    let req = FixRequest::new(&dir, FixerOptions::default().with_dhash_convert(true));
+    let report = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(report.summary.failure_count, 0);
+
+    let sub_out = std::fs::read_to_string(sub_dir.join("mod.ini")).unwrap();
+    let tex_out = std::fs::read_to_string(dir.join("Tex.ini")).unwrap();
+    assert!(sub_out.contains("Textures/Custom.dds"), "{sub_out}");
+    assert!(!sub_out.contains("Textures/Vanilla.dds"), "{sub_out}");
+    assert!(!tex_out.contains("[TextureOverrideTexture12]"), "{tex_out}");
+    assert!(!tex_out.contains("[TextureOverride_BT_Texture6]"), "{tex_out}");
+
+    verify_dir_clean(&service, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_file_commandlist_converts_on_first_pass_despite_shared_texture_hash() {
+    let dir = std::env::temp_dir().join("wmf_test_cf_cl_shared_hash_idem");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Basic")).unwrap();
+    write_dx10_dds_header(&dir.join("Basic/White.dds"), 99);
+
+    let host_ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t5
+CheckTextureOverride = ps-t7
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent3]
+hash = 91cff509
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandList\\HiyukiMain\\SetTex
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideShared]
+hash = c1d892eb
+if $object_detected
+    this = ResourceWhite
+endif
+
+[ResourceWhite]
+filename = Basic/White.dds
+";
+    let main_ini = "\
+namespace = HiyukiMain
+
+[CommandListSetTex]
+ps-t7 = ResourceWhite
+
+[ResourceWhite]
+filename = Basic/White.dds
+";
+    std::fs::write(dir.join("mod.ini"), host_ini).unwrap();
+    std::fs::write(dir.join("Main.ini"), main_ini).unwrap();
+
+    let hiyuki = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["91cff509".to_string()],
+            new: "91cff509".to_string(),
+        }],
+        textures: HashMap::from([
+            (
+                "c1d892eb".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![3],
+                        slot: Some(vec![5]),
+                        ..Default::default()
+                    }),
+                    dh: vec![DHashEntry::parse("5a237278d9296b87:7s").unwrap()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "44f6cee1".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![3],
+                        slot: Some(vec![7]),
+                        ..Default::default()
+                    }),
+                    dh: vec![DHashEntry::parse("0000200000000000:7s").unwrap()],
+                    ..Default::default()
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    let other = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["aaaaaaaa".to_string()],
+            new: "aaaaaaaa".to_string(),
+        }],
+        textures: HashMap::from([(
+            "c1d892eb".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![4],
+                    slot: Some(vec![5]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("5a237278d9296b87:7s").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let service = FixApplicationService::new(HashMap::from([
+        ("Hiyuki".to_string(), hiyuki),
+        ("OtherChar".to_string(), other),
+    ]));
+    let req = FixRequest::new(&dir, FixerOptions::default().with_dhash_convert(true));
+
+    // Pass 1 must convert Main.ini immediately even while mod.ini still contains `hash = c1d892eb`.
+    let report1 = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(report1.summary.failure_count, 0);
+    let main_p1 = std::fs::read_to_string(dir.join("Main.ini")).unwrap();
+    assert!(main_p1.contains("match_dhash = 0000200000000000"), "{main_p1}");
+    assert!(main_p1.contains("ps-t[FilterWhite] = ref ResourceWhite"), "{main_p1}");
+
+    // Pass 2 must be strictly idempotent with zero modifications.
+    let report2 = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(report2.summary.failure_count, 0);
+    assert_eq!(report2.summary.success_count, 0);
+    let main_p2 = std::fs::read_to_string(dir.join("Main.ini")).unwrap();
+    assert_eq!(main_p1, main_p2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

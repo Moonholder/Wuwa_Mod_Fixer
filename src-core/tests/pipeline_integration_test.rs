@@ -48,7 +48,7 @@ endif
         dummy_path,
         ini_content.to_string(),
         original_hashes,
-        FixerOptions::new(true, true, false, false, 0),
+        FixerOptions::new(true, true, false, false, 0).with_dhash_convert(false),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, lynae_cfg, "Lynae");
@@ -145,7 +145,7 @@ match_index_count = 100314
         dummy_path,
         ini_content.to_string(),
         original_hashes,
-        FixerOptions::new(true, true, false, false, 0),
+        FixerOptions::new(true, true, false, false, 0).with_dhash_convert(false),
     );
 
     let mut ctx = FixerContext::new(&mut mod_ctx, lynae_cfg, "Lynae");
@@ -1298,6 +1298,742 @@ drawindexed = 50, 0, 0
     execute_package_rollback(&dir, &pkg_alpha, &session_ts).unwrap();
     assert_eq!(std::fs::read_to_string(&alpha_ini).unwrap(), alpha_orig);
     assert_eq!(std::fs::read_to_string(&beta_ini).unwrap(), beta_orig);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_companion_constants_without_initializer_and_namespace_var_hoist() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, atomic::AtomicBool};
+    use wuwa_mod_core::{
+        FixApplicationService, FixRequest, FixerOptions,
+        config::{CharacterConfig, DHashEntry, Replacement, TextureMeta, TextureNode},
+        events::NullEventSink,
+    };
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("wmf_companion_no_init_ns_{nanos}"));
+    let host_dir = dir.join("BaseBody");
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    let mut hdr = vec![0u8; 132];
+    hdr[0..4].copy_from_slice(b"DDS ");
+    hdr[84..88].copy_from_slice(b"DX10");
+    hdr[128..132].copy_from_slice(&77u32.to_le_bytes());
+    std::fs::write(dir.join("Textures/CompTex.dds"), &hdr).unwrap();
+
+    let companion_ini = "\
+namespace = BunnyComp
+
+[Constants]
+global $mod_enabled
+global $object_detected
+global persist $top = 1
+
+[TextureOverrideHostDetector]
+hash = 89d30421
+$object_detected = 1
+
+[Present]
+post $object_detected = 0
+$mod_enabled = $object_detected
+
+[ResourceCompTex]
+filename = Textures/CompTex.dds
+
+[TextureOverrideTexture9]
+hash = 4a6f7e7e
+match_priority = 0
+if $mod_enabled
+    this = ResourceCompTex
+endif
+";
+    let host_ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent2]
+hash = 89d30421
+match_first_index = 100
+match_index_count = 300
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    if $\\BunnyComp\\top == 1
+        drawindexed = 300, 100, 0
+    endif
+    run = CommandListCleanupSharedResources
+endif
+";
+    std::fs::write(dir.join("mod.ini"), companion_ini).unwrap();
+    std::fs::write(host_dir.join("mod.ini"), host_ini).unwrap();
+
+    let cfg = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["89d30421".to_string()],
+            new: "89d30421".to_string(),
+        }],
+        textures: HashMap::from([(
+            "4a6f7e7e".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![2],
+                    type_: "M".to_string(),
+                    slot: Some(vec![3]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("5090111204404242:r8").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let service = FixApplicationService::new(HashMap::from([("TestHero".to_string(), cfg)]));
+    let req = FixRequest::new(&dir, FixerOptions::default().with_dhash_convert(true));
+    let exec = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(exec.summary.failure_count, 0);
+
+    let comp_out = std::fs::read_to_string(dir.join("mod.ini")).unwrap();
+    let host_out = std::fs::read_to_string(host_dir.join("mod.ini")).unwrap();
+    assert!(!comp_out.contains("[TextureOverrideTexture9]"));
+    assert!(host_out.contains("if $\\BunnyComp\\mod_enabled"));
+    assert!(host_out.contains("ps-t[FilterCompTex] = ref Resource\\BunnyComp\\CompTex"));
+    assert!(host_out.contains("run = SnapshotInitialTextures"));
+    assert!(host_out.contains("run = RestoreInitialTextures"));
+
+    let verify = service.verify_directory(&dir);
+    assert_eq!(verify.files_with_errors, 0);
+    assert_eq!(verify.files_with_warnings, 0);
+
+    let pass2 = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(pass2.summary.success_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_prefixed_merged_ini_components_lifecycle_and_derive_isolation() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, atomic::AtomicBool};
+    use wuwa_mod_core::{
+        FixApplicationService, FixRequest, FixerOptions,
+        config::{CharacterConfig, DHashEntry, Replacement, TextureMeta, TextureNode},
+        events::NullEventSink,
+    };
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("wmf_prefixed_merged_{nanos}"));
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+
+    let mut hdr = vec![0u8; 132];
+    hdr[0..4].copy_from_slice(b"DDS ");
+    hdr[84..88].copy_from_slice(b"DX10");
+    hdr[128..132].copy_from_slice(&77u32.to_le_bytes());
+    std::fs::write(dir.join("Textures/A1.dds"), &hdr).unwrap();
+    std::fs::write(dir.join("Textures/B1.dds"), &hdr).unwrap();
+    std::fs::write(dir.join("Textures/B2.dds"), &hdr).unwrap();
+
+    let merged_ini = "\
+[Constants]
+global $object_detected_A = 0
+global $object_detected_B = 0
+global $gate_A = 0
+global $gate_B = 0
+
+[Present]
+if $object_detected_A
+    post $object_detected_A = 0
+endif
+if $object_detected_B
+    post $object_detected_B = 0
+endif
+
+[CommandList_A_TriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t1
+
+[CommandList_A_OverrideSharedResources]
+ib = ResourceA_IB
+
+[CommandList_A_CleanupSharedResources]
+vb0 = ref ResourceA_Bypass
+
+[TextureOverride_A_Component2]
+hash = aaaa1111
+match_first_index = 0
+match_index_count = 100
+$object_detected_A = 1
+if $mod_enabled_A
+    handling = skip
+    run = CommandList_A_TriggerResourceOverrides
+    run = CommandList_A_OverrideSharedResources
+    drawindexed = 100, 0, 0
+    run = CommandList_A_CleanupSharedResources
+endif
+
+[Resource_A_Tex]
+filename = Textures/A1.dds
+
+[TextureOverride_A_TextureGate]
+hash = a2220001
+$gate_A = 1
+if $object_detected_A
+    this = Resource_A_Tex
+endif
+
+[CommandList_B_TriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t1
+
+[CommandList_B_OverrideSharedResources]
+ib = ResourceB_IB
+
+[CommandList_B_CleanupSharedResources]
+vb0 = ref ResourceB_Bypass
+
+[TextureOverride_B_Component3]
+hash = bbbb2222
+match_first_index = 0
+match_index_count = 100
+$object_detected_B = 1
+if $mod_enabled_B
+    handling = skip
+    run = CommandList_B_TriggerResourceOverrides
+    run = CommandList_B_OverrideSharedResources
+    drawindexed = 100, 0, 0
+    run = CommandList_B_CleanupSharedResources
+endif
+
+[Resource_B_Tex1]
+filename = Textures/B1.dds
+
+[Resource_B_Tex2]
+filename = Textures/B2.dds
+
+[TextureOverride_B_TextureForeign]
+hash = a2220001
+$gate_B = 1
+if $object_detected_B
+    this = Resource_B_Tex2
+endif
+
+[TextureOverride_B_TextureLocal]
+hash = b2220002
+if $object_detected_B
+    this = Resource_B_Tex1
+endif
+";
+    std::fs::write(dir.join("mod.ini"), merged_ini).unwrap();
+
+    let cfg_alpha = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["aaaa1111".to_string()],
+            new: "aaaa1111".to_string(),
+        }],
+        textures: HashMap::from([(
+            "a2220001".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![2],
+                    type_: "L".to_string(),
+                    slot: Some(vec![1]),
+                    ..Default::default()
+                }),
+                derive: HashMap::from([("Field".to_string(), vec!["b2220002".to_string()])]),
+                dh: vec![DHashEntry::parse("d09455160dc0c24a:3u").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let cfg_beta = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["bbbb2222".to_string()],
+            new: "bbbb2222".to_string(),
+        }],
+        textures: HashMap::from([(
+            "b2220002".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![3],
+                    type_: "L".to_string(),
+                    slot: Some(vec![1]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("c18440000dc0c048:3u").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let service = FixApplicationService::new(HashMap::from([
+        ("AlphaForm".to_string(), cfg_alpha),
+        ("BetaForm".to_string(), cfg_beta),
+    ]));
+    let req = FixRequest::new(&dir, FixerOptions::default().with_dhash_convert(true));
+    let exec = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(exec.summary.failure_count, 0);
+
+    let out = std::fs::read_to_string(dir.join("mod.ini")).unwrap();
+    assert!(!out.contains("[CommandListTriggerResourceOverrides]"));
+    assert!(!out.contains("[CommandListCleanupSharedResources]"));
+    assert!(out.contains("[TextureOverride_A_TextureGate_Field]"));
+    assert!(!out.contains("[TextureOverride_B_TextureForeign_Field]"));
+    assert!(!out.contains("[TextureOverride_B_TextureLocal]"));
+    assert!(out.contains("ps-t[Filter_A_Tex] = ref Resource_A_Tex"));
+    assert!(out.contains("ps-t[Filter_B_Tex1] = ref Resource_B_Tex1"));
+    assert!(!out.contains("ps-t[Filter_B_Tex1] = ref Resource_B_Tex2"));
+
+    let verify = service.verify_directory(&dir);
+    assert_eq!(verify.files_with_errors, 0);
+    assert_eq!(verify.files_with_warnings, 0);
+
+    let pass2 = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(pass2.summary.success_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_cantarella_wet_and_dry_overrides_preserve_distinct_filters() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use wuwa_mod_core::{FixApplicationService, FixRequest, FixerOptions, events::NullEventSink};
+
+    wuwa_mod_core::config::init_config().await;
+    let global_config = wuwa_mod_core::config::config();
+    let cantarella = global_config
+        .characters_ref()
+        .get("Cantarella")
+        .expect("Cantarella exists")
+        .clone();
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("wmf_cantarella_wet_dry_{nanos}"));
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+
+    let mut hdr = vec![0u8; 132];
+    hdr[0..4].copy_from_slice(b"DDS ");
+    hdr[84..88].copy_from_slice(b"DX10");
+    hdr[128..132].copy_from_slice(&99u32.to_le_bytes());
+    std::fs::write(dir.join("Textures/Dry3.dds"), &hdr).unwrap();
+    std::fs::write(dir.join("Textures/Wet3.dds"), &hdr).unwrap();
+
+    let mod_ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t1
+CheckTextureOverride = ps-t2
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent3]
+hash = 5432f939
+match_first_index = 61314
+match_index_count = 82620
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 82620, 61314, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideComponent4]
+hash = 5432f939
+match_first_index = 143934
+match_index_count = 33396
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 33396, 143934, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[ResourceDry]
+filename = Textures/Dry3.dds
+
+[ResourceWet]
+filename = Textures/Wet3.dds
+
+[TextureOverrideDryC3]
+hash = 787c92b8
+if $object_detected
+    this = ResourceDry
+endif
+
+[TextureOverrideWetC3]
+hash = 8f3ebd32
+if $object_detected
+    this = ResourceWet
+endif
+
+[TextureOverrideDryC4]
+hash = 35c01267
+if $object_detected
+    this = ResourceDry
+endif
+
+[TextureOverrideWetC4]
+hash = 354e8743
+if $object_detected
+    this = ResourceWet
+endif
+";
+    std::fs::write(dir.join("mod.ini"), mod_ini).unwrap();
+
+    let service = FixApplicationService::new(std::collections::HashMap::from([(
+        "Cantarella".to_string(),
+        cantarella,
+    )]));
+    let req = FixRequest::new(&dir, FixerOptions::default().with_dhash_convert(true));
+    let exec = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(exec.summary.failure_count, 0);
+
+    let out = std::fs::read_to_string(dir.join("mod.ini")).unwrap();
+    assert!(out.contains("match_dhash = ab95a9b757d7aed1"));
+    assert!(out.contains("match_dhash = ab25a9b757d6aed1"));
+    assert!(out.contains("match_dhash = ab85a99757d68ed1"));
+    assert!(out.contains("match_dhash = 5b687abc79dc8d49"));
+    assert!(out.contains("match_dhash = 5b6a7afc78d68d4b"));
+    assert!(out.contains("match_dhash = 596af8fc70de9d4d"));
+    assert!(out.contains("= ref ResourceDry"));
+    assert!(out.contains("= ref ResourceWet"));
+
+    let verify = service.verify_directory(&dir);
+    assert_eq!(verify.files_with_errors, 0);
+    assert_eq!(verify.files_with_warnings, 0);
+
+    let pass2 = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(pass2.summary.success_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_sibling_conditional_blocks_under_object_detected_stay_unwrapped() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, atomic::AtomicBool};
+    use wuwa_mod_core::{
+        FixApplicationService, FixRequest, FixerOptions,
+        config::{CharacterConfig, DHashEntry, Replacement, TextureMeta, TextureNode},
+        events::NullEventSink,
+    };
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("wmf_sibling_if_blocks_{nanos}"));
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+
+    let mut hdr = vec![0u8; 132];
+    hdr[0..4].copy_from_slice(b"DDS ");
+    hdr[84..88].copy_from_slice(b"DX10");
+    hdr[128..132].copy_from_slice(&99u32.to_le_bytes());
+    std::fs::write(dir.join("Textures/A.dds"), &hdr).unwrap();
+    std::fs::write(dir.join("Textures/B.dds"), &hdr).unwrap();
+
+    let mod_ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t2
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent3]
+hash = c7aae00c
+match_first_index = 69408
+match_index_count = 99186
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 99186, 69408, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[ResourceA]
+filename = Textures/A.dds
+
+[ResourceB]
+filename = Textures/B.dds
+
+[TextureOverrideTexture22]
+hash = d7d7a406
+match_priority = 0
+if $object_detected
+     if $Toufa == 1
+        if $Toufa_color == 0
+            this = ResourceA
+        elif $Toufa_color == 1
+            this = ResourceB
+        endif
+    endif
+    if $Siwa_color == 0
+        this = ResourceA
+    elif $Siwa_color == 1
+        this = ResourceB
+    endif
+endif
+";
+    std::fs::write(dir.join("mod.ini"), mod_ini).unwrap();
+
+    let cfg = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["c7aae00c".to_string()],
+            new: "c7aae00c".to_string(),
+        }],
+        textures: HashMap::from([(
+            "fd68a837".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![3],
+                    type_: "D".to_string(),
+                    slot: Some(vec![2]),
+                    ..Default::default()
+                }),
+                replace: vec!["d7d7a406".to_string()],
+                dh: vec![DHashEntry::parse("5b7a0a72694a6ba2:7s").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let service = FixApplicationService::new(HashMap::from([("Augusta".to_string(), cfg)]));
+    let req = FixRequest::new(&dir, FixerOptions::default().with_dhash_convert(true));
+    let exec = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(exec.summary.failure_count, 0);
+
+    let out = std::fs::read_to_string(dir.join("mod.ini")).unwrap();
+    let doc = IniCstDocument::parse(&out);
+    let comp3 = doc.get_section("TextureOverrideComponent3").unwrap();
+    let comp3_text = comp3.lines.join("\n");
+    // Confirm `$Toufa == 1` closes cleanly before sibling `if $Siwa_color == 0`.
+    let toufa_pos = comp3_text.find("if $Toufa == 1").unwrap();
+    let siwa_pos = comp3_text.find("if $Siwa_color == 0").unwrap();
+    assert!(comp3_text[toufa_pos..siwa_pos].contains("endif"));
+
+    let verify = service.verify_directory(&dir);
+    assert_eq!(verify.files_with_errors, 0);
+    assert_eq!(verify.files_with_warnings, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_lynae_b14d9c17_converts_to_dhash_filter() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use wuwa_mod_core::{FixApplicationService, FixRequest, FixerOptions, events::NullEventSink};
+
+    wuwa_mod_core::config::init_config().await;
+    let global_config = wuwa_mod_core::config::config();
+    let lynae = global_config
+        .characters_ref()
+        .get("Lynae")
+        .expect("Lynae exists")
+        .clone();
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("wmf_lynae_b14d9c17_{nanos}"));
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    std::fs::write(dir.join("Textures/mask_white.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+    let mod_ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t8
+CheckTextureOverride = ps-t9
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent4]
+hash = 7e400733
+match_first_index = 173856
+match_index_count = 100314
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 100314, 173856, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverride_Replace_d63a624a]
+hash = b14d9c17
+match_priority = 0
+if $object_detected
+    this = Resource_Mask_White
+endif
+
+[TextureOverride_Replace_d63a624a_LOD]
+hash = 241abdb6
+match_priority = 0
+if $object_detected
+    this = Resource_Mask_White
+endif
+
+[Resource_Mask_White]
+filename = Textures/mask_white.png
+";
+    std::fs::write(dir.join("mod.ini"), mod_ini).unwrap();
+
+    let service = FixApplicationService::new(std::collections::HashMap::from([("Lynae".to_string(), lynae)]));
+    let req = FixRequest::new(&dir, FixerOptions::default().with_dhash_convert(true));
+    let exec = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(exec.summary.failure_count, 0);
+
+    let out = std::fs::read_to_string(dir.join("mod.ini")).unwrap();
+    assert!(out.contains("match_dhash = 0000020000000000"), "{out}");
+    assert!(out.contains("= ref Resource_Mask_White"), "{out}");
+    assert!(!out.contains("[TextureOverride_Replace_d63a624a]"), "{out}");
+    assert!(!out.contains("[TextureOverride_Replace_d63a624a_LOD]"), "{out}");
+
+    let verify = service.verify_directory(&dir);
+    assert_eq!(verify.files_with_errors, 0);
+    assert_eq!(verify.files_with_warnings, 0);
+
+    let pass2 = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(pass2.summary.success_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vertex_remap_derives_vg_map_from_pre_rule_vg_offsets() {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, atomic::AtomicBool},
+    };
+    use wuwa_mod_core::{
+        FixApplicationService, FixRequest,
+        config::{ComponentRemapRegion, Replacement, ReplacementRule, VertexRemapConfig},
+        events::NullEventSink,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "wwmf_vg_before_rule_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Meshes")).unwrap();
+
+    // Stride 8 Blend.buf: 4 VG index bytes + 4 weight bytes per vertex.
+    // Global index 76 = C2 pre-rule 47 + local 29 -> 77 (47 + 30).
+    // Global index 131 = C3 pre-rule 124 + local 7 -> 136 (124 + 12).
+    std::fs::write(
+        dir.join("Meshes/Blend.buf"),
+        vec![
+            76u8, 131, 0, 0, 255, 255, 0, 0, //
+            29u8, 7, 0, 0, 255, 255, 0, 0,
+        ],
+    )
+    .unwrap();
+
+    let ini = "\
+[ResourceMergedSkeleton]
+
+[ResourceBlendBuffer]
+type = Buffer
+stride = 8
+filename = Meshes/Blend.buf
+
+[TextureOverrideComponent2]
+hash = 3b64306a
+match_first_index = 35355
+match_index_count = 55329
+$\\WWMIv1\\vg_offset = 47
+
+[TextureOverrideComponent3]
+hash = 3b64306a
+match_first_index = 90684
+match_index_count = 52452
+$\\WWMIv1\\vg_offset = 124
+";
+    std::fs::write(dir.join("mod.ini"), ini).unwrap();
+
+    let cfg = wuwa_mod_core::config::CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["d53c2cc7".to_string()],
+            new: "3b64306a".to_string(),
+        }],
+        rules: Some(vec![ReplacementRule {
+            line_prefix: r"$\WWMIv1\vg_offset".to_string(),
+            replacements: vec![
+                Replacement {
+                    old: vec!["47".to_string()],
+                    new: "24".to_string(),
+                },
+                Replacement {
+                    old: vec!["124".to_string()],
+                    new: "101".to_string(),
+                },
+            ],
+        }]),
+        vg_remaps: Some(vec![VertexRemapConfig {
+            trigger_hash: vec!["d53c2cc7".to_string(), "3b64306a".to_string()],
+            vertex_groups: None,
+            component_remap: Some(vec![
+                ComponentRemapRegion {
+                    component_index: 2,
+                    indices: HashMap::from([(29, 30)]),
+                },
+                ComponentRemapRegion {
+                    component_index: 3,
+                    indices: HashMap::from([(7, 12)]),
+                },
+            ]),
+        }]),
+        ..Default::default()
+    };
+
+    let service = FixApplicationService::new(HashMap::from([("RoverMale".to_string(), cfg)]));
+    let req = FixRequest::new(&dir, FixerOptions::default().with_dhash_convert(false));
+    let report = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(report.summary.failure_count, 0);
+
+    let out_ini = std::fs::read_to_string(dir.join("mod.ini")).unwrap();
+    assert!(out_ini.contains(r"$\WWMIv1\vg_offset = 24"), "{out_ini}");
+    assert!(out_ini.contains(r"$\WWMIv1\vg_offset = 101"), "{out_ini}");
+
+    let out_blend = std::fs::read(dir.join("Meshes/Blend.buf")).unwrap();
+    assert_eq!(
+        &out_blend[0..2],
+        &[77, 136],
+        "must remap using pre-rule offsets 47 & 124"
+    );
+    assert_eq!(
+        &out_blend[8..10],
+        &[29, 7],
+        "local indices not matching 47+29 / 124+7 stay untouched"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

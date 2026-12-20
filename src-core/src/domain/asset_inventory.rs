@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     domain::{asset_store::AssetStore, cst::IniCstDocument, symbol_graph::SymbolGraph},
-    infra::ini_syntax::parse_line_ref,
+    infra::ini_syntax::{parse_line_ref, strip_ascii_prefix_ignore_case},
 };
 
 /// Normalizes a 3DMigoto resource reference value (`"ref ResourceFoo"`, `ResourceFoo`, etc.).
 /// Returns `Some((had_ref_prefix, clean_name))`, rejecting empty/null/none/`0` sentinels.
 pub fn normalize_resource_ref(raw: &str) -> Option<(bool, &str)> {
     let mut s = raw.trim().trim_matches('"').trim();
-    let had_ref = if s.len() >= 4 && s[..4].eq_ignore_ascii_case("ref ") {
-        s = s[4..].trim().trim_matches('"').trim();
+    let had_ref = if let Some(rest) = strip_ascii_prefix_ignore_case(s, "ref ") {
+        s = rest.trim().trim_matches('"').trim();
         true
     } else {
         false
@@ -29,14 +29,63 @@ pub fn is_dxgi_srgb(format: &str) -> bool {
     format.trim().to_ascii_uppercase().ends_with("_SRGB")
 }
 
+fn infer_float_dxgi_format_from_filename(rel_path: &str) -> Option<&'static str> {
+    let file_name = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    let stem_low = file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(stem, _)| stem)
+        .to_ascii_lowercase();
+    const FLOAT_SUFFIXES: [(&str, &str); 7] = [
+        ("r16g16b16a16_float", "R16G16B16A16_FLOAT"),
+        ("r32g32b32a32_float", "R32G32B32A32_FLOAT"),
+        ("r11g11b10_float", "R11G11B10_FLOAT"),
+        ("r16g16_float", "R16G16_FLOAT"),
+        ("r32g32_float", "R32G32_FLOAT"),
+        ("r32_float", "R32_FLOAT"),
+        ("r16_float", "R16_FLOAT"),
+    ];
+    FLOAT_SUFFIXES
+        .iter()
+        .find(|(suffix, _)| {
+            stem_low
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with(['-', '_']))
+        })
+        .map(|(_, fmt)| *fmt)
+}
+
 /// Unified per-document resource backing and DDS format/gamma inventory.
 #[derive(Debug, Default, Clone)]
 pub struct ResourceInventory {
     pub valid_resources: HashSet<String>,
     pub missing_resources: HashSet<String>,
     pub missing_file_resources: HashSet<String>,
+    pub empty_stub_resources: HashSet<String>,
     pub format_hints: HashMap<String, &'static str>,
     pub srgb_hints: HashMap<String, bool>,
+}
+
+fn collect_dynamically_assigned_resources(ini: &IniCstDocument) -> HashSet<String> {
+    let mut assigned = HashSet::new();
+    for sec in &ini.sections {
+        if sec.name.to_ascii_lowercase().starts_with("resource") {
+            continue;
+        }
+        for line in &sec.lines {
+            let (Some(k), Some(v), _) = parse_line_ref(line) else {
+                continue;
+            };
+            let key_low = k.trim().to_ascii_lowercase();
+            if !key_low.starts_with("resource") || key_low.contains('\\') || key_low.contains('/') {
+                continue;
+            }
+            let val_low = v.trim().to_ascii_lowercase();
+            if !val_low.is_empty() && val_low != "null" && val_low != "none" {
+                assigned.insert(key_low);
+            }
+        }
+    }
+    assigned
 }
 
 impl ResourceInventory {
@@ -49,6 +98,7 @@ impl ResourceInventory {
     ) -> Self {
         let mut result = Self::default();
         let disk_base = mod_dir.filter(|p| p.is_dir() || store.is_some_and(|s| s.has_staged_writes()));
+        let dynamically_assigned = collect_dynamically_assigned_resources(ini);
 
         for sec in &ini.sections {
             let sec_key = sec.name.to_ascii_lowercase();
@@ -65,7 +115,10 @@ impl ResourceInventory {
                     if has_inline_backing {
                         result.valid_resources.insert(sec_key);
                     } else {
-                        result.missing_resources.insert(sec_key);
+                        result.missing_resources.insert(sec_key.clone());
+                        if !dynamically_assigned.contains(&sec_key) {
+                            result.empty_stub_resources.insert(sec_key);
+                        }
                     }
                     continue;
                 };
@@ -97,7 +150,14 @@ impl ResourceInventory {
                 }
 
                 result.valid_resources.insert(sec_key.clone());
-                if read_dds_headers && is_resource_sec && rel.to_ascii_lowercase().ends_with(".dds") {
+                if !rel.to_ascii_lowercase().ends_with(".dds") {
+                    if let Some(fmt_name) = infer_float_dxgi_format_from_filename(&rel) {
+                        result.format_hints.insert(sec_key.clone(), fmt_name);
+                        result.srgb_hints.insert(sec_key, false);
+                    }
+                    continue;
+                }
+                if read_dds_headers {
                     let hdr_info = if let Some(s) = store {
                         s.read_dds_header_info(&full)
                     } else {
@@ -115,15 +175,29 @@ impl ResourceInventory {
             } else {
                 // Synthetic / in-memory inspection skips filesystem missing-file checks so tests without
                 // temporary files on disk are not treated as missing.
-                let has_filename = sec
+                let fname_opt = sec
                     .get_value_ref("filename")
-                    .is_some_and(|v| !v.trim().trim_matches('"').is_empty());
+                    .map(|v| v.trim().trim_matches('"').trim())
+                    .filter(|v| !v.is_empty());
                 let has_inline_backing = is_resource_sec
                     && (sec.get_value_ref("data").is_some()
                         || sec.get_value_ref("type").is_some()
                         || sec.get_value_ref("format").is_some());
-                if has_filename || has_inline_backing {
-                    result.valid_resources.insert(sec_key);
+                if fname_opt.is_some() || has_inline_backing {
+                    result.valid_resources.insert(sec_key.clone());
+                    if let Some(rel) = fname_opt {
+                        if is_resource_sec && !rel.to_ascii_lowercase().ends_with(".dds") {
+                            if let Some(fmt_name) = infer_float_dxgi_format_from_filename(rel) {
+                                result.format_hints.insert(sec_key.clone(), fmt_name);
+                                result.srgb_hints.insert(sec_key, false);
+                            }
+                        }
+                    }
+                } else if is_resource_sec && sec.get_value_ref("filename").is_none() {
+                    result.missing_resources.insert(sec_key.clone());
+                    if !dynamically_assigned.contains(&sec_key) {
+                        result.empty_stub_resources.insert(sec_key);
+                    }
                 }
             }
         }
@@ -147,6 +221,7 @@ impl ResourceInventory {
         };
 
         let disk_base_active = mod_dir.is_some_and(|p| p.is_dir()) || store.is_some_and(|s| s.has_staged_writes());
+        let dynamically_assigned = collect_dynamically_assigned_resources(ini);
 
         for sec in &ini.sections {
             for line in &sec.lines {
@@ -181,7 +256,10 @@ impl ResourceInventory {
                     .as_deref()
                     .is_some_and(|f| !f.trim().trim_matches('"').is_empty());
                 if !has_non_empty_filename {
-                    result.missing_resources.insert(res_key);
+                    result.missing_resources.insert(res_key.clone());
+                    if resolved.filename.is_none() && !dynamically_assigned.contains(&res_key) {
+                        result.empty_stub_resources.insert(res_key);
+                    }
                     continue;
                 }
 
@@ -205,12 +283,17 @@ impl ResourceInventory {
                 }
 
                 result.valid_resources.insert(res_key.clone());
-                if read_dds_headers
-                    && resolved
-                        .filename
-                        .as_deref()
-                        .is_some_and(|f| f.to_ascii_lowercase().ends_with(".dds"))
-                {
+                let Some(rel) = resolved.filename.as_deref() else {
+                    continue;
+                };
+                if !rel.to_ascii_lowercase().ends_with(".dds") {
+                    if let Some(fmt_name) = infer_float_dxgi_format_from_filename(rel) {
+                        result.format_hints.insert(res_key.clone(), fmt_name);
+                        result.srgb_hints.insert(res_key, false);
+                    }
+                    continue;
+                }
+                if read_dds_headers {
                     let hdr_info = if let Some(s) = store {
                         s.read_dds_header_info(&full)
                     } else {
@@ -251,6 +334,7 @@ impl ResourceInventory {
         if !key.is_empty() {
             self.missing_resources.remove(&key);
             self.missing_file_resources.remove(&key);
+            self.empty_stub_resources.remove(&key);
             self.valid_resources.insert(key);
         }
     }
@@ -263,10 +347,141 @@ pub fn collect_missing_resources(ini: &IniCstDocument, mod_dir: Option<&Path>) -
 
 /// Collects `(all_component_ids, drawn_component_ids)` in document order.
 pub fn collect_host_components(ini: &IniCstDocument) -> (Vec<u32>, Vec<u32>) {
+    collect_host_components_with_filter(ini, |_| true)
+}
+
+/// WWMI ALPHA-1 bone-data CB hash placed on `[TextureOverrideComponent*]` before per-mesh VB0 hashes.
+pub const WWMI_BONE_DATA_CB_HASH: &str = "f02baf77";
+
+/// Returns true if `ini` is an early WWMI ALPHA-1 document whose shape-key callback matches
+/// `config.main_hashes[1]` while components use the shared bone-data CB hash (`f02baf77`)
+/// instead of `config`'s VB0 hash.
+pub fn ini_uses_early_bone_cb_components(ini: &IniCstDocument, config: &crate::config::CharacterConfig) -> bool {
+    let Some(sk) = config.main_hashes.get(1) else {
+        return false;
+    };
+    let has_vb0_component = ini.sections.iter().any(|sec| {
+        sec.component_id().is_some() && sec.get_value_ref("hash").is_some_and(|h| config.is_main_mesh_hash(h))
+    });
+    if has_vb0_component {
+        return false;
+    }
+    let has_bone_cb_component = ini.sections.iter().any(|sec| {
+        sec.component_id().is_some()
+            && sec
+                .get_value_ref("hash")
+                .is_some_and(|h| h.trim().eq_ignore_ascii_case(WWMI_BONE_DATA_CB_HASH))
+    });
+    if !has_bone_cb_component {
+        return false;
+    }
+    ini.sections.iter().any(|sec| {
+        sec.name.to_ascii_lowercase().contains("shapekey")
+            && sec.get_value_ref("hash").is_some_and(|h| {
+                let low = h.trim().to_ascii_lowercase();
+                sk.new.eq_ignore_ascii_case(&low) || sk.old.iter().any(|o| o.eq_ignore_ascii_case(&low))
+            })
+    })
+}
+
+/// Collects `(all_component_ids, drawn_component_ids)` belonging to `config` and `prefix`,
+/// excluding component sections whose explicit `hash = ...` belongs to a different mesh object.
+pub fn collect_host_components_for_config_in_prefix(
+    ini: &IniCstDocument,
+    config: &crate::config::CharacterConfig,
+    prefix: Option<&str>,
+) -> (Vec<u32>, Vec<u32>) {
+    let allow_early_bone_cb = ini_uses_early_bone_cb_components(ini, config);
+    collect_host_components_with_filter(ini, |sec| {
+        let sec_pref = sec.component_prefix();
+        let pref_match = match (sec_pref, prefix) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        pref_match && component_section_belongs_to_config_with_early(sec, config, allow_early_bone_cb)
+    })
+}
+
+/// Collects distinct component prefixes (in document order) belonging to `config`.
+pub fn collect_host_prefixes_for_config(
+    ini: &IniCstDocument,
+    config: &crate::config::CharacterConfig,
+) -> Vec<Option<String>> {
+    let allow_early_bone_cb = ini_uses_early_bone_cb_components(ini, config);
+    let mut prefixes: Vec<Option<String>> = Vec::new();
+    for sec in &ini.sections {
+        if sec.component_id().is_none()
+            || !component_section_belongs_to_config_with_early(sec, config, allow_early_bone_cb)
+        {
+            continue;
+        }
+        let pref = sec.component_prefix().map(str::to_string);
+        let already = prefixes
+            .iter()
+            .any(|existing| match (existing.as_deref(), pref.as_deref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            });
+        if !already {
+            prefixes.push(pref);
+        }
+    }
+    prefixes
+}
+
+/// Collects `(all_component_ids, drawn_component_ids)` belonging to `config`, excluding
+/// component sections whose explicit `hash = ...` belongs to a different mesh object.
+pub fn collect_host_components_for_config(
+    ini: &IniCstDocument,
+    config: &crate::config::CharacterConfig,
+) -> (Vec<u32>, Vec<u32>) {
+    let allow_early_bone_cb = ini_uses_early_bone_cb_components(ini, config);
+    collect_host_components_with_filter(ini, |sec| {
+        component_section_belongs_to_config_with_early(sec, config, allow_early_bone_cb)
+    })
+}
+
+/// Returns true if a component section either matches `config.main_hashes`, omits `hash`,
+/// or `config.main_hashes` is empty.
+pub fn component_section_belongs_to_config(
+    sec: &crate::domain::cst::IniCstSection,
+    config: &crate::config::CharacterConfig,
+) -> bool {
+    component_section_belongs_to_config_with_early(sec, config, false)
+}
+
+/// Returns true if a component section belongs to `config`, also accepting WWMI ALPHA-1
+/// bone-data CB components (`f02baf77`) when `allow_early_bone_cb` is true.
+pub fn component_section_belongs_to_config_with_early(
+    sec: &crate::domain::cst::IniCstSection,
+    config: &crate::config::CharacterConfig,
+    allow_early_bone_cb: bool,
+) -> bool {
+    if config.main_hashes.is_empty() {
+        return true;
+    }
+    match sec.get_value_ref("hash") {
+        Some(h) => {
+            config.is_main_mesh_hash(h)
+                || (allow_early_bone_cb && h.trim().eq_ignore_ascii_case(WWMI_BONE_DATA_CB_HASH))
+        }
+        None => true,
+    }
+}
+
+fn collect_host_components_with_filter<F>(ini: &IniCstDocument, mut include: F) -> (Vec<u32>, Vec<u32>)
+where
+    F: FnMut(&crate::domain::cst::IniCstSection) -> bool,
+{
     let mut all = Vec::new();
     let mut drawn = Vec::new();
     for sec in &ini.sections {
         if let Some(cid) = sec.component_id() {
+            if !include(sec) {
+                continue;
+            }
             if !all.contains(&cid) {
                 all.push(cid);
             }
@@ -363,6 +578,10 @@ mod tests {
         assert_eq!(normalize_resource_ref("ref none"), None);
         assert_eq!(normalize_resource_ref("0"), None);
         assert_eq!(normalize_resource_ref("  "), None);
+        // Must handle multi-byte UTF-8 CJK / Korean names without panicking at byte index 4
+        assert_eq!(normalize_resource_ref("\"穗穗-夜魅\""), Some((false, "穗穗-夜魅")));
+        assert_eq!(normalize_resource_ref("ref 穗"), Some((true, "穗")));
+        assert_eq!(normalize_resource_ref("수수개조"), Some((false, "수수개조")));
     }
 
     #[test]

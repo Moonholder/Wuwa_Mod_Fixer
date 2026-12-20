@@ -546,3 +546,95 @@ this = ResourceTextureBodyLight
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_materialmap_skips_blank_black_dummy_lightmap_for_skin_zero_rule() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "test_mat_blank_dummy_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let textures_dir = temp_dir.join("Textures");
+    std::fs::create_dir_all(&textures_dir).unwrap();
+
+    // 4x4 flat black dummy Lightmap (R=G=B=0, A=255) like Rover-GhostRunner Body_LM.dds.
+    let blank_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255]));
+    blank_img.save(textures_dir.join("Body_LM.png")).unwrap();
+
+    let ini_path = temp_dir.join("mod.ini");
+    let ini_content = r#"[ResourceLightmap2]
+filename = Textures/Body_LM.png
+
+[FilterLightmap2]
+match_format = BC3_UNORM
+match_dhash = 58c8921b6ae795aa
+
+[TextureOverrideComponent2_LOD0]
+hash = 3b64306a
+match_first_index = 35355
+match_index_count = 55329
+ps-t[FilterLightmap2] = ref ResourceLightmap2
+"#;
+    std::fs::write(&ini_path, ini_content).unwrap();
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "5422dac8".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![2],
+                type_: "L".to_string(),
+                slot: Some(vec![1]),
+                ..Default::default()
+            }),
+            dh: vec![wuwa_mod_core::config::DHashEntry::parse("58c8921b6ae795aa:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "faf5e483".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![2],
+                type_: "M".to_string(),
+                slot: Some(vec![2]),
+                ..Default::default()
+            }),
+            dh: vec![wuwa_mod_core::config::DHashEntry::parse("5068120000005084:r8").unwrap()],
+            ..Default::default()
+        },
+    );
+
+    let config = CharacterConfig {
+        textures,
+        materialmap_adapt: Some(vec![MaterialmapAdaptRule {
+            material_hash: "faf5e483".to_string(),
+            component_id: 2,
+            source_lightmap_hash: None,
+            skin_value: Some(0),
+            clothing_value: Some(4),
+        }]),
+        ..Default::default()
+    };
+
+    let mut mod_ctx = ModContext::with_options(
+        &ini_path,
+        ini_content.to_string(),
+        HashSet::new(),
+        FixerOptions::default().with_dhash_convert(true),
+    );
+    let mut ctx = FixerContext::new(&mut mod_ctx, &config, "RoverMale");
+    let modified = MaterialmapFixer.run(&mut ctx).unwrap();
+    assert!(
+        !modified,
+        "blank dummy Lightmap must not synthesize an all-skin materialmap"
+    );
+    assert!(!ctx.ini().has_section("ResourceTexture_Replace_faf5e483"));
+    assert!(!ctx.ini().has_section("FilterTexture_Replace_faf5e483"));
+    assert!(!textures_dir.join("Body_LM_c2_r8.png").exists());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

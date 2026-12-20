@@ -31,11 +31,29 @@ pub(crate) fn is_handling_skip_line(line: &str) -> bool {
 pub struct ComponentSectionView<'a> {
     pub section: &'a mut IniCstSection,
     pub component_id: u32,
+    pub component_prefix: Option<String>,
 }
 
 impl<'a> ComponentSectionView<'a> {
     pub fn new(section: &'a mut IniCstSection, component_id: u32) -> Self {
-        Self { section, component_id }
+        let component_prefix = section.component_prefix().map(str::to_string);
+        Self {
+            section,
+            component_id,
+            component_prefix,
+        }
+    }
+
+    pub fn trigger_commandlist(&self) -> String {
+        IniCstSection::trigger_commandlist_name(self.component_prefix.as_deref())
+    }
+
+    pub fn cleanup_commandlist(&self) -> String {
+        IniCstSection::cleanup_commandlist_name(self.component_prefix.as_deref())
+    }
+
+    pub fn override_shared_commandlist(&self) -> String {
+        IniCstSection::override_shared_commandlist_name(self.component_prefix.as_deref())
     }
 
     pub fn match_first_index(&self) -> Option<String> {
@@ -174,12 +192,14 @@ impl<'a> ComponentSectionView<'a> {
 
     /// Ensures runtime object detection flag is declared in component section.
     pub fn ensure_object_detected_flag(&mut self) -> bool {
-        self.ensure_flag_assignment("$object_detected")
+        let var_name = IniCstSection::object_detected_var_name(self.component_prefix.as_deref());
+        self.ensure_flag_assignment(&var_name)
     }
 
     /// Ensures `$active = 1` flag is declared in component section.
     pub fn ensure_active_flag(&mut self) -> bool {
-        self.ensure_flag_assignment("$active")
+        let var_name = IniCstSection::active_var_name(self.component_prefix.as_deref());
+        self.ensure_flag_assignment(&var_name)
     }
 
     /// Ensures `<var_name> = 1` is declared in component section when missing.
@@ -309,11 +329,13 @@ impl<'a> ComponentSectionView<'a> {
         // Insert Pattern A and relocated bindings after shared-resource/trigger/RabbitFX setup
         // (strictly after `handling = skip` when present) and right before drawindexed so
         // SnapshotInitialTextures and RabbitFX\SetTextures observe unmutated ps-t slots.
-        if let Some(idx) = find_run("CommandListOverrideSharedResources") {
+        let override_shared = self.override_shared_commandlist();
+        let trigger_cmd = self.trigger_commandlist();
+        if let Some(idx) = find_run(&override_shared) {
             let indent = Self::line_indent(&self.section.lines[idx]);
             return (idx + 1, indent);
         }
-        if let Some(idx) = find_run("CommandListTriggerResourceOverrides") {
+        if let Some(idx) = find_run(&trigger_cmd) {
             let indent = Self::line_indent(&self.section.lines[idx]);
             return (idx + 1, indent);
         }
@@ -390,10 +412,21 @@ impl<'a> ComponentSectionView<'a> {
     fn is_direct_ps_slot_key(key: &str) -> bool {
         let low = key.trim().to_ascii_lowercase();
         low.strip_prefix("ps-t")
-            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            .is_some_and(|rest| rest.parse::<u32>().is_ok_and(|n| n <= 15))
     }
 
-    fn is_override_action_line(line: &str) -> bool {
+    fn is_trigger_or_override_run(val_trim: &str, prefix: Option<&str>) -> bool {
+        let vlow = val_trim.to_ascii_lowercase();
+        if let Some(p) = prefix {
+            let trig = IniCstSection::trigger_commandlist_name(Some(p)).to_ascii_lowercase();
+            let ovr = IniCstSection::override_shared_commandlist_name(Some(p)).to_ascii_lowercase();
+            vlow == trig || vlow == ovr
+        } else {
+            vlow == "commandlisttriggerresourceoverrides" || vlow == "commandlistoverridesharedresources"
+        }
+    }
+
+    fn is_override_action_line_for(line: &str, prefix: Option<&str>) -> bool {
         let (k, v, _) = parse_line_ref(line);
         k.is_some_and(|key| {
             let low = key.to_ascii_lowercase();
@@ -405,26 +438,27 @@ impl<'a> ComponentSectionView<'a> {
                         let vlow = val.trim().to_ascii_lowercase();
                         vlow == "commandlist\\rabbitfx\\settextures"
                             || vlow == "commandlist\\rabbitfx\\run"
-                            || vlow == "commandlisttriggerresourceoverrides"
-                            || vlow == "commandlistoverridesharedresources"
+                            || Self::is_trigger_or_override_run(&vlow, prefix)
                     }))
         })
     }
 
     /// Returns index of earliest statement that mutates textures or triggers texture overrides.
     pub fn first_override_action_index(&self) -> Option<usize> {
+        let pref = self.component_prefix.as_deref();
         self.section
             .lines
             .iter()
-            .position(|line| Self::is_override_action_line(line))
+            .position(|line| Self::is_override_action_line_for(line, pref))
     }
 
     fn first_blocking_override_action_index(&self) -> Option<usize> {
+        let pref = self.component_prefix.as_deref();
         if let Some(skip_idx) = self.find_handling_skip_index() {
             let has_pre_skip_blocking = self.section.lines[..skip_idx].iter().any(|line| {
                 !Self::is_direct_ps_slot_null_unbind(line)
                     && !Self::is_rabbitfx_line(line)
-                    && Self::is_override_action_line(line)
+                    && Self::is_override_action_line_for(line, pref)
             });
             if !has_pre_skip_blocking {
                 return self
@@ -433,7 +467,7 @@ impl<'a> ComponentSectionView<'a> {
                     .iter()
                     .enumerate()
                     .skip(skip_idx + 1)
-                    .find(|(_, line)| Self::is_override_action_line(line))
+                    .find(|(_, line)| Self::is_override_action_line_for(line, pref))
                     .map(|(idx, _)| idx);
             }
         }
@@ -485,6 +519,7 @@ impl<'a> ComponentSectionView<'a> {
         // RabbitFX private slots `ps-t50..65`), keeping `SnapshotInitialTextures` strictly
         // paired with `CommandListCleanupSharedResources`.
         if let Some(skip_idx) = self.find_handling_skip_index() {
+            let pref = self.component_prefix.as_deref();
             let has_pre_skip_override = self.section.lines[..skip_idx].iter().any(|line| {
                 if Self::is_direct_ps_slot_null_unbind(line) || Self::is_rabbitfx_line(line) {
                     return false;
@@ -494,12 +529,7 @@ impl<'a> ComponentSectionView<'a> {
                     let low = key.to_ascii_lowercase();
                     (low.starts_with("ps-t[") && low.ends_with(']'))
                         || Self::is_direct_ps_slot_key(&low)
-                        || (low == "run"
-                            && v.is_some_and(|val| {
-                                let vlow = val.trim().to_ascii_lowercase();
-                                vlow == "commandlisttriggerresourceoverrides"
-                                    || vlow == "commandlistoverridesharedresources"
-                            }))
+                        || (low == "run" && v.is_some_and(|val| Self::is_trigger_or_override_run(val.trim(), pref)))
                 })
             });
             if !has_pre_skip_override {
@@ -683,12 +713,14 @@ impl<'a> ComponentSectionView<'a> {
     /// exactly once, strictly before any texture mutation, and at a control-flow depth that
     /// dominates all `ps-t[Filter*]` bindings (and `CommandListCleanupSharedResources` if used).
     pub fn has_single_pre_mutation_trigger(&self, calls_cleanup: bool) -> bool {
+        let trigger_name = self.trigger_commandlist();
+        let cleanup_name = self.cleanup_commandlist();
         let mut trig_idx: Option<usize> = None;
         let mut trig_count = 0usize;
         for (idx, line) in self.section.lines.iter().enumerate() {
             let (k, v, _) = parse_line_ref(line);
             if matches!((k, v), (Some(key), Some(val))
-                if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case("CommandListTriggerResourceOverrides"))
+                if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(&trigger_name))
             {
                 trig_idx = Some(idx);
                 trig_count += 1;
@@ -728,7 +760,7 @@ impl<'a> ComponentSectionView<'a> {
             });
             let is_cleanup_call = calls_cleanup
                 && matches!((k, v), (Some(key), Some(val))
-                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case("CommandListCleanupSharedResources"));
+                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(&cleanup_name));
 
             if (is_filter_bind || is_cleanup_call) && !scope.dominates(trig_idx, idx) {
                 return false;
@@ -741,6 +773,7 @@ impl<'a> ComponentSectionView<'a> {
     /// (or `handling = skip` when Snapshot lives inside Trigger) when texture mutations precede it
     /// in the same control-flow block, so `CheckTextureOverride = ps-t*` still observes original game textures.
     pub fn ensure_trigger_before_texture_mutations(&mut self, protected_vars: &HashSet<String>) -> bool {
+        let trigger_name = self.trigger_commandlist();
         let find_run = |target: &str| -> Option<usize> {
             self.section.lines.iter().position(|line| {
                 let (k, v, _) = parse_line_ref(line);
@@ -758,7 +791,7 @@ impl<'a> ComponentSectionView<'a> {
         let Some(anchor_idx) = anchor_idx else {
             return false;
         };
-        let Some(trig_idx) = find_run("CommandListTriggerResourceOverrides") else {
+        let Some(trig_idx) = find_run(&trigger_name) else {
             return false;
         };
         if trig_idx <= anchor_idx + 1 {
@@ -784,10 +817,9 @@ impl<'a> ComponentSectionView<'a> {
 
         let indent = Self::line_indent(&self.section.lines[anchor_idx]);
         self.section.lines.remove(trig_idx);
-        self.section.lines.insert(
-            anchor_idx + 1,
-            format!("{}run = CommandListTriggerResourceOverrides", indent),
-        );
+        self.section
+            .lines
+            .insert(anchor_idx + 1, format!("{}run = {}", indent, trigger_name));
         true
     }
 }

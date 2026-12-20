@@ -10,6 +10,7 @@ pub mod rendering_3_3;
 pub mod resource_override;
 pub mod rule_replace;
 pub mod shapekey;
+pub mod skip_override;
 pub mod slot_fix;
 pub use slot_fix::SlotFixFixer;
 pub mod stride;

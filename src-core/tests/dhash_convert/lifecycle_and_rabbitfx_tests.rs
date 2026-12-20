@@ -1082,3 +1082,850 @@ filename = Textures/Cutout.dds
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn orphan_rabbitfx_set_textures_is_pruned_when_component_uses_dhash_filters() {
+    let dir = std::env::temp_dir().join("wmf_test_orphan_rabbitfx_set_textures");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_dx10_dds(&dir.join("Textures/Face.dds"), 99);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "0e13b9ce".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![2],
+                type_: "D".to_string(),
+                slot: Some(vec![1]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("33aaaaf0e0b2f080:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent2]
+hash = 46159a16
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandListOverrideSharedResources
+    if $key_2 == 1
+        ps-t1 = ref ResourceFace
+        run = Commandlist\\RabbitFX\\SetTextures
+    endif
+    drawindexed = 14256, 75027, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[ResourceFace]
+filename = Textures/Face.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(out.contains("ps-t[FilterFace] = ref ResourceFace"), "{out}");
+    assert!(!out.contains("Commandlist\\RabbitFX\\SetTextures"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(
+        report.is_clean(),
+        "unexpected invariant violations: {}",
+        report.format_summary()
+    );
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rabbitfx_mutually_exclusive_else_and_multi_submesh_ps_t_branches_convert_instead_of_dropping() {
+    let dir = std::env::temp_dir().join("wmf_test_rfx_mutually_exclusive_else_submesh");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, fmt) in [
+        ("3_0.dds", 98u32),
+        ("3_1.dds", 77u32),
+        ("3_2.dds", 61u32),
+        ("3_3.dds", 99u32),
+        ("3_0_1.dds", 98u32),
+        ("3_1_1.dds", 77u32),
+        ("3_1_2.dds", 77u32),
+        ("3_2_1.dds", 61u32),
+        ("3_3_1.dds", 99u32),
+    ] {
+        write_test_dx10_dds(&dir.join("Textures").join(name), fmt);
+    }
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "63e009b9".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "M".to_string(),
+                slot: Some(vec![0, 2, 5]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("221521d421a83a0c:r8").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "164df2d5".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "N".to_string(),
+                slot: Some(vec![0, 3, 8]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("8e959ad5456bdaae:7u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "bf997bb0".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "L".to_string(),
+                slot: Some(vec![1]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("2235378c2bac7532:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "0c9de429".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "L".to_string(),
+                slot: Some(vec![2, 7]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("2237378c2bbc7434:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "239cabd0".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3, 4, 9]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("9ad19ad232aaaab4:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "7a96109f".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3, 5],
+                slot: Some(vec![1, 6]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("75cbaa87575515cc:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t1
+CheckTextureOverride = ps-t6
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideTextureX]
+hash = 7a96109f
+match_priority = 1
+$check_val = 2
+
+[TextureOverrideComponent3]
+hash = 46159a16
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandListOverrideSharedResources
+
+    if $check_val < 0
+        Resource\\RabbitFX\\Diffuse = ref ResourceTexture3_3
+        Resource\\RabbitFX\\Lightmap = ref ResourceTexture3_1
+        Resource\\RabbitFX\\Normalmap = ref ResourceTexture3_0
+        Resource\\RabbitFX\\Materialmap = ref ResourceTexture3_2
+        run = Commandlist\\RabbitFX\\SetTextures
+    else
+        ps-t9 = ref ResourceTexture3_3
+    endif
+    drawindexed = 100, 0, 0
+
+    if $check_val < 0
+        Resource\\RabbitFX\\Diffuse = ref ResourceTexture3_3_1
+        Resource\\RabbitFX\\Lightmap = ref ResourceTexture3_1_1
+        Resource\\RabbitFX\\Normalmap = ref ResourceTexture3_0_1
+        Resource\\RabbitFX\\Materialmap = ref ResourceTexture3_2_1
+        run = Commandlist\\RabbitFX\\SetTextures
+    else
+        ps-t5 = ref ResourceTexture3_3_1
+        ps-t7 = ref ResourceTexture3_1_1
+        ps-t8 = ref ResourceTexture3_0_1
+        ps-t13 = ref ResourceTexture3_2_1
+        ps-t9 = ref ResourceTexture3_3_1
+    endif
+    drawindexed = 200, 100, 0
+
+    if $check_val < 0
+        Resource\\RabbitFX\\Diffuse = ref ResourceTexture3_3_1
+        Resource\\RabbitFX\\Lightmap = ref ResourceTexture3_1_2
+        Resource\\RabbitFX\\Normalmap = ref ResourceTexture3_0_1
+        Resource\\RabbitFX\\Materialmap = ref ResourceTexture3_2_1
+        run = Commandlist\\RabbitFX\\SetTextures
+    else
+        ps-t7 = ref ResourceTexture3_1_2
+    endif
+    drawindexed = 50, 300, 0
+
+    run = CommandListCleanupSharedResources
+endif
+
+[ResourceTexture3_0]
+filename = Textures/3_0.dds
+[ResourceTexture3_1]
+filename = Textures/3_1.dds
+[ResourceTexture3_2]
+filename = Textures/3_2.dds
+[ResourceTexture3_3]
+filename = Textures/3_3.dds
+[ResourceTexture3_0_1]
+filename = Textures/3_0_1.dds
+[ResourceTexture3_1_1]
+filename = Textures/3_1_1.dds
+[ResourceTexture3_1_2]
+filename = Textures/3_1_2.dds
+[ResourceTexture3_2_1]
+filename = Textures/3_2_1.dds
+[ResourceTexture3_3_1]
+filename = Textures/3_3_1.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(!out.contains("Commandlist\\RabbitFX\\SetTextures"), "{out}");
+    assert!(out.contains("CheckTextureOverride = ps-t1"), "{out}");
+    assert!(out.contains("CheckTextureOverride = ps-t6"), "{out}");
+
+    let c3_start = out.find("[TextureOverrideComponent3]").unwrap();
+    let res_start = out.find("[ResourceTexture3_0]").unwrap();
+    let c3 = &out[c3_start..res_start];
+    assert_eq!(c3.matches("else").count(), 3, "{c3}");
+
+    // All three `else` branches retain and convert their fallback `ps-t7`/`ps-t8`/`ps-t9` bindings.
+    assert!(!c3.contains("ps-t7 ="), "{c3}");
+    assert!(!c3.contains("ps-t8 ="), "{c3}");
+    assert!(!c3.contains("ps-t9 ="), "{c3}");
+    assert!(c3.contains("ps-t5 = ref ResourceTexture3_3_1"), "{c3}");
+    assert!(c3.contains("ps-t13 = ref ResourceTexture3_2_1"), "{c3}");
+    assert_eq!(
+        c3.matches("ps-t[Filter_C3_D_9ad19ad2] = ref ResourceTexture3_3\n")
+            .count(),
+        2,
+        "{c3}"
+    );
+    assert_eq!(
+        c3.matches("ps-t[Filter_C3_D_9ad19ad2] = ref ResourceTexture3_3_1")
+            .count(),
+        3,
+        "{c3}"
+    );
+    assert_eq!(
+        c3.matches("ps-t[Filter_C3_L_2237378c] = ref ResourceTexture3_1_1")
+            .count(),
+        2,
+        "{c3}"
+    );
+    assert_eq!(
+        c3.matches("ps-t[Filter_C3_N_8e959ad5] = ref ResourceTexture3_0_1")
+            .count(),
+        3,
+        "{c3}"
+    );
+    assert_eq!(
+        c3.matches("ps-t[Filter_C3_L_2237378c] = ref ResourceTexture3_1_2")
+            .count(),
+        2,
+        "{c3}"
+    );
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(
+        report.is_clean(),
+        "unexpected invariant violations: {}",
+        report.format_summary()
+    );
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rabbitfx_shadowmap_and_claimed_charged_state_both_convert_cleanly() {
+    let dir = std::env::temp_dir().join("wmf_test_rfx_shadowmap_charged");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_dx10_dds(&dir.join("Textures/Diff3.dds"), 99);
+    std::fs::write(dir.join("Textures/Mat3.jpg"), b"jpg").unwrap();
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "22932116".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("75794dab59eca8ab:7s").unwrap()],
+            derive: HashMap::from([("Charged".to_string(), vec!["86c4b5fd".to_string()])]),
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "86c4b5fd".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                slot: Some(vec![3]),
+                ..Default::default()
+            }),
+            replace: vec!["f857b2b4".to_string()],
+            dh: vec![DHashEntry::parse("75794dab79eca8ab:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "548c9e3d".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "M".to_string(),
+                slot: Some(vec![2]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("4080000000404040:r8").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[TextureOverrideComponent3]
+hash = 8d8097bc
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    Resource\\RabbitFX\\Diffuse = ref ResourceDiff3
+    Resource\\RabbitFX\\Shadowmap = ref ResourceMat3
+    run = Commandlist\\RabbitFX\\SetTextures
+    drawindexed = 100, 0, 0
+endif
+
+[ResourceDiff3]
+filename = Textures/Diff3.dds
+
+[ResourceMat3]
+filename = Textures/Mat3.jpg
+
+[TextureOverrideDiff3Charged]
+hash = f857b2b4
+if $object_detected
+    this = ResourceDiff3
+endif
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(out.contains("match_dhash = 75794dab59eca8ab"), "{out}");
+    assert!(out.contains("match_dhash = 75794dab79eca8ab"), "{out}");
+    assert!(out.contains("match_dhash = 4080000000404040"), "{out}");
+    assert!(!out.contains("Resource\\RabbitFX\\Shadowmap"), "{out}");
+    assert!(!out.contains("Commandlist\\RabbitFX\\SetTextures"), "{out}");
+    assert!(!out.contains("[TextureOverrideDiff3Charged]"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_component_section_headers_convert_independently_by_index() {
+    let dir = std::env::temp_dir().join("wmf_test_dup_component_sec_idx");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_dx10_dds(&dir.join("Textures/DiffA.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/DiffB.dds"), 99);
+
+    let cfg = CharacterConfig {
+        main_hashes: vec![wuwa_mod_core::config::Replacement {
+            old: vec!["8287b2f2".to_string()],
+            new: "8287b2f2".to_string(),
+        }],
+        textures: HashMap::from([(
+            "3da8e9c1".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![3],
+                    type_: "D".to_string(),
+                    slot: Some(vec![2]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("3b3c3c3c3c3c3c3c:7s").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t2
+CheckTextureOverride = vs-cb3
+
+[TextureOverrideComponent3]
+hash = 8287b2f2
+match_first_index = 0
+match_index_count = 300
+$object_detected = 1
+if $toggle == 0
+    ps-t2 = ref ResourceDiffA
+else
+    ps-t2 = ref ResourceDiffB
+endif
+drawindexed = 300, 0, 0
+
+[TextureOverrideComponent3]
+hash = 8287b2f2
+match_first_index = 300
+match_index_count = 600
+$object_detected = 1
+if $toggle == 0
+    ps-t2 = ref ResourceDiffB
+else
+    ps-t2 = ref ResourceDiffA
+endif
+drawindexed = 600, 300, 0
+
+[ResourceDiffA]
+filename = Textures/DiffA.dds
+
+[ResourceDiffB]
+filename = Textures/DiffB.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert_eq!(out.matches("[TextureOverrideComponent3]").count(), 2, "{out}");
+    assert_eq!(out.matches("if $toggle == 0").count(), 2, "{out}");
+    assert_eq!(out.matches("else").count(), 2, "{out}");
+    assert_eq!(
+        out.matches("ps-t[Filter_C3_D_3b3c3c3c] = ref ResourceDiffA").count(),
+        2,
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("ps-t[Filter_C3_D_3b3c3c3c] = ref ResourceDiffB").count(),
+        2,
+        "{out}"
+    );
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "unexpected violations: {}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rabbitfx_suffixed_lod0_components_convert_without_touching_unowned_lod1() {
+    let mut textures = HashMap::new();
+    textures.insert(
+        "e8349ade".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![0],
+                type_: "D".to_string(),
+                slot: Some(vec![1]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("288839655351e5e4:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "39067860".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![1],
+                type_: "L".to_string(),
+                slot: Some(vec![0]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("80404c0000000000:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        main_hashes: vec![wuwa_mod_core::config::Replacement {
+            old: vec!["3b64306a".to_string()],
+            new: "3b64306a".to_string(),
+        }],
+        textures,
+        ..Default::default()
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "rabbitfx_lod0_suffix_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/Hair_Diffuse.png"), 99);
+    write_test_dx10_dds(&dir.join("Textures/Face_LM.dds"), 77);
+
+    let ini = "\
+[TextureOverrideComponent0_LOD0]
+hash = 3b64306a
+match_first_index = 0
+match_index_count = 20601
+match_priority = -1
+$object_detected = 1
+    Resource\\RabbitFX\\Diffuse = ref ResourceDiffuse0
+    run = CommandList\\RabbitFX\\SetTextures
+
+[TextureOverrideComponent0_LOD1]
+hash = cc6a8cda
+match_first_index = 0
+match_index_count = 30189
+match_priority = -1
+$object_detected = 1
+    Resource\\RabbitFX\\Diffuse = ref ResourceDiffuse0
+    run = CommandList\\RabbitFX\\SetTextures
+
+[TextureOverrideComponent1_LOD0]
+hash = 3b64306a
+match_first_index = 20601
+match_index_count = 14754
+match_priority = -1
+    Resource\\RabbitFX\\Lightmap = ref ResourceLightmap1
+    run = CommandList\\RabbitFX\\SetTextures
+
+[ResourceDiffuse0]
+filename = Textures/Hair_Diffuse.png
+
+[ResourceLightmap1]
+filename = Textures/Face_LM.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(out.contains("match_dhash = 288839655351e5e4"), "{out}");
+    assert!(out.contains("match_dhash = 80404c0000000000"), "{out}");
+    assert!(out.contains("ps-t[FilterDiffuse0] = ref ResourceDiffuse0"), "{out}");
+    assert!(out.contains("ps-t[FilterLightmap1] = ref ResourceLightmap1"), "{out}");
+
+    let lod1_start = out.find("[TextureOverrideComponent0_LOD1]").unwrap();
+    let c1_start = out.find("[TextureOverrideComponent1_LOD0]").unwrap();
+    let lod1_body = &out[lod1_start..c1_start];
+    assert!(
+        lod1_body.contains("Resource\\RabbitFX\\Diffuse = ref ResourceDiffuse0"),
+        "{lod1_body}"
+    );
+    assert!(!lod1_body.contains("ps-t[Filter"), "{lod1_body}");
+    assert!(!lod1_body.contains("SnapshotInitialTextures"), "{lod1_body}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "unexpected violations: {}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn early_character_bone_cb_components_convert_to_dhash() {
+    use wuwa_mod_core::config::Replacement;
+
+    let dir = std::env::temp_dir().join("wmf_test_early_bone_cb_dhash");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_dx10_dds(&dir.join("Textures/Comp0_D.dds"), 99);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "f53d53ca".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![0],
+                type_: "D".to_string(),
+                slot: Some(vec![0]),
+                ..Default::default()
+            }),
+            replace: vec!["7404e947".to_string()],
+            dh: vec![DHashEntry::parse("2b0e82edd58d8e4e:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    let baizhi_cfg = CharacterConfig {
+        main_hashes: vec![
+            Replacement {
+                old: vec!["4a2b2eca".to_string()],
+                new: "3cb91e7f".to_string(),
+            },
+            Replacement {
+                old: vec!["d8d2286b".to_string()],
+                new: "d8d2286b".to_string(),
+            },
+        ],
+        textures,
+        ..Default::default()
+    };
+    let unrelated_cfg = CharacterConfig {
+        main_hashes: vec![
+            Replacement {
+                old: vec!["11111111".to_string()],
+                new: "22222222".to_string(),
+            },
+            Replacement {
+                old: vec!["33333333".to_string()],
+                new: "44444444".to_string(),
+            },
+        ],
+        ..Default::default()
+    };
+
+    let ini = "\
+[CommandListOverrideTextures]
+checktextureoverride = ps-t0
+checktextureoverride = ps-t1
+
+[TextureOverrideComponent0]
+hash = f02baf77
+match_first_index = 0
+match_index_count = 10371
+if $mod_enabled
+    handling = skip
+    run = CommandListOverrideTextures
+    drawindexed = 10371, 0, 0
+endif
+
+[TextureOverrideTexture0]
+hash = f53d53ca
+match_priority = 0
+this = ResourceTexture0
+
+[ResourceTexture0]
+filename = Textures/Comp0_D.dds
+
+[TextureOverrideVertexLimitRaiseShapeKeyOffsets]
+hash = d8d2286b
+match_priority = 0
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(!wuwa_mod_core::domain::asset_inventory::ini_uses_early_bone_cb_components(&doc, &unrelated_cfg));
+    assert!(wuwa_mod_core::domain::asset_inventory::ini_uses_early_bone_cb_components(&doc, &baizhi_cfg));
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &baizhi_cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+    assert!(out.contains("match_dhash = 2b0e82edd58d8e4e"), "{out}");
+    assert!(out.contains("ps-t[FilterTexture0] = ref ResourceTexture0"), "{out}");
+    assert!(out.contains("run = SnapshotInitialTextures"), "{out}");
+    assert!(out.contains("post run = RestoreInitialTextures"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "unexpected violations: {}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &baizhi_cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_package_dhash_lifecycle_skips_unowned_lod_components() {
+    use wuwa_mod_core::config::Replacement;
+    use wuwa_mod_core::domain::dhash_lifecycle::finalize_pipeline_dhash_lifecycle_with_context;
+
+    let cfg = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["3b64306a".to_string()],
+            new: "3b64306a".to_string(),
+        }],
+        ..Default::default()
+    };
+    let ini = "\
+[TextureOverrideComponent0_LOD0]
+hash = 3b64306a
+match_first_index = 0
+match_index_count = 100
+if $mod_enabled
+    ps-t[FilterDiffuse0] = ref ResourceDiffuse0
+    drawindexed = 100, 0, 0
+endif
+
+[TextureOverrideComponent0_LOD1]
+hash = cc6a8cda
+match_first_index = 0
+match_index_count = 50
+if $mod_enabled
+    drawindexed = 50, 0, 0
+endif
+
+[TextureOverrideComponent0_LOD2]
+hash = 2257688d
+match_first_index = 0
+match_index_count = 20
+if $mod_enabled
+    drawindexed = 20, 0, 0
+endif
+
+[FilterDiffuse0]
+match_format = BC7_UNORM_SRGB
+match_dhash = 1122334455667788
+
+[ResourceDiffuse0]
+filename = Textures/Diffuse0.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    let configs = vec![("RoverMale", &cfg)];
+    let dhash_indices = HashMap::new();
+    let modified = finalize_pipeline_dhash_lifecycle_with_context(
+        &mut doc,
+        &configs,
+        &dhash_indices,
+        &HashSet::new(),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(modified);
+    let out = doc.to_string();
+
+    let lod0_start = out.find("[TextureOverrideComponent0_LOD0]").unwrap();
+    let lod1_start = out.find("[TextureOverrideComponent0_LOD1]").unwrap();
+    let lod2_start = out.find("[TextureOverrideComponent0_LOD2]").unwrap();
+    let filter_start = out.find("\n[FilterDiffuse0]").unwrap();
+
+    let lod0 = &out[lod0_start..lod1_start];
+    let lod1 = &out[lod1_start..lod2_start];
+    let lod2 = &out[lod2_start..filter_start];
+
+    assert!(lod0.contains("run = SnapshotInitialTextures"), "{lod0}");
+    assert!(lod0.contains("post run = RestoreInitialTextures"), "{lod0}");
+    assert!(!lod1.contains("SnapshotInitialTextures"), "{lod1}");
+    assert!(!lod1.contains("RestoreInitialTextures"), "{lod1}");
+    assert!(!lod2.contains("SnapshotInitialTextures"), "{lod2}");
+    assert!(!lod2.contains("RestoreInitialTextures"), "{lod2}");
+}

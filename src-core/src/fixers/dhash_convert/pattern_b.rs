@@ -8,7 +8,13 @@ use crate::{
     infra::ini_syntax::parse_line_ref,
 };
 
-use super::analyze::ModAnalysis;
+use super::{
+    analyze::ModAnalysis,
+    native_format_guard::{
+        EnclosingGuardMap, GuardScope, NativeFormatGuardBlock, collect_enclosing_guards, collect_format_capture_vars,
+        collect_resource_filenames, find_native_format_guard_blocks, is_guard_scope_satisfiable,
+    },
+};
 
 pub(super) struct PatternBSectionPlan {
     pub(super) line_replacements: HashMap<usize, Vec<String>>,
@@ -36,6 +42,7 @@ pub(super) struct StagedPatternBEntry {
 pub(super) struct StagedPatternBLine {
     pub(super) line_idx: usize,
     pub(super) drop_prev_wmf: bool,
+    pub(super) guard_block_idx: Option<usize>,
     pub(super) indent: String,
     pub(super) res_name: String,
     pub(super) comment_suffix: String,
@@ -44,18 +51,22 @@ pub(super) struct StagedPatternBLine {
 }
 
 pub(super) struct StagedPatternBSection {
+    pub(super) sec_lines: Vec<String>,
     pub(super) lines: Vec<StagedPatternBLine>,
     pub(super) drop_lines: HashSet<usize>,
+    pub(super) guard_blocks: Vec<NativeFormatGuardBlock>,
 }
 
 pub(super) struct StagedPatternBPlan {
-    pub(super) by_section: HashMap<String, StagedPatternBSection>,
+    pub(super) by_section: HashMap<usize, StagedPatternBSection>,
     pub(super) owned_filters: HashSet<(u32, String, String)>,
     pub(super) owned_slots: HashSet<(u32, u32)>,
+    pub(super) null_unbind_slots: HashSet<(u32, u32)>,
+    pub(super) preserved_direct_slots: HashSet<(u32, u32)>,
     pub(super) propagations: Vec<PatternBSiblingPropagation>,
 }
 
-fn dxgi_compression_family(fmt: &str) -> Option<&'static str> {
+pub(super) fn dxgi_compression_family(fmt: &str) -> Option<&'static str> {
     let u = fmt.trim().to_ascii_uppercase();
     if u.starts_with("BC7") {
         Some("BC7")
@@ -237,8 +248,8 @@ pub(super) fn parse_convertible_slot_line(line: &str) -> Option<(u32, String, St
     let slot_num = slot_str.strip_prefix("ps-t")?.parse::<u32>().ok()?;
 
     let mut rhs = v.trim();
-    if rhs.len() >= 4 && rhs[..4].eq_ignore_ascii_case("ref ") {
-        rhs = rhs[4..].trim();
+    if let Some(rest) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(rhs, "ref ") {
+        rhs = rest.trim();
     }
     let clean_rhs = rhs.trim_matches('"');
     let first_tok = clean_rhs.split_whitespace().next().unwrap_or("");
@@ -253,6 +264,255 @@ pub(super) fn parse_convertible_slot_line(line: &str) -> Option<(u32, String, St
         .collect();
 
     Some((slot_num, indent, first_tok.to_string(), comment.map(|s| s.to_string())))
+}
+
+pub(super) fn is_incompatible_float_hint(fmt_hint: Option<&str>, entry_fmt_upper: &str) -> bool {
+    fmt_hint.is_some_and(|f| f.ends_with("_FLOAT")) && !entry_fmt_upper.ends_with("_FLOAT")
+}
+
+fn collect_valid_pattern_a_target_resources(
+    ini: &IniCstDocument,
+    index: &CharacterDHashIndex,
+    analysis: &ModAnalysis,
+) -> HashMap<String, HashSet<String>> {
+    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    for sec in ini.iter_texture_overrides() {
+        let Some(h) = sec.get_value_ref("hash") else {
+            continue;
+        };
+        let Some(target) = index.resolve_by_hash(h) else {
+            continue;
+        };
+        if target.is_shared || target.no_dhash {
+            continue;
+        }
+        let (_, resources, _, _, _) =
+            crate::domain::dhash_lifecycle::strip_this_and_presence_flags(&sec.to_control_flow());
+        if resources.is_empty()
+            || crate::domain::dhash_lifecycle::all_resources_missing(&resources, &analysis.resources.missing_resources)
+        {
+            continue;
+        }
+        let entry = map.entry(target.canonical_hash.clone()).or_default();
+        for res in resources {
+            entry.insert(res.to_ascii_lowercase());
+        }
+    }
+
+    // Also include already-converted `ps-t[Filter*] = ref <Res>` bindings so pass 2 stays idempotent
+    // after legacy Pattern A overrides have been removed.
+    let filter_specs: HashMap<String, (String, String)> = ini
+        .iter_filters()
+        .filter_map(|sec| {
+            let fmt = sec.get_value_ref("match_format")?.trim().to_ascii_uppercase();
+            let dh = sec.get_value_ref("match_dhash")?.trim().to_ascii_lowercase();
+            Some((sec.name.trim().to_ascii_lowercase(), (fmt, dh)))
+        })
+        .collect();
+    if !filter_specs.is_empty() {
+        for sec in &ini.sections {
+            if analysis.effective_component_id(sec).is_none() {
+                continue;
+            }
+            for line in &sec.lines {
+                let (Some(k), Some(v), _) = parse_line_ref(line) else {
+                    continue;
+                };
+                let key_low = k.trim().to_ascii_lowercase();
+                let Some(filter_name) = key_low.strip_prefix("ps-t[").and_then(|s| s.strip_suffix(']')) else {
+                    continue;
+                };
+                let Some((fmt_upper, dh_low)) = filter_specs.get(filter_name.trim()) else {
+                    continue;
+                };
+                let Some((_, raw_res)) = crate::domain::asset_inventory::normalize_resource_ref(v) else {
+                    continue;
+                };
+                let res_low = raw_res.to_ascii_lowercase();
+                if analysis.resources.missing_resources.contains(&res_low) {
+                    continue;
+                }
+                for canon_hash in analysis.texture_slots_by_hash.keys() {
+                    let Some(target) = index.resolve_by_hash(canon_hash) else {
+                        continue;
+                    };
+                    if target.is_shared || target.no_dhash {
+                        continue;
+                    }
+                    let matches_entry = |e: &DHashEntry| {
+                        expand_dxgi_format_code(&e.format)
+                            .trim()
+                            .eq_ignore_ascii_case(fmt_upper)
+                            && e.dhash.trim().eq_ignore_ascii_case(dh_low)
+                    };
+                    let matches = target.dh.iter().any(matches_entry)
+                        || target
+                            .state_variants
+                            .iter()
+                            .any(|(_, entries)| entries.iter().any(matches_entry));
+                    if matches {
+                        map.entry(target.canonical_hash.clone())
+                            .or_default()
+                            .insert(res_low.clone());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn is_secondary_slot_hijacked(
+    target: &ResolvedDHashTarget,
+    cid: u32,
+    slot_id: u32,
+    res_low: &str,
+    analysis: &ModAnalysis,
+    pattern_a_target_resources: &HashMap<String, HashSet<String>>,
+) -> bool {
+    let is_non_primary = analysis
+        .texture_slots_by_hash
+        .get(&target.canonical_hash)
+        .and_then(|m| m.get(&cid))
+        .is_some_and(|slots| slots.len() > 1 && Some(slot_id) != slots.iter().copied().min());
+    is_non_primary
+        && pattern_a_target_resources
+            .get(&target.canonical_hash)
+            .is_some_and(|res_set| !res_set.contains(res_low))
+}
+
+fn intersect_enclosing_slot_formats(enclosing_scopes: &[&GuardScope], slot_id: u32) -> Option<Vec<&'static str>> {
+    let mut result: Option<Vec<&'static str>> = None;
+    for scope in enclosing_scopes {
+        if let Some(fmts) = scope.guard.slot_formats.get(&slot_id) {
+            result = Some(match result {
+                None => fmts.clone(),
+                Some(prev) => prev.into_iter().filter(|f| fmts.contains(f)).collect(),
+            });
+        }
+    }
+    result
+}
+
+fn target_matches_allowed_formats(target: &ResolvedDHashTarget, allowed_fmts: &[&'static str]) -> bool {
+    let any_matches = |entries: &[DHashEntry]| {
+        entries.iter().any(|e| {
+            let entry_fmt = expand_dxgi_format_code(&e.format);
+            allowed_fmts.iter().any(|f| entry_fmt.eq_ignore_ascii_case(f))
+        })
+    };
+    any_matches(&target.dh) || target.state_variants.iter().any(|(_, list)| any_matches(list))
+}
+
+fn narrow_by_guard_formats<'a>(
+    raw_candidates: Vec<&'a ResolvedDHashTarget>,
+    enclosing_scopes: &[&GuardScope],
+    slot_id: u32,
+    cid: u32,
+    index: &'a CharacterDHashIndex,
+    fmt_hint: Option<&str>,
+    srgb_hint: Option<bool>,
+) -> Vec<&'a ResolvedDHashTarget> {
+    let Some(allowed_fmts) = intersect_enclosing_slot_formats(enclosing_scopes, slot_id) else {
+        return raw_candidates;
+    };
+    if allowed_fmts.is_empty() {
+        return Vec::new();
+    }
+    let filtered: Vec<&'a ResolvedDHashTarget> = raw_candidates
+        .into_iter()
+        .filter(|t| target_matches_allowed_formats(t, &allowed_fmts))
+        .collect();
+    if !filtered.is_empty() {
+        return filtered;
+    }
+
+    // Secondary-pass Diffuse binding on `ps-t0` (`if ps-t0->format == 99`) when primary C(cid) Diffuse is at slot 3.
+    let srgb_only = allowed_fmts.iter().all(|f| f.eq_ignore_ascii_case("BC7_UNORM_SRGB"));
+    let hint_srgb_ok = srgb_hint != Some(false) && fmt_hint.is_none_or(is_dxgi_srgb);
+    if slot_id == 0 && srgb_only && hint_srgb_ok {
+        return index
+            .resolve_by_component_type(cid, "D")
+            .into_iter()
+            .filter(|t| !t.is_shared && !t.no_dhash && target_matches_allowed_formats(t, &allowed_fmts))
+            .collect();
+    }
+
+    Vec::new()
+}
+
+pub(super) fn collapse_state_variant_candidates<'a>(
+    candidates: Vec<&'a ResolvedDHashTarget>,
+) -> Vec<&'a ResolvedDHashTarget> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let child_hashes: HashSet<&str> = candidates
+        .iter()
+        .flat_map(|t| t.state_variant_hashes.iter().map(String::as_str))
+        .collect();
+    if child_hashes.is_empty() {
+        return candidates;
+    }
+    let roots: Vec<&'a ResolvedDHashTarget> = candidates
+        .iter()
+        .copied()
+        .filter(|t| !child_hashes.contains(t.canonical_hash.as_str()))
+        .collect();
+    if roots.len() == 1 { roots } else { candidates }
+}
+
+struct SectionGuardContext {
+    enclosing_map: EnclosingGuardMap,
+    scope_satisfiable: Vec<bool>,
+}
+
+impl SectionGuardContext {
+    fn build(
+        lines: &[String],
+        cid: u32,
+        format_vars: &HashMap<String, u32>,
+        index: &CharacterDHashIndex,
+        res_filenames: &HashMap<String, String>,
+    ) -> Self {
+        let enclosing_map = collect_enclosing_guards(lines, format_vars);
+        let scope_satisfiable = enclosing_map
+            .scopes
+            .iter()
+            .map(|scope| is_guard_scope_satisfiable(scope, lines, cid, index, res_filenames))
+            .collect();
+        Self {
+            enclosing_map,
+            scope_satisfiable,
+        }
+    }
+
+    fn is_line_unsatisfiable(&self, line_idx: usize) -> bool {
+        self.enclosing_map
+            .line_scopes
+            .get(&line_idx)
+            .is_some_and(|ids| ids.iter().any(|&id| !self.scope_satisfiable[id]))
+    }
+
+    fn enclosing_scopes_for_line(&self, line_idx: usize) -> Vec<&GuardScope> {
+        self.enclosing_map
+            .line_scopes
+            .get(&line_idx)
+            .map(|ids| ids.iter().map(|&id| &self.enclosing_map.scopes[id]).collect())
+            .unwrap_or_default()
+    }
+}
+
+fn index_guard_blocks_by_line(blocks: &[NativeFormatGuardBlock]) -> HashMap<usize, usize> {
+    let mut map = HashMap::new();
+    for (block_idx, block) in blocks.iter().enumerate() {
+        for branch in &block.branches {
+            for li in branch.body_start..branch.body_end {
+                map.insert(li, block_idx);
+            }
+        }
+    }
+    map
 }
 
 pub(super) fn is_resource_compatible_with_r8(
@@ -280,17 +540,20 @@ pub(super) fn stage_pattern_b(
     index: &CharacterDHashIndex,
     analysis: &ModAnalysis,
     pending_slots: &HashSet<(String, String)>,
-    rabbitfx_owned_slots: &HashSet<(u32, u32)>,
-    rabbitfx_owned_slot_resources: &HashSet<(u32, u32, String)>,
+    rabbitfx_shadow: &super::rabbitfx::RabbitFxShadowIndex,
+    format_dispatch_claimed_lines: &HashMap<usize, HashSet<usize>>,
 ) -> StagedPatternBPlan {
-    let mut by_section: HashMap<String, StagedPatternBSection> = HashMap::new();
+    let mut by_section: HashMap<usize, StagedPatternBSection> = HashMap::new();
     let mut owned_filters: HashSet<(u32, String, String)> = HashSet::new();
     let mut owned_slots: HashSet<(u32, u32)> = HashSet::new();
+    let mut null_unbind_slots: HashSet<(u32, u32)> = HashSet::new();
+    let mut preserved_direct_slots: HashSet<(u32, u32)> = HashSet::new();
     let mut propagations: Vec<PatternBSiblingPropagation> = Vec::new();
     let claimed_override_dhashes: HashSet<String> = super::pattern_a::collect_override_owned_dhashes(ini, index)
         .into_values()
         .flatten()
         .collect();
+    let pattern_a_target_resources = collect_valid_pattern_a_target_resources(ini, index, analysis);
 
     // Pass 1: collect non-R8 semantic bindings per resource across all components (both raw `ps-tN`
     // and already-converted `ps-t[Filter*]`) so pass 2 remains strictly idempotent and a resource
@@ -302,16 +565,39 @@ pub(super) fn stage_pattern_b(
                 .map(|fmt| (sec.name.trim().to_ascii_lowercase(), fmt.trim().to_ascii_uppercase()))
         })
         .collect();
-    let mut res_binds_non_r8: HashSet<String> = HashSet::new();
-    for sec in &ini.sections {
-        let Some(cid) = sec.component_id() else {
+    let format_vars = collect_format_capture_vars(ini);
+    let res_filenames = collect_resource_filenames(ini);
+    let mut guard_blocks_by_sec: HashMap<usize, Vec<NativeFormatGuardBlock>> = HashMap::new();
+    let mut guard_ctx_by_sec: HashMap<usize, SectionGuardContext> = HashMap::new();
+    for (sec_idx, sec) in ini.sections.iter().enumerate() {
+        let Some(cid) = analysis.effective_component_id(sec) else {
             continue;
         };
-        if !analysis.active_components.contains(&cid) {
-            continue;
+        let blocks = find_native_format_guard_blocks(&sec.lines, &format_vars);
+        if !blocks.is_empty() {
+            guard_blocks_by_sec.insert(sec_idx, blocks);
         }
+        let ctx = SectionGuardContext::build(&sec.lines, cid, &format_vars, index, &res_filenames);
+        guard_ctx_by_sec.insert(sec_idx, ctx);
+    }
+
+    let mut res_binds_non_r8: HashSet<String> = HashSet::new();
+    let state_ctx = super::state_trigger::StateTriggerContext::analyze(ini, index, analysis);
+    for (sec_idx, sec) in ini.sections.iter().enumerate() {
+        let Some(cid) = analysis.effective_component_id(sec) else {
+            continue;
+        };
         let sec_name_low = sec.name.to_ascii_lowercase();
-        for line in &sec.lines {
+        let claimed_in_sec = format_dispatch_claimed_lines.get(&sec_idx);
+        let guard_ctx = guard_ctx_by_sec.get(&sec_idx);
+        let state_branches = state_ctx.resolve_binary_state_branches(&sec.lines);
+        for (idx, line) in sec.lines.iter().enumerate() {
+            if claimed_in_sec.is_some_and(|s| s.contains(&idx)) {
+                continue;
+            }
+            if guard_ctx.is_some_and(|ctx| ctx.is_line_unsatisfiable(idx)) {
+                continue;
+            }
             if let (Some(k), Some(v), _) = parse_line_ref(line) {
                 let key_low = k.trim().to_ascii_lowercase();
                 if let Some(filter_name) = key_low.strip_prefix("ps-t[").and_then(|s| s.strip_suffix(']')) {
@@ -320,11 +606,9 @@ pub(super) fn stage_pattern_b(
                         .is_some_and(|fmt| fmt != "R8_UNORM")
                     {
                         let clean = v.trim().trim_matches('"');
-                        let rhs = if clean.len() >= 4 && clean[..4].eq_ignore_ascii_case("ref ") {
-                            clean[4..].trim()
-                        } else {
-                            clean
-                        };
+                        let rhs = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(clean, "ref ")
+                            .map(str::trim)
+                            .unwrap_or(clean);
                         if let Some(tok) = rhs.split_whitespace().next() {
                             let res_low = tok.to_ascii_lowercase();
                             if res_low.starts_with("resource") {
@@ -347,13 +631,37 @@ pub(super) fn stage_pattern_b(
             if analysis.resources.missing_resources.contains(&res_low) {
                 continue;
             }
-            let raw_candidates = index.resolve_by_component_slot(cid, slot_id);
+            let enclosing_scopes = guard_ctx
+                .map(|ctx| ctx.enclosing_scopes_for_line(idx))
+                .unwrap_or_default();
             let fmt_hint = analysis.resources.format_hints.get(&res_low).copied();
             let srgb_hint = analysis.resources.srgb_hints.get(&res_low).copied();
-            let candidates = select_form_b_candidates(raw_candidates, fmt_hint, srgb_hint);
+            let raw_candidates = narrow_by_guard_formats(
+                index.resolve_by_component_slot(cid, slot_id),
+                &enclosing_scopes,
+                slot_id,
+                cid,
+                index,
+                fmt_hint,
+                srgb_hint,
+            );
+            let mut candidates: Vec<_> = collapse_state_variant_candidates(
+                select_form_b_candidates(raw_candidates, fmt_hint, srgb_hint)
+                    .into_iter()
+                    .filter(|t| {
+                        !is_secondary_slot_hijacked(t, cid, slot_id, &res_low, analysis, &pattern_a_target_resources)
+                    })
+                    .collect(),
+            );
+            if let Some(info) = state_ctx.branch_info_for_line(&state_branches, idx) {
+                candidates = state_ctx.narrow_candidates_for_branch(candidates, &info);
+            }
             for target in &candidates {
                 for entry in select_form_b_entry_matches(&target.dh, fmt_hint, srgb_hint) {
                     let fmt_upper = expand_dxgi_format_code(&entry.format).trim().to_ascii_uppercase();
+                    if is_incompatible_float_hint(fmt_hint, &fmt_upper) {
+                        continue;
+                    }
                     if fmt_upper != "R8_UNORM" {
                         res_binds_non_r8.insert(res_low.clone());
                     }
@@ -362,22 +670,32 @@ pub(super) fn stage_pattern_b(
         }
     }
 
-    for sec in &ini.sections {
-        let Some(cid) = sec.component_id() else {
+    for (sec_idx, sec) in ini.sections.iter().enumerate() {
+        let Some(cid) = analysis.effective_component_id(sec) else {
             continue;
         };
-        if !analysis.active_components.contains(&cid) {
-            continue;
-        }
         let sec_name_low = sec.name.to_ascii_lowercase();
+        let claimed_in_sec = format_dispatch_claimed_lines.get(&sec_idx);
         let scope = ScopeTree::parse(&sec.lines);
+        let guard_blocks = guard_blocks_by_sec.remove(&sec_idx).unwrap_or_default();
+        let line_to_block = index_guard_blocks_by_line(&guard_blocks);
+        let guard_ctx = guard_ctx_by_sec.get(&sec_idx);
+        let state_branches = state_ctx.resolve_binary_state_branches(&sec.lines);
+        let is_direct_component = sec.component_id().is_some();
         let mut staged_lines: Vec<StagedPatternBLine> = Vec::new();
         let mut drop_lines: HashSet<usize> = HashSet::new();
 
         for (idx, line) in sec.lines.iter().enumerate() {
+            if claimed_in_sec.is_some_and(|s| s.contains(&idx)) {
+                continue;
+            }
+            if guard_ctx.is_some_and(|ctx| ctx.is_line_unsatisfiable(idx)) {
+                continue;
+            }
             if let Some(null_slot) = parse_direct_ps_slot_unbind(line) {
                 if scope.is_unconditional_at(idx) {
                     owned_slots.insert((cid, null_slot));
+                    null_unbind_slots.insert((cid, null_slot));
                 }
                 continue;
             }
@@ -392,11 +710,12 @@ pub(super) fn stage_pattern_b(
             }
             let res_low = res_name.to_ascii_lowercase();
             let is_unconditional = scope.is_unconditional_at(idx);
-            if rabbitfx_owned_slots.contains(&(cid, slot_id)) {
-                // RabbitFX TSR has higher runtime precedence; drop shadowed ps-tN bindings
-                // referencing a resource already converted via RabbitFX TSR in this component.
-                // Any control-flow shells emptied by these drops are pruned during apply.
-                if rabbitfx_owned_slot_resources.contains(&(cid, slot_id, res_low)) {
+            if rabbitfx_shadow.shadows_slot(sec_idx, &sec.lines, &scope, idx, slot_id) {
+                // RabbitFX TSR shadows non-exclusive ps-tN bindings in the same draw segment;
+                // drop duplicates referencing the same resource while leaving mutually exclusive
+                // sibling branches (e.g. state-specific `else` fallbacks) and later draw segments
+                // free to convert via Pattern B.
+                if rabbitfx_shadow.shadows_slot_resource(sec_idx, &sec.lines, &scope, idx, slot_id, &res_low) {
                     drop_lines.insert(idx);
                     if idx > 0
                         && sec.lines[idx - 1]
@@ -412,6 +731,7 @@ pub(super) fn stage_pattern_b(
             if analysis.resources.missing_resources.contains(&res_low) {
                 // Preserve direct `ps-tN = ref <Missing>` so XXMI still unbinds the slot cleanly as `null`
                 // instead of converting to `ps-t[Filter*] = ref <Missing>` which fails to clear the slot.
+                preserved_direct_slots.insert((cid, slot_id));
                 log::warn!(
                     "Skipping dhash conversion for `{}` in `[{}]`: referenced resource file is missing or unbacked ({})",
                     line.trim(),
@@ -421,14 +741,98 @@ pub(super) fn stage_pattern_b(
                 continue;
             }
 
-            let raw_candidates = index.resolve_by_component_slot(cid, slot_id);
+            let guard_block_idx = line_to_block.get(&idx).copied();
+            let enclosing_scopes = guard_ctx
+                .map(|ctx| ctx.enclosing_scopes_for_line(idx))
+                .unwrap_or_default();
+            let allowed_slot_formats = intersect_enclosing_slot_formats(&enclosing_scopes, slot_id);
             let fmt_hint = analysis.resources.format_hints.get(&res_low).copied();
             let srgb_hint = analysis.resources.srgb_hints.get(&res_low).copied();
-            let candidates = select_form_b_candidates(raw_candidates, fmt_hint, srgb_hint);
+            let branch_info = state_ctx.branch_info_for_line(&state_branches, idx);
+            let resolve_for_slot = |query_slot: u32| {
+                let raw = narrow_by_guard_formats(
+                    index.resolve_by_component_slot(cid, query_slot),
+                    &enclosing_scopes,
+                    query_slot,
+                    cid,
+                    index,
+                    fmt_hint,
+                    srgb_hint,
+                );
+                let mut cands: Vec<_> = collapse_state_variant_candidates(
+                    select_form_b_candidates(raw, fmt_hint, srgb_hint)
+                        .into_iter()
+                        .filter(|t| {
+                            !is_secondary_slot_hijacked(
+                                t,
+                                cid,
+                                query_slot,
+                                &res_low,
+                                analysis,
+                                &pattern_a_target_resources,
+                            )
+                        })
+                        .collect(),
+                );
+                if let Some(ref info) = branch_info {
+                    cands = state_ctx.narrow_candidates_for_branch(cands, info);
+                }
+                cands
+            };
+            let has_compatible_entry = |cands: &[&crate::config::ResolvedDHashTarget]| {
+                cands.iter().any(|target| {
+                    select_form_b_entry_matches(&target.dh, fmt_hint, srgb_hint).iter().any(|entry| {
+                        let fmt_upper = expand_dxgi_format_code(&entry.format).trim().to_ascii_uppercase();
+                        if let Some(ref allowed) = allowed_slot_formats {
+                            if !allowed.iter().any(|a| fmt_upper.eq_ignore_ascii_case(a)) {
+                                return false;
+                            }
+                        }
+                        if is_incompatible_float_hint(fmt_hint, &fmt_upper) {
+                            return false;
+                        }
+                        fmt_upper != "R8_UNORM" || is_resource_compatible_with_r8(&res_low, analysis, &res_binds_non_r8)
+                    })
+                })
+            };
+
+            let mut effective_slot_id = slot_id;
+            let mut candidates = resolve_for_slot(slot_id);
+            let mut shared_across_branches = branch_info.as_ref().is_some_and(|info| {
+                super::state_trigger::sibling_branch_has_resource(&sec.lines, info.sibling_range, &res_low)
+            });
+            // Recover from single-branch slot swaps (e.g. Lightmap placed on the Materialmap slot
+            // in the opposite state branch) when the sibling branch binds the exact same resource
+            // on a format-compatible slot.
+            if !has_compatible_entry(&candidates) {
+                if let Some(ref info) = branch_info {
+                    for sib_slot in
+                        super::state_trigger::find_sibling_resource_slots(&sec.lines, info.sibling_range, &res_low)
+                    {
+                        if sib_slot == slot_id {
+                            continue;
+                        }
+                        // Do not remap onto `sib_slot` if the current branch keeps a raw `ps-t<sib_slot>`
+                        // binding (e.g. a missing resource) that would immediately clobber the converted filter.
+                        if super::state_trigger::range_has_direct_ps_slot_binding(&sec.lines, info.own_range, sib_slot)
+                        {
+                            continue;
+                        }
+                        let sib_cands = resolve_for_slot(sib_slot);
+                        if has_compatible_entry(&sib_cands) {
+                            effective_slot_id = sib_slot;
+                            candidates = sib_cands;
+                            shared_across_branches = true;
+                            break;
+                        }
+                    }
+                }
+            }
 
             // Deterministic boundary: inside custom conditional branches, multi-candidate `(cid, slot)`
             // bindings cannot be disambiguated without guessing branch-to-form semantics, so stay native.
-            if candidates.is_empty() || (!is_unconditional && candidates.len() > 1) {
+            if candidates.is_empty() || (!is_unconditional && !shared_across_branches && candidates.len() > 1) {
+                preserved_direct_slots.insert((cid, effective_slot_id));
                 continue;
             }
 
@@ -471,10 +875,18 @@ pub(super) fn stage_pattern_b(
                 }
 
                 for (adjusted_entry, _is_base) in target_entries {
-                    had_any_entry = true;
                     let fmt_upper = expand_dxgi_format_code(&adjusted_entry.format)
                         .trim()
                         .to_ascii_uppercase();
+                    if let Some(ref allowed) = allowed_slot_formats {
+                        if !allowed.iter().any(|a| fmt_upper.eq_ignore_ascii_case(a)) {
+                            continue;
+                        }
+                    }
+                    if is_incompatible_float_hint(fmt_hint, &fmt_upper) {
+                        continue;
+                    }
+                    had_any_entry = true;
                     if fmt_upper == "R8_UNORM" && !is_resource_compatible_with_r8(&res_low, analysis, &res_binds_non_r8)
                     {
                         continue;
@@ -485,7 +897,8 @@ pub(super) fn stage_pattern_b(
                     }
                     let semantic_name = FilterRegistry::semantic_target_name(target, &dh_low);
                     owned_filters.insert((cid, fmt_upper.clone(), dh_low.clone()));
-                    if is_unconditional
+                    if is_direct_component
+                        && is_unconditional
                         && candidates.len() == 1
                         && !target.is_shared
                         && !target.no_dhash
@@ -512,6 +925,7 @@ pub(super) fn stage_pattern_b(
             }
 
             if staged_entries.is_empty() {
+                preserved_direct_slots.insert((cid, effective_slot_id));
                 if had_any_entry {
                     log::warn!(
                         "Skipping dhash conversion for `{}` in `[{}]`: resource `{}` is incompatible with candidate slot format",
@@ -524,7 +938,7 @@ pub(super) fn stage_pattern_b(
                 // Claim Pattern A precedence only when Pattern B actually converts this slot line,
                 // so skipped conditional multi-candidate `ps-tN` slots fall back to Pattern A instead
                 // of suppressing both Pattern B and Pattern A.
-                owned_slots.insert((cid, slot_id));
+                owned_slots.insert((cid, effective_slot_id));
                 let drop_prev_wmf = idx > 0
                     && sec.lines[idx - 1]
                         .trim_start()
@@ -533,6 +947,7 @@ pub(super) fn stage_pattern_b(
                 staged_lines.push(StagedPatternBLine {
                     line_idx: idx,
                     drop_prev_wmf,
+                    guard_block_idx,
                     indent,
                     res_name,
                     comment_suffix,
@@ -544,10 +959,12 @@ pub(super) fn stage_pattern_b(
 
         if !staged_lines.is_empty() || !drop_lines.is_empty() {
             by_section.insert(
-                sec_name_low,
+                sec_idx,
                 StagedPatternBSection {
+                    sec_lines: sec.lines.clone(),
                     lines: staged_lines,
                     drop_lines,
+                    guard_blocks,
                 },
             );
         }
@@ -557,24 +974,133 @@ pub(super) fn stage_pattern_b(
         by_section,
         owned_filters,
         owned_slots,
+        null_unbind_slots,
+        preserved_direct_slots,
         propagations,
     }
 }
 
-pub(super) fn materialize_pattern_b(
-    staged: HashMap<String, StagedPatternBSection>,
+pub(super) fn has_draw_boundary_between(lines: &[String], a: usize, b: usize) -> bool {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    if hi <= lo + 1 {
+        return false;
+    }
+    lines[(lo + 1)..hi].iter().any(|l| {
+        let trimmed = l.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            return false;
+        }
+        let (Some(k), v, _) = parse_line_ref(l) else {
+            return false;
+        };
+        let key_low = k.trim().to_ascii_lowercase();
+        matches!(
+            key_low.as_str(),
+            "drawindexed" | "draw" | "drawauto" | "drawindexedinstanced"
+        ) || (key_low == "run"
+            && v.is_some_and(|val| {
+                let vl = val.trim().to_ascii_lowercase();
+                vl.starts_with("customshader")
+            }))
+    })
+}
+
+pub(super) fn collect_existing_filter_bindings(lines: &[String]) -> HashMap<String, Vec<(usize, String)>> {
+    let mut map: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let (Some(k), Some(v), _) = parse_line_ref(line) else {
+            continue;
+        };
+        let key_low = k.trim().to_ascii_lowercase();
+        let Some(fname) = key_low.strip_prefix("ps-t[").and_then(|s| s.strip_suffix(']')) else {
+            continue;
+        };
+        let fname_low = fname.trim().to_string();
+        if fname_low.is_empty() {
+            continue;
+        }
+        let res_low = crate::domain::asset_inventory::normalize_resource_ref(v)
+            .map(|(_, r)| r.replace('/', "\\").to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                let trimmed = v.trim();
+                if trimmed.eq_ignore_ascii_case("null") {
+                    "null".to_string()
+                } else {
+                    String::new()
+                }
+            });
+        if !res_low.is_empty() {
+            map.entry(fname_low).or_default().push((idx, res_low));
+        }
+    }
+    map
+}
+
+pub(super) fn has_same_branch_emitted_filter(
+    emitted: &HashMap<String, Vec<(usize, String)>>,
+    lines: &[String],
+    scope: &ScopeTree,
+    filter_name_low: &str,
+    line_idx: usize,
+    _res_low: &str,
+) -> bool {
+    let Some(prevs) = emitted.get(filter_name_low) else {
+        return false;
+    };
+    prevs
+        .iter()
+        .any(|(prev_idx, _)| scope.same_branch(*prev_idx, line_idx) && !has_draw_boundary_between(lines, *prev_idx, line_idx))
+}
+
+fn render_filter_assignment_lines_dedup(
+    line: &StagedPatternBLine,
+    indent: &str,
     filter_reg: &mut FilterRegistry,
-) -> HashMap<String, PatternBSectionPlan> {
+    emitted_pairs: &mut HashSet<(String, String)>,
+) -> Vec<String> {
+    let res_low = line.res_name.to_ascii_lowercase();
+    let mut rendered = Vec::new();
+    for item in &line.entries {
+        let filter_name = filter_reg.ensure_filter_with_hint(
+            &item.entry,
+            line.anchor_section.as_deref(),
+            Some(&line.res_name),
+            Some(&item.semantic_name),
+        );
+        if emitted_pairs.insert((filter_name.to_ascii_lowercase(), res_low.clone())) {
+            rendered.push(format!(
+                "{}ps-t[{}] = ref {}{}",
+                indent, filter_name, line.res_name, line.comment_suffix
+            ));
+        }
+    }
+    rendered
+}
+
+pub(super) fn materialize_pattern_b(
+    staged: HashMap<usize, StagedPatternBSection>,
+    filter_reg: &mut FilterRegistry,
+) -> HashMap<usize, PatternBSectionPlan> {
     let mut section_plans = HashMap::new();
-    for (sec_name_low, section_stage) in staged {
+    for (sec_idx, section_stage) in staged {
+        let sec_lines = section_stage.sec_lines;
+        let scope = ScopeTree::parse(&sec_lines);
+        let mut emitted_in_section = collect_existing_filter_bindings(&sec_lines);
         let mut line_replacements = HashMap::new();
         let mut drop_lines = section_stage.drop_lines;
+        let mut by_block: std::collections::BTreeMap<usize, Vec<StagedPatternBLine>> =
+            std::collections::BTreeMap::new();
 
         for line in section_stage.lines {
+            if let Some(block_idx) = line.guard_block_idx {
+                by_block.entry(block_idx).or_default().push(line);
+                continue;
+            }
             if line.drop_prev_wmf {
                 drop_lines.insert(line.line_idx - 1);
             }
-            let mut emitted_filters = HashSet::new();
+            let res_low = line.res_name.to_ascii_lowercase();
+            let mut emitted_pairs = HashSet::new();
             let mut replacement_lines = Vec::new();
             for item in &line.entries {
                 let filter_name = filter_reg.ensure_filter_with_hint(
@@ -583,21 +1109,92 @@ pub(super) fn materialize_pattern_b(
                     Some(&line.res_name),
                     Some(&item.semantic_name),
                 );
-                if emitted_filters.insert(filter_name.to_ascii_lowercase()) {
-                    replacement_lines.push(format!(
-                        "{}ps-t[{}] = ref {}{}",
-                        line.indent, filter_name, line.res_name, line.comment_suffix
-                    ));
+                let fname_low = filter_name.to_ascii_lowercase();
+                if !emitted_pairs.insert((fname_low.clone(), res_low.clone())) {
+                    continue;
                 }
+                if has_same_branch_emitted_filter(
+                    &emitted_in_section,
+                    &sec_lines,
+                    &scope,
+                    &fname_low,
+                    line.line_idx,
+                    &res_low,
+                ) {
+                    continue;
+                }
+                emitted_in_section
+                    .entry(fname_low)
+                    .or_default()
+                    .push((line.line_idx, res_low.clone()));
+                replacement_lines.push(format!(
+                    "{}ps-t[{}] = ref {}{}",
+                    line.indent, filter_name, line.res_name, line.comment_suffix
+                ));
             }
             if !replacement_lines.is_empty() {
                 line_replacements.insert(line.line_idx, replacement_lines);
+            } else {
+                drop_lines.insert(line.line_idx);
+            }
+        }
+
+        for (block_idx, block_lines) in by_block {
+            let block = &section_stage.guard_blocks[block_idx];
+            let converted_indices: HashSet<usize> = block_lines.iter().map(|l| l.line_idx).collect();
+            let has_surviving_lines = block
+                .branches
+                .iter()
+                .flat_map(|b| b.active_body_lines.iter())
+                .any(|li| !converted_indices.contains(li) && !drop_lines.contains(li));
+
+            let mut block_emitted = HashSet::new();
+            if !has_surviving_lines {
+                drop_lines.insert(block.start_idx);
+                for branch in &block.branches {
+                    drop_lines.insert(branch.header_idx);
+                }
+                drop_lines.insert(block.endif_idx);
+                for line in block_lines {
+                    if line.drop_prev_wmf {
+                        drop_lines.insert(line.line_idx - 1);
+                    }
+                    let replacement_lines =
+                        render_filter_assignment_lines_dedup(&line, &block.indent, filter_reg, &mut block_emitted);
+                    if !replacement_lines.is_empty() {
+                        line_replacements.insert(line.line_idx, replacement_lines);
+                    } else {
+                        drop_lines.insert(line.line_idx);
+                    }
+                }
+            } else {
+                // Hoist converted filters after `endif` so any surviving slot-format guard lines
+                // still observe the unmodified game texture formats before custom overrides bind.
+                let mut hoisted_lines = Vec::new();
+                for line in block_lines {
+                    drop_lines.insert(line.line_idx);
+                    if line.drop_prev_wmf {
+                        drop_lines.insert(line.line_idx - 1);
+                    }
+                    hoisted_lines.extend(render_filter_assignment_lines_dedup(
+                        &line,
+                        &block.indent,
+                        filter_reg,
+                        &mut block_emitted,
+                    ));
+                }
+                if !hoisted_lines.is_empty() {
+                    let mut repl = Vec::with_capacity(1 + hoisted_lines.len());
+                    repl.push(block.endif_line.clone());
+                    repl.extend(hoisted_lines);
+                    line_replacements.insert(block.endif_idx, repl);
+                }
             }
         }
 
         if !line_replacements.is_empty() || !drop_lines.is_empty() {
             section_plans.insert(
-                sec_name_low,
+                sec_idx,
                 PatternBSectionPlan {
                     line_replacements,
                     drop_lines,

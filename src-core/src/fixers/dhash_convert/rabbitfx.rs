@@ -6,6 +6,7 @@ use crate::{
         control_flow::{ConditionBranch, ControlFlowBlock, Statement},
         cst::IniCstDocument,
         filter_registry::FilterRegistry,
+        scope_tree::ScopeTree,
     },
     infra::ini_syntax::parse_line_ref,
 };
@@ -35,12 +36,95 @@ pub(super) struct StagedRabbitFxSection {
     pub(super) source_lines: Option<(usize, Vec<String>)>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct RabbitFxSlotBinding {
+    pub(super) line_idx: usize,
+    pub(super) slot_id: u32,
+    pub(super) res_low: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct RabbitFxShadowIndex {
+    by_section: HashMap<usize, Vec<RabbitFxSlotBinding>>,
+}
+
+fn is_active_draw_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(';') {
+        return false;
+    }
+    let (Some(k), _, _) = parse_line_ref(line) else {
+        return false;
+    };
+    matches!(
+        k.trim().to_ascii_lowercase().as_str(),
+        "drawindexed" | "draw" | "drawauto" | "drawindexedinstanced"
+    )
+}
+
+fn has_draw_boundary_between(lines: &[String], a: usize, b: usize) -> bool {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    if hi <= lo + 1 {
+        return false;
+    }
+    lines[(lo + 1)..hi].iter().any(|l| is_active_draw_line(l))
+}
+
+impl RabbitFxShadowIndex {
+    pub(super) fn record(&mut self, sec_idx: usize, line_idx: usize, slot_id: u32, res_low: String) {
+        self.by_section.entry(sec_idx).or_default().push(RabbitFxSlotBinding {
+            line_idx,
+            slot_id,
+            res_low,
+        });
+    }
+
+    pub(super) fn shadows_slot(
+        &self,
+        sec_idx: usize,
+        lines: &[String],
+        scope: &ScopeTree,
+        line_idx: usize,
+        slot_id: u32,
+    ) -> bool {
+        let Some(bindings) = self.by_section.get(&sec_idx) else {
+            return false;
+        };
+        bindings.iter().any(|b| {
+            b.slot_id == slot_id
+                && !has_draw_boundary_between(lines, b.line_idx, line_idx)
+                && !scope.mutually_exclusive(b.line_idx, line_idx)
+        })
+    }
+
+    pub(super) fn shadows_slot_resource(
+        &self,
+        sec_idx: usize,
+        lines: &[String],
+        scope: &ScopeTree,
+        line_idx: usize,
+        slot_id: u32,
+        res_low: &str,
+    ) -> bool {
+        let Some(bindings) = self.by_section.get(&sec_idx) else {
+            return false;
+        };
+        bindings.iter().any(|b| {
+            b.slot_id == slot_id
+                && b.res_low == res_low
+                && !has_draw_boundary_between(lines, b.line_idx, line_idx)
+                && !scope.mutually_exclusive(b.line_idx, line_idx)
+        })
+    }
+}
+
 pub(super) struct StagedRabbitFxPlan {
-    pub(super) by_section: HashMap<String, StagedRabbitFxSection>,
-    pub(super) drop_set_textures_lines: HashMap<String, HashSet<usize>>,
+    pub(super) by_section: HashMap<usize, StagedRabbitFxSection>,
+    pub(super) drop_set_textures_lines: HashMap<usize, HashSet<usize>>,
+    pub(super) orphan_set_textures: HashMap<usize, (u32, Vec<usize>)>,
     pub(super) owned_filters: HashSet<(u32, String, String)>,
     pub(super) owned_slots: HashSet<(u32, u32)>,
-    pub(super) owned_slot_resources: HashSet<(u32, u32, String)>,
+    pub(super) shadow_index: RabbitFxShadowIndex,
 }
 
 pub(super) struct RabbitFxSectionPlan {
@@ -84,7 +168,7 @@ fn parse_rabbitfx_tsr_line(line: &str) -> ParsedRabbitFxLine {
         "diffuse" => "D",
         "lightmap" => "L",
         "normalmap" => "N",
-        "materialmap" => "M",
+        "materialmap" | "shadowmap" => "M",
         // GlowMap / FXMap drive CommandList\RabbitFX\Run, not SetTextures TSR slots.
         "glowmap" | "fxmap" => return ParsedRabbitFxLine::Ignore,
         // Cutoutmap / Specialmap / unknown TSR channels must keep SetTextures active.
@@ -92,8 +176,8 @@ fn parse_rabbitfx_tsr_line(line: &str) -> ParsedRabbitFxLine {
     };
 
     let mut rhs = v.trim();
-    if rhs.len() >= 4 && rhs[..4].eq_ignore_ascii_case("ref ") {
-        rhs = rhs[4..].trim();
+    if let Some(rest) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(rhs, "ref ") {
+        rhs = rest.trim();
     }
     let clean_rhs = rhs.trim_matches('"');
     let first_tok = clean_rhs.split_whitespace().next().unwrap_or("");
@@ -322,23 +406,33 @@ pub(super) fn stage_rabbitfx(
     index: &CharacterDHashIndex,
     analysis: &ModAnalysis,
 ) -> StagedRabbitFxPlan {
-    let mut by_section: HashMap<String, StagedRabbitFxSection> = HashMap::new();
-    let mut drop_set_textures_lines: HashMap<String, HashSet<usize>> = HashMap::new();
+    let mut by_section: HashMap<usize, StagedRabbitFxSection> = HashMap::new();
+    let mut drop_set_textures_lines: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut orphan_set_textures: HashMap<usize, (u32, Vec<usize>)> = HashMap::new();
     let mut owned_filters: HashSet<(u32, String, String)> = HashSet::new();
     let mut owned_slots: HashSet<(u32, u32)> = HashSet::new();
-    let mut owned_slot_resources: HashSet<(u32, u32, String)> = HashSet::new();
+    let mut shadow_index = RabbitFxShadowIndex::default();
     let claimed_override_dhashes: HashSet<String> = super::pattern_a::collect_override_owned_dhashes(ini, index)
         .into_values()
         .flatten()
         .collect();
 
-    for sec in &ini.sections {
-        let Some(cid) = sec.component_id() else {
+    // Non-component helper CommandLists can assign TSR channels before calling SetTextures.
+    let has_external_rabbitfx_setter = ini.sections.iter().filter(|s| s.component_id().is_none()).any(|s| {
+        s.lines.iter().any(|l| {
+            let (Some(k), _, _) = parse_line_ref(l) else {
+                return false;
+            };
+            let kl = k.trim().to_ascii_lowercase();
+            kl.strip_prefix("resource\\rabbitfx\\")
+                .is_some_and(|suffix| suffix != "glowmap" && suffix != "fxmap")
+        })
+    });
+
+    for (sec_idx, sec) in ini.sections.iter().enumerate() {
+        let Some(cid) = analysis.active_component_id(sec) else {
             continue;
         };
-        if !analysis.active_components.contains(&cid) {
-            continue;
-        }
         let set_textures_indices: Vec<usize> = sec
             .lines
             .iter()
@@ -361,12 +455,17 @@ pub(super) fn stage_rabbitfx(
                 && v.is_some_and(|val| val.trim().eq_ignore_ascii_case("skip"))
         });
 
-        let sec_name_low = sec.name.to_ascii_lowercase();
         let mut staged_lines: Vec<StagedRabbitFxLine> = Vec::new();
         let mut has_unconverted_tsr = false;
         let mut has_relocated = false;
+        let mut has_any_rabbitfx_resource = false;
 
         for (idx, line) in sec.lines.iter().enumerate() {
+            if let (Some(k), _, _) = parse_line_ref(line) {
+                if k.trim().to_ascii_lowercase().starts_with("resource\\rabbitfx\\") {
+                    has_any_rabbitfx_resource = true;
+                }
+            }
             let (role_code, indent, res_name, comment) = match parse_rabbitfx_tsr_line(line) {
                 ParsedRabbitFxLine::Ignore => continue,
                 ParsedRabbitFxLine::NonConvertibleTsr => {
@@ -418,6 +517,7 @@ pub(super) fn stage_rabbitfx(
 
             let mut staged_entries = Vec::new();
             let mut seen_entry_keys: HashSet<(String, String)> = HashSet::new();
+            let mut candidate_slots: Vec<u32> = Vec::new();
             for target in &candidates {
                 if let Some(slots) = analysis
                     .texture_slots_by_hash
@@ -426,7 +526,7 @@ pub(super) fn stage_rabbitfx(
                 {
                     for &slot in slots {
                         owned_slots.insert((cid, slot));
-                        owned_slot_resources.insert((cid, slot, res_low.clone()));
+                        candidate_slots.push(slot);
                     }
                 }
                 let mut target_entries: Vec<DHashEntry> = target
@@ -473,6 +573,9 @@ pub(super) fn stage_rabbitfx(
             if staged_entries.is_empty() {
                 has_unconverted_tsr = true;
             } else {
+                for slot in candidate_slots {
+                    shadow_index.record(sec_idx, idx, slot, res_low.clone());
+                }
                 has_relocated |= relocate_to_anchor;
                 staged_lines.push(StagedRabbitFxLine {
                     line_idx: idx,
@@ -494,7 +597,7 @@ pub(super) fn stage_rabbitfx(
                 None
             };
             by_section.insert(
-                sec_name_low.clone(),
+                sec_idx,
                 StagedRabbitFxSection {
                     cid,
                     lines: staged_lines,
@@ -503,37 +606,40 @@ pub(super) fn stage_rabbitfx(
             );
             if !has_unconverted_tsr {
                 drop_set_textures_lines
-                    .entry(sec_name_low)
+                    .entry(sec_idx)
                     .or_default()
                     .extend(set_textures_indices);
             }
+        } else if !has_unconverted_tsr && !has_any_rabbitfx_resource && !has_external_rabbitfx_setter {
+            orphan_set_textures.insert(sec_idx, (cid, set_textures_indices));
         }
     }
 
     StagedRabbitFxPlan {
         by_section,
         drop_set_textures_lines,
+        orphan_set_textures,
         owned_filters,
         owned_slots,
-        owned_slot_resources,
+        shadow_index,
     }
 }
 
 pub(super) fn materialize_rabbitfx(
-    staged_by_section: HashMap<String, StagedRabbitFxSection>,
-    mut drop_set_textures_lines: HashMap<String, HashSet<usize>>,
+    staged_by_section: HashMap<usize, StagedRabbitFxSection>,
+    mut drop_set_textures_lines: HashMap<usize, HashSet<usize>>,
     filter_reg: &mut FilterRegistry,
 ) -> (
-    HashMap<String, RabbitFxSectionPlan>,
+    HashMap<usize, RabbitFxSectionPlan>,
     HashMap<u32, Vec<QueuedComponentBinding>>,
 ) {
     let mut section_plans = HashMap::new();
     let mut relocated_queue: HashMap<u32, Vec<QueuedComponentBinding>> = HashMap::new();
 
-    for (sec_name_low, sec) in staged_by_section {
+    for (sec_idx, sec) in staged_by_section {
         let mut line_replacements = HashMap::new();
         let mut relocated_replacements = HashMap::new();
-        let mut drop_lines = drop_set_textures_lines.remove(&sec_name_low).unwrap_or_default();
+        let mut drop_lines = drop_set_textures_lines.remove(&sec_idx).unwrap_or_default();
 
         for line in sec.lines {
             let mut emitted_filters = HashSet::new();
@@ -581,9 +687,21 @@ pub(super) fn materialize_rabbitfx(
 
         if !line_replacements.is_empty() || !drop_lines.is_empty() {
             section_plans.insert(
-                sec_name_low,
+                sec_idx,
                 RabbitFxSectionPlan {
                     line_replacements,
+                    drop_lines,
+                },
+            );
+        }
+    }
+
+    for (sec_idx, drop_lines) in drop_set_textures_lines {
+        if !drop_lines.is_empty() {
+            section_plans.insert(
+                sec_idx,
+                RabbitFxSectionPlan {
+                    line_replacements: HashMap::new(),
                     drop_lines,
                 },
             );

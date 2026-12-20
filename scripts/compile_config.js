@@ -165,6 +165,15 @@ if (data && data.characters) {
                             `${charName}.textures.${texHash}.meta.legacy_slots`
                         );
                     }
+                    if (texNode.meta.state !== undefined) {
+                        const st = String(texNode.meta.state).trim().toLowerCase();
+                        if (!st) {
+                            throw new Error(
+                                `[meta.state] ${charName}.textures.${texHash}: state must be a non-empty string.`
+                            );
+                        }
+                        texNode.meta.state = st;
+                    }
                     if (texNode.meta.binds && typeof texNode.meta.binds === 'object') {
                         const normalizedBinds = {};
                         const bindCompIds = [];
@@ -219,6 +228,9 @@ if (data && data.characters) {
         // 4. Convert skip_components array elements back to Number
         if (Array.isArray(charConfig.skip_components)) {
             charConfig.skip_components = charConfig.skip_components.map(Number);
+        }
+        if (Array.isArray(charConfig.skip_overrides)) {
+            charConfig.skip_overrides = charConfig.skip_overrides.map((h) => String(h).trim().toLowerCase());
         }
 
         // 5. Convert materialmap_adapt fields back to Number

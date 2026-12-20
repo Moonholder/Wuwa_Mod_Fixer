@@ -1,7 +1,8 @@
 // src-core/src/fixers/dhash_convert/cross_file.rs
 
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -11,7 +12,9 @@ use log::warn;
 use crate::{
     config::{CharacterConfig, CharacterDHashIndex, DHashEntry, expand_dxgi_format_code},
     domain::{
-        asset_inventory::{ResourceInventory, collect_host_components, normalize_resource_ref},
+        asset_inventory::{
+            ResourceInventory, collect_host_components, collect_host_components_for_config, normalize_resource_ref,
+        },
         control_flow::ControlFlowBlock,
         cst::IniCstDocument,
         dhash_lifecycle::{OverridePlan, classify_override_section, transform_this_for_filter},
@@ -31,8 +34,8 @@ use super::{
     collect_pending_slots_for_path,
     pattern_a::{collect_override_owned_dhashes, select_target_entries},
     pattern_b::{
-        is_resource_compatible_with_r8, parse_convertible_slot_line, select_form_b_candidates,
-        select_form_b_entry_matches,
+        collect_existing_filter_bindings, has_same_branch_emitted_filter, is_resource_compatible_with_r8,
+        parse_convertible_slot_line, select_form_b_candidates, select_form_b_entry_matches,
     },
 };
 
@@ -57,16 +60,24 @@ fn collect_constants_vars(doc: &IniCstDocument) -> HashSet<String> {
         return vars;
     };
     for line in &consts.lines {
-        let (Some(k), _, _) = parse_line_ref(line) else {
+        let code = line.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
             continue;
-        };
-        let mut lhs = k.trim();
-        for prefix in ["global", "persist"] {
-            if lhs.len() > prefix.len()
-                && lhs[..prefix.len()].eq_ignore_ascii_case(prefix)
-                && lhs[prefix.len()..].starts_with(char::is_whitespace)
-            {
-                lhs = lhs[prefix.len()..].trim_start();
+        }
+        let mut lhs = parse_line_ref(code).0.map(str::trim).unwrap_or(code);
+        loop {
+            let mut stripped_any = false;
+            for prefix in ["global", "persist"] {
+                if let Some(after) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(lhs, prefix) {
+                    if after.starts_with(char::is_whitespace) {
+                        lhs = after.trim_start();
+                        stripped_any = true;
+                        break;
+                    }
+                }
+            }
+            if !stripped_any {
+                break;
             }
         }
         if lhs.starts_with('$') {
@@ -79,11 +90,9 @@ fn collect_constants_vars(doc: &IniCstDocument) -> HashSet<String> {
 }
 
 fn qualify_namespaced_resource_name(ns: &str, local_res: &str) -> String {
-    let stripped = if local_res.len() > 8 && local_res[..8].eq_ignore_ascii_case("Resource") {
-        &local_res[8..]
-    } else {
-        local_res
-    };
+    let stripped = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(local_res, "Resource")
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(local_res);
     let clean_rest = stripped.trim_start_matches(['\\', '/']);
     format!("Resource\\{}\\{}", ns, clean_rest)
 }
@@ -118,11 +127,9 @@ fn ensure_mirrored_resource_in_host(
                 return Some(existing.name.clone());
             }
             suffix_idx += 1;
-            let stem = if local_res_name.len() > 8 && local_res_name[..8].eq_ignore_ascii_case("Resource") {
-                &local_res_name[8..]
-            } else {
-                local_res_name
-            };
+            let stem = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(local_res_name, "Resource")
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(local_res_name);
             candidate_name = if suffix_idx == 1 {
                 format!("ResourceCompanion_{}", stem)
             } else {
@@ -185,28 +192,43 @@ pub(crate) fn hoist_companion_overrides_in_package(
         active_cids: Vec<u32>,
     }
 
-    let mut hosts_by_char: HashMap<String, Vec<HostDocMeta>> = HashMap::new();
+    struct CompanionSnapshot {
+        doc_idx: usize,
+        ini: IniCstDocument,
+        comp_dir: std::path::PathBuf,
+        comp_ns: Option<String>,
+        comp_consts: HashSet<String>,
+        inv: ResourceInventory,
+    }
+
+    let mut hosts_by_char: BTreeMap<String, Vec<HostDocMeta>> = BTreeMap::new();
     let mut companion_indices: Vec<usize> = Vec::new();
 
     for (doc_idx, doc) in workspace.docs.iter().enumerate() {
         if doc.read_error.is_some() {
             continue;
         }
-        let (all_cids, drawn_cids) = collect_host_components(&doc.ini);
-        if all_cids.is_empty() {
+        if collect_host_components(&doc.ini).0.is_empty() {
             companion_indices.push(doc_idx);
             continue;
         }
-        let active_cids = if !drawn_cids.is_empty() {
-            drawn_cids
-        } else {
-            all_cids.clone()
-        };
         for char_name in &doc_chars[doc_idx] {
+            let Some(config) = configs.get(char_name) else {
+                continue;
+            };
+            let (all_cids, drawn_cids) = collect_host_components_for_config(&doc.ini, config);
+            if all_cids.is_empty() {
+                continue;
+            }
+            let active_cids = if !drawn_cids.is_empty() {
+                drawn_cids
+            } else {
+                all_cids.clone()
+            };
             hosts_by_char.entry(char_name.clone()).or_default().push(HostDocMeta {
                 doc_idx,
-                all_cids: all_cids.clone(),
-                active_cids: active_cids.clone(),
+                all_cids,
+                active_cids,
             });
         }
     }
@@ -215,8 +237,37 @@ pub(crate) fn hoist_companion_overrides_in_package(
         return false;
     }
 
+    // Snapshot companion INIs before iterating hosts so sibling characters sharing a companion INI
+    // all observe the complete override set without nondeterministic cross-character starvation.
+    let mut comp_snapshots: Vec<CompanionSnapshot> = Vec::with_capacity(companion_indices.len());
+    for comp_idx in companion_indices {
+        let comp_path = workspace.docs[comp_idx].path.clone();
+        let comp_dir = workspace.docs[comp_idx].mod_dir.clone();
+        let ini = workspace.docs[comp_idx].ini.clone();
+        let comp_ns = extract_raw_namespace(&ini);
+        let comp_consts = collect_constants_vars(&ini);
+        let inv = ResourceInventory::inspect_with_package(
+            &ini,
+            Some(&comp_dir),
+            Some(&workspace.assets),
+            Some(&workspace.graph),
+            Some(&comp_path),
+            true,
+        );
+        comp_snapshots.push(CompanionSnapshot {
+            doc_idx: comp_idx,
+            ini,
+            comp_dir,
+            comp_ns,
+            comp_consts,
+            inv,
+        });
+    }
+
     let mut any_modified = false;
-    let mut dirty_docs: HashSet<usize> = HashSet::new();
+    let mut dirty_docs: BTreeSet<usize> = BTreeSet::new();
+    let mut comp_residuals: BTreeMap<usize, HashMap<String, ControlFlowBlock>> = BTreeMap::new();
+    let mut comp_removals: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
 
     for (char_name, host_metas) in &hosts_by_char {
         let Some(config) = configs.get(char_name) else {
@@ -230,7 +281,7 @@ pub(crate) fn hoist_companion_overrides_in_package(
         else {
             continue;
         };
-        if index.is_empty() {
+        if !index.has_character_dhashes() {
             continue;
         }
 
@@ -252,30 +303,36 @@ pub(crate) fn hoist_companion_overrides_in_package(
             continue;
         }
 
-        for &comp_idx in &companion_indices {
+        for snap in &comp_snapshots {
+            let comp_idx = snap.doc_idx;
             if !doc_chars[comp_idx].iter().any(|c| c == char_name) {
                 continue;
             }
 
-            let comp_path = workspace.docs[comp_idx].path.clone();
-            let comp_dir = workspace.docs[comp_idx].mod_dir.clone();
-            let comp_ns = extract_raw_namespace(&workspace.docs[comp_idx].ini);
-            let comp_consts = collect_constants_vars(&workspace.docs[comp_idx].ini);
-            let comp_inv = ResourceInventory::inspect_with_package(
-                &workspace.docs[comp_idx].ini,
-                Some(&comp_dir),
-                Some(&workspace.assets),
-                Some(&workspace.graph),
-                Some(&comp_path),
-                true,
-            );
-            let override_owned_dhashes = collect_override_owned_dhashes(&workspace.docs[comp_idx].ini, &index);
+            let comp_ini_snapshot = &snap.ini;
+            let comp_dir = &snap.comp_dir;
+            let comp_ns = &snap.comp_ns;
+            let comp_consts = &snap.comp_consts;
+            let comp_inv = &snap.inv;
+            let override_owned_dhashes = collect_override_owned_dhashes(comp_ini_snapshot, &index);
 
-            let mut comp_residual_updates: HashMap<String, ControlFlowBlock> = HashMap::new();
-            let mut comp_sections_to_remove: HashSet<String> = HashSet::new();
+            struct StagedCompanionOverride<'a> {
+                sec_idx: usize,
+                sec_low: String,
+                is_lod_override: bool,
+                match_priority: i32,
+                target: &'a crate::config::ResolvedDHashTarget,
+                host_cids: Vec<u32>,
+                guarded_cf: ControlFlowBlock,
+                residual_cf: ControlFlowBlock,
+                resources: Vec<String>,
+                removed_obj_detected: bool,
+                removed_active: bool,
+                entries: Vec<&'a DHashEntry>,
+            }
 
-            let comp_ini_snapshot = workspace.docs[comp_idx].ini.clone();
-            for sec in comp_ini_snapshot.iter_texture_overrides() {
+            let mut staged_overrides: Vec<StagedCompanionOverride<'_>> = Vec::new();
+            for (sec_idx, sec) in comp_ini_snapshot.iter_texture_overrides().enumerate() {
                 let sec_low = sec.name.to_ascii_lowercase();
                 let OverridePlan::ConvertPatternA {
                     target,
@@ -294,6 +351,7 @@ pub(crate) fn hoist_companion_overrides_in_package(
                     &union_active_cids,
                     &comp_inv.missing_resources,
                     &comp_inv.missing_file_resources,
+                    &comp_inv.empty_stub_resources,
                 )
                 else {
                     continue;
@@ -316,8 +374,8 @@ pub(crate) fn hoist_companion_overrides_in_package(
                 if !can_hoist_vars {
                     continue;
                 }
-                if let Some(ref ns) = comp_ns {
-                    guarded_cf.qualify_unscoped_variables(ns, &comp_consts);
+                if let Some(ns) = comp_ns {
+                    guarded_cf.qualify_unscoped_variables(ns, comp_consts);
                 }
 
                 let entries = select_target_entries(target, &sec_low, &override_owned_dhashes);
@@ -325,10 +383,43 @@ pub(crate) fn hoist_companion_overrides_in_package(
                     continue;
                 }
 
+                let is_lod_override = sec.get_value_ref("hash").is_some_and(|h| {
+                    let hl = h.trim().to_ascii_lowercase();
+                    hl != target.canonical_hash
+                        && !target.state_variant_hashes.iter().any(|sh| sh == &hl)
+                        && !config
+                            .textures
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&target.canonical_hash))
+                            .is_some_and(|(_, node)| node.replace.iter().any(|r| r.trim().eq_ignore_ascii_case(&hl)))
+                });
+
+                let match_priority = sec.match_priority();
+                staged_overrides.push(StagedCompanionOverride {
+                    sec_idx,
+                    sec_low,
+                    is_lod_override,
+                    match_priority,
+                    target,
+                    host_cids,
+                    guarded_cf,
+                    residual_cf,
+                    resources,
+                    removed_obj_detected,
+                    removed_active,
+                    entries,
+                });
+            }
+
+            // Emit canonical overrides before LOD overrides, honoring higher priority and later section order.
+            staged_overrides.sort_by_key(|o| (o.is_lod_override, Reverse(o.match_priority), Reverse(o.sec_idx)));
+
+            for ov in staged_overrides {
                 let mut hoisted_anywhere = false;
 
                 for hm in host_metas {
-                    let target_cids: Vec<u32> = host_cids
+                    let target_cids: Vec<u32> = ov
+                        .host_cids
                         .iter()
                         .copied()
                         .filter(|cid| hm.active_cids.contains(cid))
@@ -340,7 +431,7 @@ pub(crate) fn hoist_companion_overrides_in_package(
                     let host_dir = workspace.docs[hm.doc_idx].mod_dir.clone();
                     let host_doc = &mut workspace.docs[hm.doc_idx].ini;
                     let existing_filters = collect_component_filter_keys_in_doc(host_doc);
-                    let any_eligible = entries.iter().any(|entry| {
+                    let any_eligible = ov.entries.iter().any(|entry| {
                         let fmt_upper = expand_dxgi_format_code(&entry.format).trim().to_ascii_uppercase();
                         let dh_low = entry.dhash.trim().to_ascii_lowercase();
                         target_cids
@@ -354,20 +445,23 @@ pub(crate) fn hoist_companion_overrides_in_package(
 
                     let mut res_remap: HashMap<String, String> = HashMap::new();
                     let mut all_res_ready = true;
-                    for raw_res in &resources {
+                    for raw_res in &ov.resources {
                         let res_low = raw_res.replace('/', "\\").to_ascii_lowercase();
+                        if comp_inv.empty_stub_resources.contains(&res_low) {
+                            continue;
+                        }
                         if raw_res.contains('\\') || raw_res.contains('/') {
                             res_remap.insert(res_low, raw_res.clone());
                             continue;
                         }
                         if comp_ini_snapshot.get_section(raw_res).is_some() {
-                            if let Some(ref ns) = comp_ns {
+                            if let Some(ns) = comp_ns {
                                 res_remap.insert(res_low, qualify_namespaced_resource_name(ns, raw_res));
                             } else if let Some(mirrored) = ensure_mirrored_resource_in_host(
                                 host_doc,
                                 &host_dir,
-                                &comp_ini_snapshot,
-                                &comp_dir,
+                                comp_ini_snapshot,
+                                comp_dir,
                                 raw_res,
                             ) {
                                 res_remap.insert(res_low, mirrored);
@@ -386,7 +480,7 @@ pub(crate) fn hoist_companion_overrides_in_package(
                         continue;
                     }
 
-                    let mut host_cf = guarded_cf.clone();
+                    let mut host_cf = ov.guarded_cf.clone();
                     host_cf.transform_resource_bindings(|key, val| {
                         if !key.eq_ignore_ascii_case("this") {
                             return None;
@@ -397,7 +491,10 @@ pub(crate) fn hoist_companion_overrides_in_package(
                     });
 
                     let mut filter_reg = FilterRegistry::from_document(host_doc);
-                    let mut anchor_res = res_remap.values().next().cloned();
+                    let mut anchor_res = ov
+                        .resources
+                        .iter()
+                        .find_map(|r| res_remap.get(&r.replace('/', "\\").to_ascii_lowercase()).cloned());
                     if anchor_res
                         .as_deref()
                         .is_some_and(|name| host_doc.get_section(name).is_none())
@@ -406,7 +503,7 @@ pub(crate) fn hoist_companion_overrides_in_package(
                     }
                     let mut host_modified = false;
 
-                    for entry in &entries {
+                    for entry in &ov.entries {
                         let fmt_upper = expand_dxgi_format_code(&entry.format).trim().to_ascii_uppercase();
                         let dh_low = entry.dhash.trim().to_ascii_lowercase();
                         let eligible_cids: Vec<u32> = target_cids
@@ -418,30 +515,41 @@ pub(crate) fn hoist_companion_overrides_in_package(
                             continue;
                         }
 
-                        let semantic_name = FilterRegistry::semantic_target_name(target, &dh_low);
+                        let semantic_name = FilterRegistry::semantic_target_name(ov.target, &dh_low);
                         let filter_name = filter_reg.ensure_filter_with_hint(
                             entry,
                             anchor_res.as_deref(),
-                            anchor_res.as_deref().or_else(|| resources.first().map(String::as_str)),
+                            anchor_res
+                                .as_deref()
+                                .or_else(|| ov.resources.first().map(String::as_str)),
                             Some(&semantic_name),
                         );
 
                         let mut block = host_cf.clone();
                         transform_this_for_filter(&mut block, &filter_name);
+                        let allow_early_bone_cb =
+                            crate::domain::asset_inventory::ini_uses_early_bone_cb_components(host_doc, config);
                         for &cid in &eligible_cids {
-                            if let Some(mut comp_view) = host_doc.as_component_mut(cid) {
+                            host_doc.for_each_component_in_prefix_mut(None, cid, |mut comp_view| {
+                                if !crate::domain::asset_inventory::component_section_belongs_to_config_with_early(
+                                    comp_view.section,
+                                    config,
+                                    allow_early_bone_cb,
+                                ) {
+                                    return;
+                                }
                                 if !comp_view.has_filter_binding(&filter_name)
                                     && comp_view.inject_dhash_blocks(std::slice::from_ref(&block))
                                 {
                                     host_modified = true;
                                 }
-                                if removed_obj_detected && comp_view.ensure_object_detected_flag() {
+                                if ov.removed_obj_detected && comp_view.ensure_object_detected_flag() {
                                     host_modified = true;
                                 }
-                                if removed_active && comp_view.ensure_active_flag() {
+                                if ov.removed_active && comp_view.ensure_active_flag() {
                                     host_modified = true;
                                 }
-                            }
+                            });
                         }
                     }
 
@@ -462,33 +570,39 @@ pub(crate) fn hoist_companion_overrides_in_package(
                 }
 
                 if hoisted_anywhere {
-                    if residual_cf.has_non_metadata_statements() {
-                        comp_residual_updates.insert(sec_low, residual_cf);
+                    if ov.residual_cf.has_non_metadata_statements() {
+                        comp_residuals
+                            .entry(comp_idx)
+                            .or_default()
+                            .insert(ov.sec_low, ov.residual_cf);
                     } else {
-                        comp_sections_to_remove.insert(sec_low);
+                        comp_removals.entry(comp_idx).or_default().insert(ov.sec_low);
                     }
                 }
             }
+        }
+    }
 
-            if !comp_residual_updates.is_empty() || !comp_sections_to_remove.is_empty() {
-                let comp_doc = &mut workspace.docs[comp_idx].ini;
-                if !comp_residual_updates.is_empty() {
-                    for sec in comp_doc.iter_texture_overrides_mut() {
-                        if let Some(residual) = comp_residual_updates.get(&sec.name.to_ascii_lowercase()) {
-                            sec.apply_control_flow(residual);
-                        }
+    for snap in comp_snapshots {
+        let comp_idx = snap.doc_idx;
+        let residuals = comp_residuals.remove(&comp_idx).unwrap_or_default();
+        let removals = comp_removals.remove(&comp_idx).unwrap_or_default();
+        if !residuals.is_empty() || !removals.is_empty() {
+            let comp_doc = &mut workspace.docs[comp_idx].ini;
+            if !residuals.is_empty() {
+                for sec in comp_doc.iter_texture_overrides_mut() {
+                    if let Some(residual) = residuals.get(&sec.name.to_ascii_lowercase()) {
+                        sec.apply_control_flow(residual);
                     }
                 }
-                if !comp_sections_to_remove.is_empty() {
-                    comp_doc
-                        .sections
-                        .retain(|s| !comp_sections_to_remove.contains(&s.name.to_ascii_lowercase()));
-                }
-                workspace.docs[comp_idx].mark_ini_modified();
-                workspace.docs[comp_idx].record_applied_fixer("DHashConvertFixer");
-                dirty_docs.insert(comp_idx);
-                any_modified = true;
             }
+            if !removals.is_empty() {
+                comp_doc.retain_sections(|s| !removals.contains(&s.name.to_ascii_lowercase()));
+            }
+            workspace.docs[comp_idx].mark_ini_modified();
+            workspace.docs[comp_idx].record_applied_fixer("DHashConvertFixer");
+            dirty_docs.insert(comp_idx);
+            any_modified = true;
         }
     }
 
@@ -522,7 +636,7 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
         char_name: String,
     }
 
-    let mut tasks_by_doc: HashMap<usize, Vec<CmdListTask>> = HashMap::new();
+    let mut tasks_by_doc: BTreeMap<usize, Vec<CmdListTask>> = BTreeMap::new();
     for ((f_idx, s_idx), ownership) in ownership_map {
         if ownership.polluted_by_non_component || ownership.component_ids.len() != 1 {
             continue;
@@ -550,8 +664,27 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
         let mut owner_chars: HashSet<String> = HashSet::new();
         for &caller_f in &ownership.owner_file_indices {
             if let Some(caller_doc_idx) = workspace.doc_index(&workspace.graph.files[caller_f].raw_path) {
-                for ch in &doc_chars[caller_doc_idx] {
-                    owner_chars.insert(ch.clone());
+                let caller_doc = &workspace.docs[caller_doc_idx];
+                // Restrict owner characters to those whose host components actually match `cid`,
+                // preventing shared texture hashes in `doc_chars` from blocking conversion until Pass 2.
+                let component_owners: Vec<&String> = doc_chars[caller_doc_idx]
+                    .iter()
+                    .filter(|ch| {
+                        configs.get(ch.as_str()).is_some_and(|cfg| {
+                            collect_host_components_for_config(&caller_doc.ini, cfg)
+                                .0
+                                .contains(&cid)
+                        })
+                    })
+                    .collect();
+                if !component_owners.is_empty() {
+                    for ch in component_owners {
+                        owner_chars.insert(ch.clone());
+                    }
+                } else {
+                    for ch in &doc_chars[caller_doc_idx] {
+                        owner_chars.insert(ch.clone());
+                    }
                 }
             }
         }
@@ -575,7 +708,13 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
     let mut any_modified = false;
     let mut dirty_docs = Vec::new();
 
-    for (doc_idx, tasks) in tasks_by_doc {
+    for (doc_idx, mut tasks) in tasks_by_doc {
+        tasks.sort_by(|a, b| {
+            a.sec_name_lower
+                .cmp(&b.sec_name_lower)
+                .then_with(|| a.cid.cmp(&b.cid))
+                .then_with(|| a.char_name.cmp(&b.char_name))
+        });
         let doc_path = workspace.docs[doc_idx].path.clone();
         let doc_dir = workspace.docs[doc_idx].mod_dir.clone();
         let pending_slots = collect_pending_slots_for_path(&workspace.slot_session, &doc_path);
@@ -617,7 +756,7 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
                 .get(&task.char_name)
                 .map(Arc::clone)
                 .unwrap_or_else(|| Arc::new(CharacterDHashIndex::build(config, &workspace.shared_textures)));
-            if index.is_empty() {
+            if !index.has_character_dhashes() {
                 continue;
             }
 
@@ -655,6 +794,7 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
                     .collect();
 
             let mut filter_reg = FilterRegistry::from_document(&workspace.docs[doc_idx].ini);
+            let mut emitted_in_section = collect_existing_filter_bindings(&sec.lines);
             let mut edits: Vec<LineEdit> = Vec::new();
 
             for (idx, line) in sec.lines.iter().enumerate() {
@@ -698,6 +838,7 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
                 let mut replacement_lines = Vec::new();
                 let mut emitted_filters = HashSet::new();
                 let mut seen_entry_keys: HashSet<(String, String)> = HashSet::new();
+                let mut had_any_candidate = false;
                 for target in &candidates {
                     let mut target_entries: Vec<DHashEntry> =
                         select_form_b_entry_matches(&target.dh, fmt_hint, srgb_hint)
@@ -750,7 +891,22 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
                             Some(&res_name),
                             Some(&semantic_name),
                         );
-                        if emitted_filters.insert(filter_name.to_ascii_lowercase()) {
+                        had_any_candidate = true;
+                        let fname_low = filter_name.to_ascii_lowercase();
+                        if emitted_filters.insert(fname_low.clone())
+                            && !has_same_branch_emitted_filter(
+                                &emitted_in_section,
+                                &sec.lines,
+                                &scope,
+                                &fname_low,
+                                idx,
+                                &res_low,
+                            )
+                        {
+                            emitted_in_section
+                                .entry(fname_low)
+                                .or_default()
+                                .push((idx, res_low.clone()));
                             replacement_lines.push(format!(
                                 "{}ps-t[{}] = ref {}{}",
                                 indent, filter_name, res_name, comment_suffix
@@ -759,7 +915,7 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
                     }
                 }
 
-                if !replacement_lines.is_empty() {
+                if had_any_candidate {
                     let drop_prev_wmf = idx > 0
                         && sec.lines[idx - 1]
                             .trim_start()
@@ -780,7 +936,11 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
                     if edit.drop_prev_wmf {
                         drop_set.insert(edit.line_idx - 1);
                     }
-                    replacements.insert(edit.line_idx, edit.replacements);
+                    if edit.replacements.is_empty() {
+                        drop_set.insert(edit.line_idx);
+                    } else {
+                        replacements.insert(edit.line_idx, edit.replacements);
+                    }
                 }
                 let sec_mut = &mut workspace.docs[doc_idx].ini.sections[sec_idx];
                 let (new_lines, sec_changed) = apply_section_patch(&sec_mut.lines, &drop_set, &replacements);

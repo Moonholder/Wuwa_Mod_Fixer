@@ -1,8 +1,12 @@
 mod analyze;
 mod cross_file;
+mod format_dispatch;
+mod native_format_guard;
 mod pattern_a;
 mod pattern_b;
+mod ps_dispatch;
 mod rabbitfx;
+mod state_trigger;
 
 pub(crate) use cross_file::run_package_cross_file_dhash_passes;
 
@@ -26,12 +30,14 @@ use crate::{
 pub use crate::domain::dhash_lifecycle::ensure_filters_and_bind_to_components;
 pub use crate::domain::sections::expand_dh_specs;
 
-use analyze::{ModAnalysis, analyze_mod_document_with_context};
+use analyze::{ModAnalysis, analyze_mod_document_in_prefix};
+use format_dispatch::{materialize_format_dispatch, stage_format_dispatch};
 use pattern_a::{QueuedComponentBinding, materialize_pattern_a, stage_pattern_a};
 use pattern_b::{
     PatternBSectionPlan, PatternBSiblingPropagation, materialize_pattern_b, parse_convertible_slot_line,
     stage_pattern_b,
 };
+use ps_dispatch::{materialize_ps_dispatch, stage_ps_dispatch};
 use rabbitfx::{RabbitFxSectionPlan, materialize_rabbitfx, stage_rabbitfx};
 
 pub struct DHashConvertFixer;
@@ -52,13 +58,16 @@ impl PipelineFixer for DHashConvertFixer {
 
         let index = ctx.dhash_index();
         let pending_slots = collect_pending_slots_for_file(ctx);
+        let deferred_pattern_a_slots =
+            collect_deferred_pattern_a_slots_for_path(&ctx.mod_ctx.slot_session, ctx.file_path());
         let file_path = ctx.file_path().to_path_buf();
         let mod_dir = file_path.parent().map(|p| p.to_path_buf());
-        let modified = convert_document_with_context(
+        let modified = convert_document_with_context_inner(
             &mut ctx.mod_ctx.ini,
             ctx.config,
             &index,
             &pending_slots,
+            &deferred_pattern_a_slots,
             mod_dir.as_deref(),
             Some(file_path.as_path()),
             DHashConvertOptions {
@@ -98,6 +107,44 @@ pub(super) fn collect_pending_slots_for_path(
         .collect();
     slots.extend(slot_session.skipped_slots_for_file(file_path));
     slots
+}
+
+fn parse_ps_t_slot_id(slot: &str) -> Option<u32> {
+    slot.trim()
+        .to_ascii_lowercase()
+        .strip_prefix("ps-t")?
+        .parse::<u32>()
+        .ok()
+}
+
+pub(super) fn collect_deferred_pattern_a_slots_for_path(
+    slot_session: &crate::fixers::slot_fix::SlotFixSession,
+    file_path: &Path,
+) -> HashSet<(String, u32)> {
+    let target_key = crate::infra::path::canonical_match_key(file_path);
+    let mut deferred = HashSet::new();
+    for item in slot_session.ambiguous_snapshot() {
+        if crate::infra::path::canonical_match_key(Path::new(&item.abs_ini_path)) != target_key {
+            continue;
+        }
+        let sec_low = item.section_name.to_ascii_lowercase();
+        for line in item.affected_lines {
+            for slot in std::iter::once(line.current_slot.as_str())
+                .chain(std::iter::once(line.if_shifted_slot.as_str()))
+                .chain(line.epoch_targets.values().map(String::as_str))
+            {
+                if let Some(slot_id) = parse_ps_t_slot_id(slot) {
+                    deferred.insert((sec_low.clone(), slot_id));
+                }
+            }
+        }
+    }
+    for (sec_low, slot) in slot_session.skipped_slots_for_file(file_path) {
+        if let Some(slot_id) = parse_ps_t_slot_id(&slot) {
+            deferred.insert((sec_low, slot_id));
+        }
+    }
+    deferred
 }
 
 /// Configuration options controlling XXMI v1.3.3+ dHash conversion behavior.
@@ -217,54 +264,164 @@ fn convert_document_with_context(
     assets: Option<&AssetStore>,
     symbol_graph: Option<&SymbolGraph>,
 ) -> bool {
-    if index.is_empty() {
+    let empty_deferred = HashSet::new();
+    convert_document_with_context_inner(
+        ini,
+        config,
+        index,
+        pending_slots,
+        &empty_deferred,
+        mod_dir,
+        current_ini_path,
+        options,
+        assets,
+        symbol_graph,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_document_with_context_inner(
+    ini: &mut IniCstDocument,
+    config: &CharacterConfig,
+    index: &CharacterDHashIndex,
+    pending_slots: &HashSet<(String, String)>,
+    deferred_pattern_a_slots: &HashSet<(String, u32)>,
+    mod_dir: Option<&Path>,
+    current_ini_path: Option<&Path>,
+    options: DHashConvertOptions,
+    assets: Option<&AssetStore>,
+    symbol_graph: Option<&SymbolGraph>,
+) -> bool {
+    if !index.has_character_dhashes() {
         return false;
     }
-    // Stage 1: Analyze (read-only facts)
-    let analysis = analyze_mod_document_with_context(ini, config, mod_dir, current_ini_path, assets, symbol_graph);
-    if analysis.all_components.is_empty() {
+    let host_prefixes = crate::domain::asset_inventory::collect_host_prefixes_for_config(ini, config);
+    if host_prefixes.is_empty() {
         // Cross-file / multi-INI safety guard: never drop overrides when no host component exists.
         return false;
     }
 
-    // Stage 2: Plan (pure decision table, zero CST mutations)
-    let mut filter_reg = FilterRegistry::from_document(ini);
-    let plan = build_conversion_plan(ini, config, index, &analysis, pending_slots, options, &mut filter_reg);
+    let mut any_modified = false;
+    for host_prefix in host_prefixes {
+        // Stage 1: Analyze (read-only facts)
+        let analysis = analyze_mod_document_in_prefix(
+            ini,
+            config,
+            host_prefix.as_deref(),
+            mod_dir,
+            current_ini_path,
+            assets,
+            symbol_graph,
+        );
+        if analysis.all_components.is_empty() {
+            continue;
+        }
 
-    // Stage 3: Apply (mechanical CST mutations & lifecycle invariants)
-    apply_conversion_plan(ini, &analysis, plan, filter_reg, options)
+        // Map deferred (component_section_low, slot_id) pairs to (cid, slot_id) within this host prefix
+        // so Pattern A leaves ambiguous SlotFix targets untouched until phase 2 resolves them.
+        let mut deferred_component_slots = HashSet::new();
+        if !deferred_pattern_a_slots.is_empty() {
+            for sec in &ini.sections {
+                if let Some(cid) = sec.component_id() {
+                    if analysis.section_matches_host_prefix(sec) {
+                        let sec_low = sec.name.to_ascii_lowercase();
+                        for (def_sec, slot_id) in deferred_pattern_a_slots {
+                            if *def_sec == sec_low {
+                                deferred_component_slots.insert((cid, *slot_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2: Plan (pure decision table, zero CST mutations)
+        let mut filter_reg = FilterRegistry::from_document(ini);
+        let plan = build_conversion_plan(
+            ini,
+            config,
+            index,
+            &analysis,
+            pending_slots,
+            &deferred_component_slots,
+            options,
+            &mut filter_reg,
+        );
+
+        // Stage 3: Apply (mechanical CST mutations & lifecycle invariants)
+        if apply_conversion_plan(ini, config, index, &analysis, plan, filter_reg, options) {
+            any_modified = true;
+        }
+    }
+    any_modified
 }
 
 struct ConversionPlan {
-    rabbitfx_sections: HashMap<String, RabbitFxSectionPlan>,
-    pattern_b_sections: HashMap<String, PatternBSectionPlan>,
+    rabbitfx_sections: HashMap<usize, RabbitFxSectionPlan>,
+    pattern_b_sections: HashMap<usize, PatternBSectionPlan>,
     per_component_queue: HashMap<u32, Vec<QueuedComponentBinding>>,
-    residual_updates: HashMap<String, ControlFlowBlock>,
-    sections_to_remove: HashSet<String>,
+    residual_updates: HashMap<usize, ControlFlowBlock>,
+    sections_to_remove: HashSet<usize>,
     cids_needing_obj_detected: HashSet<u32>,
     cids_needing_active: HashSet<u32>,
     keep_slots: HashSet<u32>,
     preserve_all_ps_t: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_conversion_plan(
     ini: &IniCstDocument,
     config: &CharacterConfig,
     index: &CharacterDHashIndex,
     analysis: &ModAnalysis,
     pending_slots: &HashSet<(String, String)>,
+    deferred_component_slots: &HashSet<(u32, u32)>,
     options: DHashConvertOptions,
     filter_reg: &mut FilterRegistry,
 ) -> ConversionPlan {
-    let staged_rfx = stage_rabbitfx(ini, index, analysis);
+    let mut staged_rfx = stage_rabbitfx(ini, index, analysis);
+    let staged_fd = if options.convert_pattern_b {
+        Some(stage_format_dispatch(
+            ini,
+            index,
+            analysis,
+            pending_slots,
+            &staged_rfx.shadow_index,
+        ))
+    } else {
+        None
+    };
+    let empty_claimed: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let fd_claimed = staged_fd.as_ref().map_or(&empty_claimed, |f| &f.claimed_lines);
+    let staged_ps = if options.convert_pattern_b {
+        Some(stage_ps_dispatch(
+            ini,
+            index,
+            analysis,
+            pending_slots,
+            &staged_rfx.shadow_index,
+            fd_claimed,
+        ))
+    } else {
+        None
+    };
+    let mut combined_claimed = fd_claimed.clone();
+    if let Some(ref ps) = staged_ps {
+        for (&sec_idx, lines) in &ps.claimed_lines {
+            combined_claimed
+                .entry(sec_idx)
+                .or_default()
+                .extend(lines.iter().copied());
+        }
+    }
     let staged_b = if options.convert_pattern_b {
         Some(stage_pattern_b(
             ini,
             index,
             analysis,
             pending_slots,
-            &staged_rfx.owned_slots,
-            &staged_rfx.owned_slot_resources,
+            &staged_rfx.shadow_index,
+            &combined_claimed,
         ))
     } else {
         None
@@ -272,12 +429,53 @@ fn build_conversion_plan(
 
     let mut prior_owned_slots = staged_rfx.owned_slots.clone();
     let mut prior_owned_filters = staged_rfx.owned_filters.clone();
+    let mut prior_null_unbind_slots: HashSet<(u32, u32)> = HashSet::new();
+    let mut prior_preserved_direct_slots: HashSet<(u32, u32)> = HashSet::new();
+    let mut prior_converted_resources: HashSet<String> = HashSet::new();
+    for sec in staged_rfx.by_section.values() {
+        for line in &sec.lines {
+            prior_converted_resources.insert(line.res_name.to_ascii_lowercase());
+        }
+    }
+    if let Some(ref fd) = staged_fd {
+        prior_owned_slots.extend(fd.owned_slots.iter().copied());
+        prior_owned_filters.extend(fd.owned_filters.iter().cloned());
+        for chains in fd.by_section.values() {
+            for ch in chains {
+                for b in &ch.bindings {
+                    prior_converted_resources.insert(b.res_name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if let Some(ref ps) = staged_ps {
+        prior_owned_slots.extend(ps.owned_slots.iter().copied());
+        prior_owned_filters.extend(ps.owned_filters.iter().cloned());
+        prior_converted_resources.extend(ps.converted_resources.iter().cloned());
+    }
     if let Some(ref b) = staged_b {
         prior_owned_slots.extend(b.owned_slots.iter().copied());
+        prior_null_unbind_slots.extend(b.null_unbind_slots.iter().copied());
+        prior_preserved_direct_slots.extend(b.preserved_direct_slots.iter().copied());
         prior_owned_filters.extend(b.owned_filters.iter().cloned());
+        for sec in b.by_section.values() {
+            for line in &sec.lines {
+                prior_converted_resources.insert(line.res_name.to_ascii_lowercase());
+            }
+        }
     }
 
-    let staged_a = stage_pattern_a(ini, config, index, analysis, &prior_owned_slots, &prior_owned_filters);
+    let mut staged_a = stage_pattern_a(
+        ini,
+        config,
+        index,
+        analysis,
+        &prior_null_unbind_slots,
+        &prior_preserved_direct_slots,
+        deferred_component_slots,
+        &prior_owned_filters,
+        &prior_converted_resources,
+    );
 
     // Pre-register every resource reference per `(format, dhash)` so hybrid Filter naming sees
     // cross-branch and cross-pattern sharing before materializing `[Filter*]` names.
@@ -285,6 +483,24 @@ fn build_conversion_plan(
         for line in &sec.lines {
             for item in &line.entries {
                 filter_reg.record_resource_usage(&item.fmt_upper, &item.dh_low, &line.res_name);
+            }
+        }
+    }
+    if let Some(ref fd) = staged_fd {
+        for chains in fd.by_section.values() {
+            for ch in chains {
+                for b in &ch.bindings {
+                    filter_reg.record_resource_usage(&b.fmt_upper, &b.dh_low, &b.res_name);
+                }
+            }
+        }
+    }
+    if let Some(ref ps) = staged_ps {
+        for groups in ps.by_section.values() {
+            for g in groups {
+                for em in &g.emissions {
+                    filter_reg.record_resource_usage(&em.entry.fmt_upper, &em.entry.dh_low, &em.res_name);
+                }
             }
         }
     }
@@ -305,14 +521,63 @@ fn build_conversion_plan(
         }
     }
 
+    // Prune orphan `run = Commandlist\RabbitFX\SetTextures` when its component owns dHash
+    // filter bindings and has zero active `Resource\RabbitFX\*` assignments anywhere in the file.
+    for (sec_idx, (cid, indices)) in staged_rfx.orphan_set_textures {
+        let comp_has_filter = analysis.existing_component_filters.iter().any(|(c, _, _)| *c == cid)
+            || prior_owned_filters.iter().any(|(c, _, _)| *c == cid)
+            || staged_a.pattern_a_owned_filters.iter().any(|(c, _, _)| *c == cid);
+        if comp_has_filter {
+            staged_rfx
+                .drop_set_textures_lines
+                .entry(sec_idx)
+                .or_default()
+                .extend(indices);
+        }
+    }
+
     let (rabbitfx_sections, mut per_component_queue) =
         materialize_rabbitfx(staged_rfx.by_section, staged_rfx.drop_set_textures_lines, filter_reg);
-    let (mut pattern_b_sections, propagations) = match staged_b {
+    let mut pattern_b_sections = match staged_fd {
+        Some(fd) => {
+            staged_a.sections_to_remove.extend(fd.sections_to_remove);
+            materialize_format_dispatch(fd.by_section, fd.extra_drop_lines, filter_reg)
+        }
+        None => HashMap::new(),
+    };
+    if let Some(ps) = staged_ps {
+        let ps_sections = materialize_ps_dispatch(ps.by_section, filter_reg);
+        for (sec_idx, ps_plan) in ps_sections {
+            let entry = pattern_b_sections
+                .entry(sec_idx)
+                .or_insert_with(|| PatternBSectionPlan {
+                    line_replacements: HashMap::new(),
+                    drop_lines: HashSet::new(),
+                });
+            entry.line_replacements.extend(ps_plan.line_replacements);
+            entry.drop_lines.extend(ps_plan.drop_lines);
+        }
+    }
+    let (pb_only_sections, propagations) = match staged_b {
         Some(b) => (materialize_pattern_b(b.by_section, filter_reg), b.propagations),
         None => (HashMap::new(), Vec::new()),
     };
-    let materialized_a =
-        materialize_pattern_a(staged_a.overrides, &prior_owned_slots, &prior_owned_filters, filter_reg);
+    for (sec_idx, pb_plan) in pb_only_sections {
+        let entry = pattern_b_sections
+            .entry(sec_idx)
+            .or_insert_with(|| PatternBSectionPlan {
+                line_replacements: HashMap::new(),
+                drop_lines: HashSet::new(),
+            });
+        entry.line_replacements.extend(pb_plan.line_replacements);
+        entry.drop_lines.extend(pb_plan.drop_lines);
+    }
+    let materialized_a = materialize_pattern_a(
+        staged_a.overrides,
+        &prior_null_unbind_slots,
+        &prior_owned_filters,
+        filter_reg,
+    );
     for (cid, items) in materialized_a.queue {
         per_component_queue.entry(cid).or_default().extend(items);
     }
@@ -351,28 +616,24 @@ fn build_conversion_plan(
 fn prune_pattern_a_shadowed_slot_lines(
     ini: &IniCstDocument,
     analysis: &ModAnalysis,
-    rabbitfx_sections: &HashMap<String, RabbitFxSectionPlan>,
+    rabbitfx_sections: &HashMap<usize, RabbitFxSectionPlan>,
     pattern_a_owned_slot_resources: &HashSet<(u32, u32, String)>,
-    pattern_b_sections: &mut HashMap<String, PatternBSectionPlan>,
+    pattern_b_sections: &mut HashMap<usize, PatternBSectionPlan>,
 ) {
     if pattern_a_owned_slot_resources.is_empty() {
         return;
     }
-    for sec in &ini.sections {
-        let Some(cid) = sec.component_id() else {
+    for (sec_idx, sec) in ini.sections.iter().enumerate() {
+        let Some(cid) = analysis.active_component_id(sec) else {
             continue;
         };
-        if !analysis.active_components.contains(&cid) {
-            continue;
-        }
-        let sec_low = sec.name.to_ascii_lowercase();
-        let rfx_plan = rabbitfx_sections.get(&sec_low);
+        let rfx_plan = rabbitfx_sections.get(&sec_idx);
         for (idx, line) in sec.lines.iter().enumerate() {
             if rfx_plan.is_some_and(|p| p.line_replacements.contains_key(&idx) || p.drop_lines.contains(&idx)) {
                 continue;
             }
             if pattern_b_sections
-                .get(&sec_low)
+                .get(&sec_idx)
                 .is_some_and(|p| p.line_replacements.contains_key(&idx) || p.drop_lines.contains(&idx))
             {
                 continue;
@@ -382,7 +643,7 @@ fn prune_pattern_a_shadowed_slot_lines(
             };
             if pattern_a_owned_slot_resources.contains(&(cid, slot_id, res_name.to_ascii_lowercase())) {
                 let pb_plan = pattern_b_sections
-                    .entry(sec_low.clone())
+                    .entry(sec_idx)
                     .or_insert_with(|| PatternBSectionPlan {
                         line_replacements: HashMap::new(),
                         drop_lines: HashSet::new(),
@@ -472,8 +733,44 @@ fn propagate_pattern_b_to_active_siblings(
     }
 }
 
+fn recompute_legacy_check_slot_requirements(
+    ini: &IniCstDocument,
+    config: &CharacterConfig,
+    index: &CharacterDHashIndex,
+    analysis: &ModAnalysis,
+) -> (HashSet<u32>, bool) {
+    let mut keep_slots = HashSet::new();
+    let mut preserve_all_ps_t = analysis.has_companion_texture_ini;
+    for sec in &ini.sections {
+        if !sec.is_texture_override() || !analysis.override_matches_host_prefix(sec) {
+            continue;
+        }
+        if let crate::domain::dhash_lifecycle::OverridePlan::KeepLegacy {
+            slots, is_pure_this, ..
+        } = crate::domain::dhash_lifecycle::classify_override_section(
+            sec,
+            config,
+            index,
+            &analysis.all_components,
+            &analysis.active_components,
+            &analysis.resources.missing_resources,
+            &analysis.resources.missing_file_resources,
+            &analysis.resources.empty_stub_resources,
+        ) {
+            match (slots, is_pure_this) {
+                (Some(s), _) => keep_slots.extend(s),
+                (None, false) => preserve_all_ps_t = true,
+                (None, true) => {}
+            }
+        }
+    }
+    (keep_slots, preserve_all_ps_t)
+}
+
 fn apply_conversion_plan(
     ini: &mut IniCstDocument,
+    config: &CharacterConfig,
+    index: &CharacterDHashIndex,
     analysis: &ModAnalysis,
     plan: ConversionPlan,
     filter_reg: FilterRegistry,
@@ -482,10 +779,9 @@ fn apply_conversion_plan(
     let mut modified = false;
 
     if !plan.rabbitfx_sections.is_empty() || !plan.pattern_b_sections.is_empty() {
-        for sec in &mut ini.sections {
-            let sec_low = sec.name.to_ascii_lowercase();
-            let rfx_plan = plan.rabbitfx_sections.get(&sec_low);
-            let pb_plan = plan.pattern_b_sections.get(&sec_low);
+        for (sec_idx, sec) in ini.sections.iter_mut().enumerate() {
+            let rfx_plan = plan.rabbitfx_sections.get(&sec_idx);
+            let pb_plan = plan.pattern_b_sections.get(&sec_idx);
             if rfx_plan.is_none() && pb_plan.is_none() {
                 continue;
             }
@@ -509,69 +805,100 @@ fn apply_conversion_plan(
         }
     }
 
+    let host_prefix = analysis.host_prefix.as_deref();
     for cid in plan.cids_needing_obj_detected {
-        if let Some(mut comp_view) = ini.as_component_mut(cid) {
-            if comp_view.ensure_object_detected_flag() {
+        ini.for_each_component_in_prefix_mut(host_prefix, cid, |mut comp_view| {
+            if analysis
+                .owned_component_sections
+                .contains(&comp_view.section.name.to_ascii_lowercase())
+                && comp_view.ensure_object_detected_flag()
+            {
                 modified = true;
             }
-        }
+        });
     }
 
     for cid in plan.cids_needing_active {
-        if let Some(mut comp_view) = ini.as_component_mut(cid) {
-            if comp_view.ensure_active_flag() {
+        ini.for_each_component_in_prefix_mut(host_prefix, cid, |mut comp_view| {
+            if analysis
+                .owned_component_sections
+                .contains(&comp_view.section.name.to_ascii_lowercase())
+                && comp_view.ensure_active_flag()
+            {
                 modified = true;
             }
-        }
+        });
     }
 
     for (cid, items) in plan.per_component_queue {
-        if let Some(mut comp_view) = ini.as_component_mut(cid) {
+        ini.for_each_component_in_prefix_mut(host_prefix, cid, |mut comp_view| {
+            if !analysis
+                .owned_component_sections
+                .contains(&comp_view.section.name.to_ascii_lowercase())
+            {
+                return;
+            }
             let mut blocks_to_inject = Vec::new();
             let mut queued_blocks: HashSet<Vec<String>> = HashSet::new();
-            for item in items {
+            for item in &items {
                 let normalized = item.block.normalized_trimmed_lines();
                 if !normalized.is_empty()
                     && queued_blocks.insert(normalized)
                     && !comp_view.contains_normalized_block(&item.block)
                 {
-                    blocks_to_inject.push(item.block);
+                    blocks_to_inject.push(item.block.clone());
                 }
             }
             if comp_view.inject_dhash_blocks(&blocks_to_inject) {
                 modified = true;
             }
-        }
+        });
     }
 
     if !plan.residual_updates.is_empty() {
-        for sec in ini.iter_texture_overrides_mut() {
-            if let Some(residual) = plan.residual_updates.get(&sec.name.to_ascii_lowercase()) {
-                sec.apply_control_flow(residual);
-                modified = true;
+        for (sec_idx, sec) in ini.sections.iter_mut().enumerate() {
+            if sec.is_texture_override() {
+                if let Some(residual) = plan.residual_updates.get(&sec_idx) {
+                    sec.apply_control_flow(residual);
+                    modified = true;
+                }
             }
         }
     }
 
-    if !plan.sections_to_remove.is_empty() {
-        let before = ini.sections.len();
-        ini.sections
-            .retain(|s| !plan.sections_to_remove.contains(&s.name.to_ascii_lowercase()));
-        if ini.sections.len() != before {
-            modified = true;
-        }
+    if !plan.sections_to_remove.is_empty()
+        && ini.retain_sections_by_index(|sec_idx, _| !plan.sections_to_remove.contains(&sec_idx))
+    {
+        modified = true;
     }
 
     if filter_reg.flush_into(ini) {
         modified = true;
     }
 
-    if crate::domain::dhash_lifecycle::sync_lifecycle_commands_with_plan(
+    let mut keep_slots = plan.keep_slots;
+    let mut preserve_all_ps_t = plan.preserve_all_ps_t;
+    if options.convert_pattern_b {
+        let (trig_modified, removed_triggers) = state_trigger::upgrade_state_triggers(ini, index, analysis);
+        if trig_modified {
+            modified = true;
+        }
+        if removed_triggers {
+            let (recomputed_keep, recomputed_all) = recompute_legacy_check_slot_requirements(ini, config, index, analysis);
+            keep_slots = recomputed_keep;
+            preserve_all_ps_t = recomputed_all;
+        }
+    }
+
+    if crate::domain::dhash_lifecycle::sync_lifecycle_commands_for_owned_prefix(
         ini,
+        host_prefix,
         &analysis.all_components,
-        &plan.keep_slots,
-        plan.preserve_all_ps_t || !options.prune_legacy_check_slots,
-        modified,
+        &keep_slots,
+        preserve_all_ps_t || !options.prune_legacy_check_slots,
+        None,
+        None,
+        Some(&analysis.owned_component_sections),
     ) {
         modified = true;
     }

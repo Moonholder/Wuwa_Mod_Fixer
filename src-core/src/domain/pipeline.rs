@@ -78,6 +78,7 @@ pub fn init_prof() {
         "materialmap::export_jpeg",
         "RabbitFxFixer",
         "CutoutMaskFixer",
+        "SkipOverrideFixer",
         "ResourceOverrideFixer",
         "DeriveRedirectFixer",
         "ModContext::with_options",
@@ -174,7 +175,8 @@ impl FixerPipeline {
             aero_fix::AeroFixer, cutout_mask::CutoutMaskFixer, dhash_convert::DHashConvertFixer, hair_fix::HairFixer,
             hash_replace::HashReplaceFixer, materialmap::MaterialmapFixer, rabbit_fx::RabbitFxFixer,
             rendering_3_3::Rendering33Fixer, resource_override::ResourceOverrideFixer, rule_replace::RuleReplaceFixer,
-            shapekey::ShapeKeyFixer, slot_fix::SlotFixFixer, stride::StrideFixer, vertex_remap::VertexRemapFixer,
+            shapekey::ShapeKeyFixer, skip_override::SkipOverrideFixer, slot_fix::SlotFixFixer, stride::StrideFixer,
+            vertex_remap::VertexRemapFixer,
         };
 
         Self::from_fixers(vec![
@@ -190,8 +192,10 @@ impl FixerPipeline {
             // Phase 2: FeatureAdapt (texture-fingerprint adaptation)
             Box::new(MaterialmapFixer),
             // Phase 3: MeshGated (strictly topological character mesh fixes)
-            Box::new(RuleReplaceFixer),
+            // Must run before RuleReplaceFixer modifies `vg_offset` so `component_remap`
+            // derives global VG indices from the pre-migration Blend.buf offsets.
             Box::new(VertexRemapFixer),
+            Box::new(RuleReplaceFixer),
             Box::new(Rendering33Fixer),
             Box::new(StrideFixer),
             Box::new(AeroFixer),
@@ -199,6 +203,7 @@ impl FixerPipeline {
             Box::new(HairFixer),
             Box::new(RabbitFxFixer),
             Box::new(CutoutMaskFixer),
+            Box::new(SkipOverrideFixer),
             // Phase 4: PostProcess (resource slots)
             Box::new(ResourceOverrideFixer),
         ])
@@ -510,10 +515,18 @@ impl FixerPipeline {
                     workspace.docs[doc_idx].record_matched_character(&char_name);
                     log::info!("{}", crate::t!(match_character_prompt, character = char_name));
                     for fixer in &self.mesh_fixers {
+                        if fixer.name() == "SkipOverrideFixer" {
+                            continue;
+                        }
                         Self::run_package_fixer_for_one_char(workspace, doc_idx, &char_name, config, fixer.as_ref())?;
                     }
                 }
             }
+        }
+        if self.mesh_fixers.iter().any(|f| f.name() == "SkipOverrideFixer") {
+            let t_so = std::time::Instant::now();
+            crate::fixers::skip_override::SkipOverrideFixer::run_package_cross_file(workspace, configs)?;
+            record_prof("SkipOverrideFixer", t_so.elapsed().as_micros() as u64);
         }
 
         // 5. PostProcess: DeriveRedirect -> ResourceOverride -> transitive dHash lifecycle convergence.

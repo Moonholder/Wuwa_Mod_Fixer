@@ -23,6 +23,10 @@ const NAMESPACE_PREFIXES: [&str; 6] = [
 /// Returns true for built-in runtime hook command lists that never author user texture bindings.
 pub fn is_ignored_helper_commandlist(target: &str) -> bool {
     let norm = target.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    let is_prefixed_lifecycle = norm.starts_with("commandlist_")
+        && (norm.ends_with("_triggerresourceoverrides")
+            || norm.ends_with("_overridesharedresources")
+            || norm.ends_with("_cleanupsharedresources"));
     matches!(
         norm.as_str(),
         "snapshotinitialtextures"
@@ -30,7 +34,49 @@ pub fn is_ignored_helper_commandlist(target: &str) -> bool {
             | "commandlisttriggerresourceoverrides"
             | "commandlistoverridesharedresources"
             | "commandlistcleanupsharedresources"
-    ) || norm.starts_with("commandlist\\rabbitfx\\")
+    ) || is_prefixed_lifecycle
+        || norm.starts_with("commandlist\\rabbitfx\\")
+        || is_external_framework_ref(&norm)
+}
+
+/// Returns true for external WWMI / RabbitFX / 3DMigoto framework namespaces, variables,
+/// and global runtime bypass resources that live outside individual mod packages.
+pub fn is_external_framework_ref(target: &str) -> bool {
+    let norm = target.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    let trimmed = norm.trim_start_matches('\\');
+    if trimmed.is_empty() || trimmed.starts_with('$') {
+        return true;
+    }
+    if trimmed.starts_with("resourcebypass") || matches!(trimmed, "resourcenull" | "resource_null") {
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "null" | "none" | "clear" | "rt0" | "rt1" | "rt2" | "rt3" | "bb" | "this" | "ib" | "o0"
+    ) || (trimmed.starts_with("vb") && trimmed[2..].bytes().all(|b| b.is_ascii_digit()))
+        || (trimmed.starts_with("ps-t") && trimmed[4..].bytes().all(|b| b.is_ascii_digit()))
+        || (trimmed.starts_with("vs-t") && trimmed[4..].bytes().all(|b| b.is_ascii_digit()))
+        || (trimmed.starts_with("cs-t") && trimmed[4..].bytes().all(|b| b.is_ascii_digit()))
+        || (trimmed.starts_with("cs-u") && trimmed[4..].bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+
+    let segments: Vec<&str> = trimmed.split('\\').filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 2 {
+        for seg in &segments[..segments.len() - 1] {
+            if seg.starts_with("wwmi")
+                || seg.starts_with("rabbitfx")
+                || matches!(
+                    *seg,
+                    "texfx" | "orfix" | "gimi" | "srmi" | "zzmi" | "efmi" | "shaderfixes" | "global" | "shared"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +84,7 @@ pub struct SymbolNode {
     pub name: String,
     pub name_lower: String,
     pub component_id: Option<u32>,
+    pub component_prefix: Option<String>,
     pub is_texture_override: bool,
     pub is_filter: bool,
     pub filter_spec: Option<(String, String)>,
@@ -48,6 +95,7 @@ pub struct SymbolNode {
     pub has_filter_binding: bool,
     pub used_filters: Vec<String>,
     pub has_legacy_this: bool,
+    pub has_handling_skip: bool,
     pub run_targets: Vec<String>,
     pub bindings: Vec<(String, String)>,
 }
@@ -59,6 +107,7 @@ pub struct SymbolFile {
     pub parent_dir: PathBuf,
     pub declaring_dir: PathBuf,
     pub namespace: Option<String>,
+    pub referenced_namespaces: HashSet<String>,
     pub has_components: bool,
     pub has_drawindexed: bool,
     pub has_legacy_this: bool,
@@ -174,13 +223,18 @@ fn index_document(path: PathBuf, doc: &IniCstDocument) -> SymbolFile {
     let mut has_components = false;
     let mut file_has_drawindexed = false;
     let mut file_has_legacy_this = false;
+    let mut referenced_namespaces: HashSet<String> = HashSet::new();
     let mut declared_filters: HashMap<String, (String, String)> = HashMap::new();
     let mut nodes = Vec::with_capacity(doc.sections.len());
     let mut node_by_lower = HashMap::with_capacity(doc.sections.len());
 
     for (idx, sec) in doc.sections.iter().enumerate() {
         let name_lower = sec.name.to_ascii_lowercase();
-        let component_id = sec.component_id();
+        let (component_prefix, component_id) =
+            match crate::domain::cst::IniCstSection::parse_component_header(&sec.name) {
+                Some((pref, cid)) => (pref.map(str::to_string), Some(cid)),
+                None => (None, None),
+            };
         if component_id.is_some() {
             has_components = true;
         }
@@ -209,10 +263,34 @@ fn index_document(path: PathBuf, doc: &IniCstDocument) -> SymbolFile {
         let mut has_filter_binding = false;
         let mut used_filters = Vec::new();
         let mut has_legacy_this = false;
+        let mut has_handling_skip = false;
         let mut run_targets = Vec::new();
         let mut bindings = Vec::new();
 
         for line in &sec.lines {
+            let code = line.split(';').next().unwrap_or("");
+            let bytes = code.as_bytes();
+            let mut bi = 0usize;
+            while bi + 2 < bytes.len() {
+                if bytes[bi] == b'$' && bytes[bi + 1] == b'\\' {
+                    let start = bi + 2;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'\\')
+                    {
+                        end += 1;
+                    }
+                    if let Some((ns_part, _)) = code[start..end].rsplit_once('\\') {
+                        let ns_low = ns_part.to_ascii_lowercase();
+                        if !ns_low.is_empty() && ns_low != "wwmiv1" && !ns_low.starts_with("rabbitfx") {
+                            referenced_namespaces.insert(ns_low);
+                        }
+                    }
+                    bi = end;
+                } else {
+                    bi += 1;
+                }
+            }
             let (Some(k), Some(v), _) = parse_line_ref(line) else {
                 continue;
             };
@@ -229,6 +307,10 @@ fn index_document(path: PathBuf, doc: &IniCstDocument) -> SymbolFile {
                 if !val_trim.is_empty() {
                     run_targets.push(val_trim.to_string());
                 }
+                continue;
+            }
+            if key_low == "handling" && val_trim.eq_ignore_ascii_case("skip") {
+                has_handling_skip = true;
                 continue;
             }
             if key_low == "this" {
@@ -256,6 +338,7 @@ fn index_document(path: PathBuf, doc: &IniCstDocument) -> SymbolFile {
             name: sec.name.clone(),
             name_lower,
             component_id,
+            component_prefix,
             is_texture_override: is_tex_ovr,
             is_filter,
             filter_spec,
@@ -266,6 +349,7 @@ fn index_document(path: PathBuf, doc: &IniCstDocument) -> SymbolFile {
             has_filter_binding,
             used_filters,
             has_legacy_this,
+            has_handling_skip,
             run_targets,
             bindings,
         });
@@ -277,6 +361,7 @@ fn index_document(path: PathBuf, doc: &IniCstDocument) -> SymbolFile {
         parent_dir,
         declaring_dir,
         namespace,
+        referenced_namespaces,
         has_components,
         has_drawindexed: file_has_drawindexed,
         has_legacy_this: file_has_legacy_this,
@@ -370,6 +455,29 @@ impl SymbolGraph {
 
     pub fn file_index(&self, path: &Path) -> Option<usize> {
         self.file_by_key.get(&path_lookup_key(path)).copied()
+    }
+
+    /// Returns true if a normalized namespaced reference targets any namespace declared in this graph.
+    pub fn references_known_namespace(&self, norm_ref: &str) -> bool {
+        let norm = norm_ref
+            .trim()
+            .trim_matches('"')
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let trimmed = norm.trim_start_matches('\\');
+        for ns in self.files_by_namespace.keys() {
+            if trimmed.starts_with(&format!("{ns}\\")) {
+                return true;
+            }
+            for prefix in NAMESPACE_PREFIXES.iter().chain(&["filter"]) {
+                if let Some(after) = trimmed.strip_prefix(&format!("{prefix}\\")) {
+                    if after.starts_with(&format!("{ns}\\")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn resolve_run(&self, caller_file_idx: usize, raw_target: &str) -> Option<(usize, usize)> {
@@ -573,6 +681,19 @@ impl SymbolGraph {
             .any(|(s_idx, node)| node.component_id.is_some() && self.section_reaches_filter_binding(file_idx, s_idx))
     }
 
+    /// Returns true if any `[TextureOverride*]` in the package defines `hash` with `handling = skip`.
+    pub fn has_package_skip_override(&self, hash: &str) -> bool {
+        let target_low = hash.trim().to_ascii_lowercase();
+        if target_low.is_empty() {
+            return false;
+        }
+        self.files.iter().any(|file| {
+            file.nodes.iter().any(|node| {
+                node.is_texture_override && node.has_handling_skip && node.hash.as_deref() == Some(target_low.as_str())
+            })
+        })
+    }
+
     /// Returns true if any `[TextureOverride*]` in the package (optionally excluding `exclude_file`)
     /// targets any lowercase hash in `hashes` with a non-null resource binding.
     pub fn has_package_override_for_hashes(&self, hashes: &HashSet<String>, exclude_file: Option<&Path>) -> bool {
@@ -658,6 +779,16 @@ impl SymbolGraph {
                                 adj[f_idx].push(dest_f);
                                 adj[dest_f].push(f_idx);
                             }
+                        }
+                    }
+                }
+            }
+            for ns_low in &file.referenced_namespaces {
+                if let Some(targets) = self.files_by_namespace.get(ns_low) {
+                    for &dest_f in targets {
+                        if dest_f != f_idx && is_same_mod_package(&file.parent_dir, &self.files[dest_f].parent_dir) {
+                            adj[f_idx].push(dest_f);
+                            adj[dest_f].push(f_idx);
                         }
                     }
                 }

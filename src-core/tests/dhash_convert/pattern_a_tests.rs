@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use wuwa_mod_core::{
-    config::{CharacterConfig, DHashEntry, Replacement, TextureMeta, TextureNode},
-    domain::cst::IniCstDocument,
+    config::{CharacterConfig, DHashEntry, Replacement, SharedTextureNode, TextureMeta, TextureNode},
+    domain::{cst::IniCstDocument, invariant_verifier::InvariantVerifier},
     fixers::dhash_convert::{convert_document, convert_document_with_dir},
 };
 
@@ -411,6 +411,7 @@ fn explicit_no_dhash_stays_legacy_while_normal_high_slot_converts() {
                 mc: None,
                 no_dhash: true,
                 legacy_slots: Some(vec![8]),
+                state: None,
             }),
             dh: vec![DHashEntry {
                 dhash: "fb78746151495a7a".to_string(),
@@ -537,9 +538,17 @@ filename = valid.dds
         Some(&dir),
     ));
     let out = doc.to_string();
-    assert!(!out.contains("ps-t[FilterEmptyStub]"));
-    assert!(out.contains("[TextureOverrideTextureEmpty]"));
-    assert!(out.contains("ps-t[FilterValidFile] = ref ResourceValidFile"));
+    assert!(out.contains("ps-t[FilterEmptyStub] = null"), "{out}");
+    assert!(!out.contains("ref ResourceEmptyStub"), "{out}");
+    assert!(!out.contains("[TextureOverrideTextureEmpty]"), "{out}");
+    assert!(out.contains("ps-t[FilterValidFile] = ref ResourceValidFile"), "{out}");
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -859,7 +868,8 @@ filename = Textures/ExistC3.dds
     let out = doc.to_string();
 
     assert!(!out.contains("[TextureOverrideDeadMissingFile]"));
-    assert!(out.contains("[TextureOverrideDynamicStub]"));
+    assert!(out.contains("ps-t[FilterEmptyStub] = null"), "{out}");
+    assert!(!out.contains("[TextureOverrideDynamicStub]"));
     assert!(out.contains("ps-t0 = ref ResourceMissingPatternB"));
     assert!(out.contains("ps-t[FilterExistC3] = ref ResourceExistC3"));
     assert!(!convert_document_with_dir(
@@ -1021,4 +1031,717 @@ filename = Textures/N.dds
     assert!(out.contains("ps-t[Filter_L_fb787461] = ref ResourceJSPA"));
     assert!(out.contains("ps-t[Filter_L_fb787461] = ref ResourceJSPB"));
     assert!(!convert_document(&mut doc, &cfg, &HashMap::new(), &HashSet::new()));
+}
+
+#[test]
+fn character_without_dh_is_untouched_even_with_shared_textures_and_missing_files() {
+    let dir = std::env::temp_dir().join("wmf_test_non_dh_char_untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Character has only LOD derives and zero `dh` entries; shared_textures has valid `dh`.
+    let cfg = CharacterConfig {
+        textures: HashMap::from([
+            (
+                "ce89633a".to_string(),
+                TextureNode {
+                    derive: HashMap::from([("LOD".to_string(), vec!["81b34ff0".to_string()])]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "d6875a80".to_string(),
+                TextureNode {
+                    derive: HashMap::from([("LOD".to_string(), vec!["9c61f188".to_string()])]),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    let shared = HashMap::from([(
+        "3e171584".to_string(),
+        SharedTextureNode {
+            replace: vec!["c27adc04".to_string()],
+            dh: vec![DHashEntry::parse("83c242a080908080:b8").unwrap()],
+        },
+    )]);
+
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 6e36f8c7
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandListOverrideSharedResources
+    drawindexed = 3, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideUnknownMissing]
+hash = 076aff05
+if $object_detected
+    this = ResourceUnknownMissing
+endif
+
+[TextureOverrideSharedMissing]
+hash = 3e171584
+if $object_detected
+    this = ResourceSharedMissing
+endif
+
+[TextureOverrideCharNonDhMissing]
+hash = ce89633a
+if $object_detected
+    this = ResourceCharNonDhMissing
+endif
+
+[ResourceUnknownMissing]
+filename = Textures/Unknown.dds
+
+[ResourceSharedMissing]
+filename = Textures/Shared.dds
+
+[ResourceCharNonDhMissing]
+filename = Textures/CharNonDh.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir)
+    ));
+    assert_eq!(doc.to_string(), ini);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dead_missing_file_pruning_scopes_to_character_dh_targets_and_skips_lifecycle_when_filterless() {
+    let dir = std::env::temp_dir().join("wmf_test_dead_missing_scope");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cfg = CharacterConfig {
+        textures: HashMap::from([(
+            "22f7e214".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![0],
+                    type_: "D".to_string(),
+                    slot: Some(vec![0]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("43c7ad9a2bae2f1e:7s").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let shared = HashMap::from([(
+        "3e171584".to_string(),
+        SharedTextureNode {
+            replace: vec!["c27adc04".to_string()],
+            dh: vec![DHashEntry::parse("83c242a080908080:b8").unwrap()],
+        },
+    )]);
+
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 91cff509
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandListOverrideSharedResources
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideCharMissing]
+hash = 22f7e214
+if $object_detected
+    this = ResourceCharMissing
+endif
+
+[TextureOverrideSharedMissing]
+hash = 3e171584
+if $object_detected
+    this = ResourceSharedMissing
+endif
+
+[TextureOverrideUnknownMissing]
+hash = 076aff05
+if $object_detected
+    this = ResourceUnknownMissing
+endif
+
+[ResourceCharMissing]
+filename = Textures/CharMissing.dds
+[ResourceSharedMissing]
+filename = Textures/SharedMissing.dds
+[ResourceUnknownMissing]
+filename = Textures/UnknownMissing.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    // Prunes only the character `dh` dead override (`22f7e214`).
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir)
+    ));
+    let out = doc.to_string();
+
+    assert!(!out.contains("[TextureOverrideCharMissing]"));
+    assert!(out.contains("[TextureOverrideSharedMissing]"));
+    assert!(out.contains("[TextureOverrideUnknownMissing]"));
+    assert!(out.contains("CheckTextureOverride = ps-t0"));
+    assert!(!out.contains("SnapshotInitialTextures"));
+    assert!(!out.contains("RestoreInitialTextures"));
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(
+        report.is_clean(),
+        "unexpected invariant violations: {}",
+        report.format_summary()
+    );
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir)
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn empty_stub_materialmap_with_lod_converts_once_to_null_and_prunes_lod_clones() {
+    let dir = std::env::temp_dir().join("wmf_empty_stub_materialmap_lod");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "1944212c".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "M".to_string(),
+                slot: Some(vec![2]),
+                ..Default::default()
+            }),
+            derive: HashMap::from([("LOD".to_string(), vec!["c41bbf0b".to_string(), "c5673dfc".to_string()])]),
+            dh: vec![DHashEntry::parse("82041294a750214b:r8").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t2
+CheckTextureOverride = vs-cb3
+
+[TextureOverrideComponent3]
+hash = 8d8097bc
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 100, 0, 0
+endif
+
+[ResourceTexture32]
+
+[TextureOverrideTexture32]
+hash = 1944212c
+match_priority = 0
+if $object_detected
+    this = ResourceTexture32
+endif
+
+[TextureOverrideTexture32_LOD]
+hash = c41bbf0b
+match_priority = 0
+if $object_detected
+    this = ResourceTexture32
+endif
+
+[TextureOverrideTexture32_LOD_1]
+hash = c5673dfc
+match_priority = 0
+if $object_detected
+    this = ResourceTexture32
+endif
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert_eq!(out.matches("ps-t[FilterTexture32] = null").count(), 1, "{out}");
+    assert!(!out.contains("[TextureOverrideTexture32"), "{out}");
+    assert!(out.contains("[FilterTexture32]"), "{out}");
+    assert!(!out.contains("CheckTextureOverride = ps-t2"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn canonical_and_lod_pattern_a_overrides_deduplicate_component_filter_binding() {
+    let dir = std::env::temp_dir().join("wmf_pattern_a_lod_dedup");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    std::fs::write(dir.join("Textures/m1.jpg"), b"jpg1").unwrap();
+    std::fs::write(dir.join("Textures/m2.jpg"), b"jpg2").unwrap();
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "548c9e3d".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "M".to_string(),
+                slot: Some(vec![2]),
+                ..Default::default()
+            }),
+            derive: HashMap::from([("LOD".to_string(), vec!["89d3001a".to_string()])]),
+            dh: vec![DHashEntry::parse("4080000000404040:r8").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[TextureOverrideComponent3]
+hash = 8287b2f2
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    drawindexed = 100, 0, 0
+endif
+
+[ResourceTexLod]
+filename = Textures/m2.jpg
+
+[TextureOverrideTexLod]
+hash = 89d3001a
+match_priority = 0
+if $object_detected
+    this = ResourceTexLod
+endif
+
+[ResourceTexCanon]
+filename = Textures/m1.jpg
+
+[TextureOverrideTexCanon]
+hash = 548c9e3d
+match_priority = 0
+if $object_detected
+    this = ResourceTexCanon
+endif
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert_eq!(
+        out.matches("ps-t[Filter_C3_M_40800000] = ref ResourceTexCanon").count(),
+        1,
+        "{out}"
+    );
+    assert!(!out.contains("ref ResourceTexLod"), "{out}");
+    assert!(!out.contains("[TextureOverrideTexLod]"), "{out}");
+    assert!(!out.contains("[TextureOverrideTexCanon]"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_file_pattern_a_emits_null_filter_when_active_filters_exist() {
+    let dir = std::env::temp_dir().join("wmf_test_missing_file_null_fallback");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    std::fs::write(dir.join("Textures/Diffuse.dds"), b"DDS ").unwrap();
+
+    let cfg = CharacterConfig {
+        textures: HashMap::from([
+            (
+                "3da8e9c1".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![3],
+                        type_: "D".to_string(),
+                        slot: Some(vec![0]),
+                        ..Default::default()
+                    }),
+                    dh: vec![DHashEntry::parse("5b7a0a72694a6ba2:7s").unwrap()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "96f6b7ee".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![3],
+                        type_: "M".to_string(),
+                        slot: Some(vec![7]),
+                        ..Default::default()
+                    }),
+                    replace: vec!["06d7f634".to_string()],
+                    dh: vec![DHashEntry::parse("6b2baea4e4bd983b:7s").unwrap()],
+                    ..Default::default()
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+
+    let ini = "\
+[TextureOverrideComponent3]
+hash = 8287b2f2
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    drawindexed = 100, 0, 0
+endif
+
+[TextureOverrideDiffuse]
+hash = 3da8e9c1
+if $object_detected
+    this = ResourceDiffuse
+endif
+
+[TextureOverrideTexture19]
+hash = 06d7f634
+if $object_detected
+    this = ResourceTexture19
+endif
+
+[ResourceDiffuse]
+filename = Textures/Diffuse.dds
+
+[ResourceTexture19]
+filename = Textures/Components-3 t=06d7f634.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(!out.contains("[TextureOverrideTexture19]"), "{out}");
+    assert!(out.contains("match_dhash = 6b2baea4e4bd983b"), "{out}");
+    assert!(out.contains("ps-t[FilterTexture19] = null"), "{out}");
+    assert!(out.contains("ps-t[FilterDiffuse] = ref ResourceDiffuse"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn surviving_legacy_override_with_declared_resource_preserves_ps_t_checks() {
+    let dir = std::env::temp_dir().join("wmf_test_keep_legacy_declared_resource_ps_t");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_dx10_dds(&dir.join("Textures/C0L.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/CustomSkin.dds"), 99);
+
+    let (cfg, shared) = make_test_config_and_shared();
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t1
+CheckTextureOverride = ps-t2
+CheckTextureOverride = ps-t3
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 91cff509
+run = CommandListTriggerResourceOverrides
+run = CommandListOverrideSharedResources
+drawindexed = 100, 0, 0
+run = CommandListCleanupSharedResources
+
+[TextureOverrideKnown]
+hash = fc6b51c6
+if $object_detected
+    this = ResourceKnown
+endif
+
+[TextureOverrideLegacyCustom]
+hash = ddddeeee
+match_priority = 0
+if $object_detected
+    this = ResourceLegacyCustom
+endif
+
+[ResourceKnown]
+filename = Textures/C0L.dds
+
+[ResourceLegacyCustom]
+filename = Textures/CustomSkin.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(out.contains("ps-t[FilterKnown] = ref ResourceKnown"), "{out}");
+    assert!(out.contains("[TextureOverrideLegacyCustom]"), "{out}");
+    assert!(out.contains("CheckTextureOverride = ps-t0"), "{out}");
+    assert!(out.contains("CheckTextureOverride = ps-t3"), "{out}");
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn variable_only_check_and_unclosed_same_var_if_convert_cleanly() {
+    let dir = std::env::temp_dir().join("wmf_test_var_check_and_unclosed_if");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_dx10_dds(&dir.join("Textures/Body.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/BodyAlt.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/Shared.dds"), 99);
+
+    let (cfg, shared) = make_test_config_and_shared();
+    let ini = "\
+[TextureOverrideCheck]
+hash = 036f29a3
+$tex = 1
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t1
+CheckTextureOverride = ps-t2
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 91cff509
+run = CommandListTriggerResourceOverrides
+run = CommandListOverrideSharedResources
+drawindexed = 100, 0, 0
+run = CommandListCleanupSharedResources
+
+[TextureOverrideKnown]
+hash = fc6b51c6
+if $black == 0
+    this = ResourceBody
+if $black == 1
+    this = ResourceBodyAlt
+endif
+
+[TextureOverrideShared]
+hash = e5df00a8
+this = ResourceShared
+
+[ResourceBody]
+filename = Textures/Body.dds
+
+[ResourceBodyAlt]
+filename = Textures/BodyAlt.dds
+
+[ResourceShared]
+filename = Textures/Shared.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(out.contains("[TextureOverrideCheck]"), "{out}");
+    assert!(!out.contains("CheckTextureOverride = ps-t"), "{out}");
+    assert!(out.contains("CheckTextureOverride = vs-cb3"), "{out}");
+    assert!(
+        out.contains("if $black == 0\n    ps-t[Filter_C0_L_e5a4d607] = ref ResourceBody\nelif $black == 1\n    ps-t[Filter_C0_L_e5a4d607] = ref ResourceBodyAlt\nendif"),
+        "{out}"
+    );
+    assert!(InvariantVerifier::verify(&doc).is_clean());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn later_and_higher_priority_duplicate_override_beats_earlier_canonical_override() {
+    let (cfg, shared) = make_test_config_and_shared();
+    let dir = std::env::temp_dir().join(format!(
+        "dup_priority_order_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/Vanilla.dds"), 77);
+    write_test_dx10_dds(&dir.join("Textures/Custom.dds"), 77);
+
+    // Case 1: equal priority -> later section wins (`Custom` over `Vanilla`).
+    let ini_equal = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 91cff509
+run = CommandListTriggerResourceOverrides
+drawindexed = 100, 0, 0
+run = CommandListCleanupSharedResources
+
+[TextureOverrideVanilla]
+hash = fc6b51c6
+match_priority = 0
+this = ResourceVanilla
+
+[TextureOverrideCustom]
+hash = fc6b51c6
+match_priority = 0
+this = ResourceCustom
+
+[ResourceVanilla]
+filename = Textures/Vanilla.dds
+
+[ResourceCustom]
+filename = Textures/Custom.dds
+";
+    let mut doc1 = IniCstDocument::parse(ini_equal);
+    assert!(convert_document_with_dir(
+        &mut doc1,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir)
+    ));
+    let out1 = doc1.to_string();
+    assert!(out1.contains("= ref ResourceCustom"), "{out1}");
+    assert!(!out1.contains("= ref ResourceVanilla"), "{out1}");
+    assert!(!out1.contains("[TextureOverrideVanilla]"), "{out1}");
+    assert!(!out1.contains("[TextureOverrideCustom]"), "{out1}");
+    assert!(InvariantVerifier::verify(&doc1).is_clean());
+
+    // Case 2: higher match_priority earlier beats lower match_priority later.
+    let ini_prio = ini_equal
+        .replace(
+            "[TextureOverrideVanilla]\nhash = fc6b51c6\nmatch_priority = 0\nthis = ResourceVanilla",
+            "[TextureOverrideCustomFirst]\nhash = fc6b51c6\nmatch_priority = 2\nthis = ResourceCustom",
+        )
+        .replace(
+            "[TextureOverrideCustom]\nhash = fc6b51c6\nmatch_priority = 0\nthis = ResourceCustom",
+            "[TextureOverrideVanillaLater]\nhash = fc6b51c6\nmatch_priority = 1\nthis = ResourceVanilla",
+        );
+    let mut doc2 = IniCstDocument::parse(&ini_prio);
+    assert!(convert_document_with_dir(
+        &mut doc2,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir)
+    ));
+    let out2 = doc2.to_string();
+    assert!(out2.contains("= ref ResourceCustom"), "{out2}");
+    assert!(!out2.contains("= ref ResourceVanilla"), "{out2}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

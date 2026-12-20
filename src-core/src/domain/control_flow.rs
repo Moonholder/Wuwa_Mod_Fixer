@@ -90,6 +90,7 @@ impl ControlFlowBlock {
 
                 let mut else_branch = None;
 
+                let mut closed_with_endif = false;
                 while *idx < lines.len() {
                     let next_line = &lines[*idx];
                     let next_trimmed = next_line.trim();
@@ -126,10 +127,15 @@ impl ControlFlowBlock {
                         else_branch = Some(e_body);
                     } else if next_word == "endif" {
                         *idx += 1;
+                        closed_with_endif = true;
                         break;
                     } else {
                         break;
                     }
+                }
+
+                if !closed_with_endif {
+                    Self::recover_dangling_same_var_if(&mut branches, &mut else_branch);
                 }
 
                 stmts.push(Statement::IfBlock { branches, else_branch });
@@ -435,15 +441,26 @@ impl ControlFlowBlock {
         });
     }
 
-    /// Removes `$object_detected = 1` flag assignments and prunes any emptied conditional blocks,
-    /// returning true if at least one assignment was removed.
-    pub fn remove_object_detected_assignments(&mut self) -> bool {
-        self.remove_flag_assignments("$object_detected")
+    fn is_presence_var_name(ident_low: &str, base: &str) -> bool {
+        ident_low == base
+            || ident_low
+                .strip_prefix(base)
+                .is_some_and(|rest| rest.starts_with('_') && rest.len() > 1)
     }
 
-    /// Removes `$active = 1` flag assignments and prunes any emptied conditional blocks.
+    /// Removes `$object_detected = 1` (or `$object_detected_<suffix> = 1`) flag assignments
+    /// and prunes any emptied conditional blocks, returning true if at least one assignment was removed.
+    pub fn remove_object_detected_assignments(&mut self) -> bool {
+        let mut removed = false;
+        Self::remove_presence_flag_recursive(&mut self.statements, "$object_detected", &mut removed);
+        removed
+    }
+
+    /// Removes `$active = 1` (or `$active_<suffix> = 1`) flag assignments and prunes emptied branches.
     pub fn remove_active_assignments(&mut self) -> bool {
-        self.remove_flag_assignments("$active")
+        let mut removed = false;
+        Self::remove_presence_flag_recursive(&mut self.statements, "$active", &mut removed);
+        removed
     }
 
     /// Removes `<var_name> = 1` flag assignments case-insensitively and prunes emptied branches.
@@ -451,6 +468,35 @@ impl ControlFlowBlock {
         let mut removed = false;
         Self::remove_flag_recursive(&mut self.statements, var_name, &mut removed);
         removed
+    }
+
+    fn remove_presence_flag_recursive(stmts: &mut Vec<Statement>, base_var: &str, removed: &mut bool) {
+        stmts.retain_mut(|stmt| match stmt {
+            Statement::KeyValue { key, value, .. } => {
+                let k_low = key.trim().to_ascii_lowercase();
+                if Self::is_presence_var_name(&k_low, base_var) && value.trim() == "1" {
+                    *removed = true;
+                    return false;
+                }
+                true
+            }
+            Statement::IfBlock { branches, else_branch } => {
+                for b in branches.iter_mut() {
+                    Self::remove_presence_flag_recursive(&mut b.body, base_var, removed);
+                }
+                if let Some(e) = else_branch.as_mut() {
+                    Self::remove_presence_flag_recursive(e, base_var, removed);
+                }
+                branches.retain(|b| !b.body.is_empty());
+                if let Some(e) = else_branch {
+                    if e.is_empty() {
+                        *else_branch = None;
+                    }
+                }
+                !branches.is_empty() || else_branch.is_some()
+            }
+            Statement::Raw { .. } => true,
+        });
     }
 
     fn remove_flag_recursive(stmts: &mut Vec<Statement>, var_name: &str, removed: &mut bool) {
@@ -487,6 +533,79 @@ impl ControlFlowBlock {
         cloned.strip_metadata_keys();
         cloned.strip_raw_statements();
         !cloned.statements.is_empty()
+    }
+
+    /// Returns true when the block binds textures/resources (`this`, `ps-t*`, `Resource*`) or calls a CommandList (`run`).
+    pub fn has_ps_or_run_statements(&self) -> bool {
+        Self::stmts_have_ps_or_run(&self.statements)
+    }
+
+    fn stmts_have_ps_or_run(stmts: &[Statement]) -> bool {
+        stmts.iter().any(|stmt| match stmt {
+            Statement::KeyValue { key, .. } => {
+                let k = key.to_ascii_lowercase();
+                k == "this" || k.starts_with("ps-t") || k.starts_with("resource") || k == "run"
+            }
+            Statement::IfBlock { branches, else_branch } => {
+                branches.iter().any(|b| Self::stmts_have_ps_or_run(&b.body))
+                    || else_branch.as_ref().is_some_and(|e| Self::stmts_have_ps_or_run(e))
+            }
+            Statement::Raw { .. } => false,
+        })
+    }
+
+    fn parse_simple_equality(cond: &str) -> Option<(String, String)> {
+        let trimmed = cond.trim().trim_start_matches('(').trim_end_matches(')').trim();
+        let (lhs, rhs) = trimmed.split_once("==")?;
+        if lhs.contains("&&") || lhs.contains("||") || rhs.contains("&&") || rhs.contains("||") {
+            return None;
+        }
+        Some((lhs.trim().to_ascii_lowercase(), rhs.trim().to_ascii_lowercase()))
+    }
+
+    /// Recovers unclosed `if $x == A ... if $x == B ... endif` patterns where an omitted `endif`
+    /// caused the mutually exclusive second branch to be parsed inside the first branch until EOF.
+    fn recover_dangling_same_var_if(branches: &mut Vec<ConditionBranch>, else_branch: &mut Option<Vec<Statement>>) {
+        if branches.len() != 1 || else_branch.is_some() {
+            return;
+        }
+        let Some((outer_var, outer_val)) = Self::parse_simple_equality(&branches[0].condition) else {
+            return;
+        };
+        let last_non_raw_idx = branches[0]
+            .body
+            .iter()
+            .rposition(|s| !matches!(s, Statement::Raw { .. }));
+        let Some(idx) = last_non_raw_idx else {
+            return;
+        };
+        let Some((inner_var, inner_val)) = (match &branches[0].body[idx] {
+            Statement::IfBlock { branches: inner, .. } => {
+                inner.first().and_then(|b| Self::parse_simple_equality(&b.condition))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        if inner_var != outer_var || inner_val == outer_val {
+            return;
+        }
+        let Statement::IfBlock {
+            branches: mut inner_branches,
+            else_branch: inner_else,
+        } = branches[0].body.remove(idx)
+        else {
+            return;
+        };
+        let outer_indent = branches[0].indent.clone();
+        for (i, mut br) in inner_branches.drain(..).enumerate() {
+            if i == 0 {
+                br.keyword = "elif".to_string();
+                br.indent = outer_indent.clone();
+            }
+            branches.push(br);
+        }
+        *else_branch = inner_else;
     }
 
     fn filter_statements_mut<F>(stmts: &mut Vec<Statement>, predicate: &F)
@@ -582,6 +701,37 @@ impl ControlFlowBlock {
         Self::strip_object_detected_recursive(&mut self.statements)
     }
 
+    fn is_presence_condition_only(cond_trimmed_lower: &str) -> bool {
+        if Self::is_presence_var_name(cond_trimmed_lower, "$object_detected") {
+            return true;
+        }
+        if let Some((lhs, rhs)) = cond_trimmed_lower.split_once("==") {
+            return Self::is_presence_var_name(lhs.trim(), "$object_detected") && rhs.trim() == "1";
+        }
+        if let Some((lhs, rhs)) = cond_trimmed_lower.split_once("!=") {
+            return Self::is_presence_var_name(lhs.trim(), "$object_detected") && rhs.trim() == "0";
+        }
+        false
+    }
+
+    fn strip_object_detected_conjunction(cond: &str) -> Option<String> {
+        let cond_trim = cond.trim();
+        let cond_lower = cond_trim.to_ascii_lowercase();
+        if let Some(pos) = cond_lower.find("&&") {
+            let lhs_low = cond_lower[..pos].trim();
+            if Self::is_presence_condition_only(lhs_low) {
+                return Some(cond_trim[pos + 2..].trim().to_string());
+            }
+        }
+        if let Some(pos) = cond_lower.rfind("&&") {
+            let rhs_low = cond_lower[pos + 2..].trim();
+            if Self::is_presence_condition_only(rhs_low) {
+                return Some(cond_trim[..pos].trim().to_string());
+            }
+        }
+        None
+    }
+
     fn strip_object_detected_recursive(stmts: &mut Vec<Statement>) -> bool {
         let mut any_stripped = false;
         let mut i = 0;
@@ -589,11 +739,7 @@ impl ControlFlowBlock {
             let is_target = match &stmts[i] {
                 Statement::IfBlock { branches, else_branch } => {
                     if branches.len() == 1 && else_branch.is_none() {
-                        let cond = branches[0].condition.to_ascii_lowercase();
-                        let cond_trimmed = cond.trim();
-                        cond_trimmed == "$object_detected"
-                            || cond_trimmed == "$object_detected == 1"
-                            || cond_trimmed == "$object_detected != 0"
+                        Self::is_presence_condition_only(branches[0].condition.to_ascii_lowercase().trim())
                     } else {
                         false
                     }
@@ -617,24 +763,9 @@ impl ControlFlowBlock {
 
             if let Statement::IfBlock { branches, else_branch } = &mut stmts[i] {
                 for b in branches {
-                    // Strip compound presence condition guards.
-                    let cond = b.condition.trim();
-                    let cond_lower = cond.to_ascii_lowercase();
-                    if let Some(_rest) = cond_lower.strip_prefix("$object_detected &&") {
-                        let prefix_len = "$object_detected &&".len();
-                        b.condition = cond[prefix_len..].trim().to_string();
+                    if let Some(stripped) = Self::strip_object_detected_conjunction(&b.condition) {
+                        b.condition = stripped;
                         any_stripped = true;
-                    } else if let Some(_rest) = cond_lower.strip_prefix("$object_detected == 1 &&") {
-                        let prefix_len = "$object_detected == 1 &&".len();
-                        b.condition = cond[prefix_len..].trim().to_string();
-                        any_stripped = true;
-                    } else if let Some(idx) = cond_lower.rfind("&& $object_detected") {
-                        if cond_lower[idx..].trim() == "&& $object_detected"
-                            || cond_lower[idx..].trim() == "&& $object_detected == 1"
-                        {
-                            b.condition = cond[..idx].trim().to_string();
-                            any_stripped = true;
-                        }
                     }
 
                     if Self::strip_object_detected_recursive(&mut b.body) {

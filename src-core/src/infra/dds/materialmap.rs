@@ -37,6 +37,15 @@ pub fn is_fallback_skin(r: u8, g: u8, b: u8) -> bool {
     ru >= 220 && gu >= 80 && bu >= 40 && gu >= bu && ru >= bu + 50 && ru >= gu + 25 && ru + bu >= 2 * gu
 }
 
+/// Returns true when the source Lightmap carries no skin or foreground RGB signal
+/// (all pixels have R, G, B <= 20), such as a flat black dummy placeholder texture.
+pub fn is_blank_lightmap(lightmap_img: &image::RgbaImage) -> bool {
+    lightmap_img
+        .as_raw()
+        .chunks_exact(4)
+        .all(|c| c[0] <= 20 && c[1] <= 20 && c[2] <= 20)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MaterialmapMode {
     /// Discrete partition mode: assigns `skin_value` for skin regions,

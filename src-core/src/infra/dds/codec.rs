@@ -134,7 +134,38 @@ pub fn read_dds_header_info_bytes(hdr: &[u8]) -> Option<DdsHeaderInfo> {
         };
         return Some(DdsHeaderInfo { format_name, is_srgb });
     }
-    let format_name = match &hdr[84..88] {
+    let fourcc = &hdr[84..88];
+    let pf_flags = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]);
+    if pf_flags & 0x4 == 0 {
+        let bpp = u32::from_le_bytes([hdr[88], hdr[89], hdr[90], hdr[91]]);
+        let r_mask = u32::from_le_bytes([hdr[92], hdr[93], hdr[94], hdr[95]]);
+        let g_mask = u32::from_le_bytes([hdr[96], hdr[97], hdr[98], hdr[99]]);
+        let b_mask = u32::from_le_bytes([hdr[100], hdr[101], hdr[102], hdr[103]]);
+        if bpp == 8
+            && ((pf_flags & 0x20000 != 0 && r_mask == 0xff)
+                || (pf_flags & 0x40 != 0 && r_mask == 0xff && g_mask == 0 && b_mask == 0))
+        {
+            return Some(DdsHeaderInfo {
+                format_name: Some("R8_UNORM"),
+                is_srgb: Some(false),
+            });
+        }
+        if bpp == 32 && (pf_flags & 0x40 != 0) {
+            if r_mask == 0x00ff_0000 && g_mask == 0x0000_ff00 && b_mask == 0x0000_00ff {
+                return Some(DdsHeaderInfo {
+                    format_name: Some("B8G8R8A8_UNORM"),
+                    is_srgb: Some(false),
+                });
+            }
+            if r_mask == 0x0000_00ff && g_mask == 0x0000_ff00 && b_mask == 0x00ff_0000 {
+                return Some(DdsHeaderInfo {
+                    format_name: Some("R8G8B8A8_UNORM"),
+                    is_srgb: Some(false),
+                });
+            }
+        }
+    }
+    let format_name = match fourcc {
         b"DXT1" => Some("BC1_UNORM"),
         b"DXT3" => Some("BC2_UNORM"),
         b"DXT5" => Some("BC3_UNORM"),
@@ -238,5 +269,59 @@ mod tests {
             let p = img_m.get_pixel(0, 0);
             assert!(p[3] > 0, "Male fallback hair alpha should not be 0 (got {})", p[3]);
         }
+    }
+
+    #[test]
+    fn test_read_legacy_uncompressed_and_fourcc_headers() {
+        let mut l8 = vec![0u8; 128];
+        l8[0..4].copy_from_slice(b"DDS ");
+        l8[80..84].copy_from_slice(&0x20000u32.to_le_bytes());
+        l8[88..92].copy_from_slice(&8u32.to_le_bytes());
+        l8[92..96].copy_from_slice(&0xffu32.to_le_bytes());
+        assert_eq!(
+            read_dds_header_info_bytes(&l8),
+            Some(DdsHeaderInfo {
+                format_name: Some("R8_UNORM"),
+                is_srgb: Some(false),
+            })
+        );
+
+        let mut bgra = vec![0u8; 128];
+        bgra[0..4].copy_from_slice(b"DDS ");
+        bgra[80..84].copy_from_slice(&0x41u32.to_le_bytes());
+        bgra[88..92].copy_from_slice(&32u32.to_le_bytes());
+        bgra[92..96].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
+        bgra[96..100].copy_from_slice(&0x0000_ff00u32.to_le_bytes());
+        bgra[100..104].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
+        assert_eq!(
+            read_dds_header_info_bytes(&bgra),
+            Some(DdsHeaderInfo {
+                format_name: Some("B8G8R8A8_UNORM"),
+                is_srgb: Some(false),
+            })
+        );
+
+        let mut rgba = bgra.clone();
+        rgba[92..96].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
+        rgba[100..104].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
+        assert_eq!(
+            read_dds_header_info_bytes(&rgba),
+            Some(DdsHeaderInfo {
+                format_name: Some("R8G8B8A8_UNORM"),
+                is_srgb: Some(false),
+            })
+        );
+
+        let mut dxt5 = vec![0u8; 128];
+        dxt5[0..4].copy_from_slice(b"DDS ");
+        dxt5[80..84].copy_from_slice(&0x4u32.to_le_bytes());
+        dxt5[84..88].copy_from_slice(b"DXT5");
+        assert_eq!(
+            read_dds_header_info_bytes(&dxt5),
+            Some(DdsHeaderInfo {
+                format_name: Some("BC3_UNORM"),
+                is_srgb: None,
+            })
+        );
     }
 }

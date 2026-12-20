@@ -65,7 +65,7 @@ impl FilterRegistry {
 
     /// Computes canonical semantic filter name (`Filter_C{cid}_{Type}_{dh8}`, etc.) when shared.
     pub fn semantic_target_name(target: &ResolvedDHashTarget, dh_low: &str) -> String {
-        let short_dh = &dh_low[..dh_low.len().min(8)];
+        let short_dh = crate::infra::ini_syntax::truncate_chars(dh_low, 8);
         let single_cid = (target.component_ids.len() == 1).then(|| target.component_ids[0]);
         let ty: String = target
             .meta_type
@@ -88,8 +88,7 @@ impl FilterRegistry {
         if let Some(raw) = anchor_section {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                let low = trimmed.to_ascii_lowercase();
-                if let Some(suffix) = low.strip_prefix("resource").map(|_| &trimmed[8..]) {
+                if let Some(suffix) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(trimmed, "resource") {
                     if !suffix.is_empty() && !suffix.starts_with(['\\', '/']) {
                         return format!("Filter{}", suffix);
                     }
@@ -139,7 +138,7 @@ impl FilterRegistry {
         let base_candidate = if shared_by_multiple_resources {
             semantic_name
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("Filter_{}", &dh_low[..dh_low.len().min(8)]))
+                .unwrap_or_else(|| format!("Filter_{}", crate::infra::ini_syntax::truncate_chars(&dh_low, 8)))
         } else {
             Self::derive_base_name(name_hint.or(anchor_section), &dh_low)
         };

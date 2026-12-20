@@ -107,7 +107,7 @@ impl<'a> TextureBindingService<'a> {
             existing_cids.clone()
         };
 
-        if self.options.enable_dhash_convert && !target.dh.is_empty() && !active_cids.is_empty() {
+        if self.options.enable_dhash_convert && !target.no_dhash && !target.dh.is_empty() && !active_cids.is_empty() {
             let modified = ensure_filters_and_bind_to_components_with_index(
                 self.ini,
                 self.config,

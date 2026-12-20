@@ -168,12 +168,95 @@ impl DeriveRedirectFixer {
                     .collect()
             })
             .unwrap_or_default();
+        let doc_prefixes = ini.collect_component_prefixes();
+        if doc_prefixes.is_empty() {
+            return Self::run_for_prefix_scope(
+                ini,
+                configs,
+                None,
+                &doc_prefixes,
+                &missing_resources,
+                &shared_hashes,
+                active_only,
+                symbol_graph,
+                current_file,
+            );
+        }
+
+        let mut prefixes: Vec<Option<String>> = Vec::new();
+        for sec in &ini.sections {
+            if sec.component_id().is_none() {
+                continue;
+            }
+            let pref = sec.component_prefix().map(str::to_string);
+            let exists = prefixes.iter().any(|p| match (p.as_deref(), pref.as_deref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            });
+            if !exists {
+                prefixes.push(pref);
+            }
+        }
+
+        let mut any_modified = false;
+        for pref_opt in prefixes {
+            let scoped_configs: Vec<&CharacterConfig> = configs
+                .iter()
+                .copied()
+                .filter(|cfg| {
+                    !crate::domain::asset_inventory::collect_host_components_for_config_in_prefix(
+                        ini,
+                        cfg,
+                        pref_opt.as_deref(),
+                    )
+                    .0
+                    .is_empty()
+                })
+                .collect();
+            let active_cfgs = if scoped_configs.is_empty() {
+                configs
+            } else {
+                &scoped_configs[..]
+            };
+            if Self::run_for_prefix_scope(
+                ini,
+                active_cfgs,
+                pref_opt.as_deref(),
+                &doc_prefixes,
+                &missing_resources,
+                &shared_hashes,
+                active_only,
+                symbol_graph,
+                current_file,
+            )? {
+                any_modified = true;
+            }
+        }
+        Ok(any_modified)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_for_prefix_scope(
+        ini: &mut IniCstDocument,
+        configs: &[&CharacterConfig],
+        host_prefix: Option<&str>,
+        doc_prefixes: &HashSet<String>,
+        missing_resources: &HashSet<String>,
+        shared_hashes: &HashSet<String>,
+        active_only: bool,
+        symbol_graph: Option<&SymbolGraph>,
+        current_file: Option<&Path>,
+    ) -> Result<bool, FixerError> {
         let mut dhash_covered_hashes = HashSet::new();
         let mut all_aggregated_states: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
         let mut required_hashes = HashSet::new();
 
         let mut present_hashes = HashSet::new();
         for sec in &ini.sections {
+            if !sec.belongs_to_component_prefix(host_prefix, doc_prefixes) {
+                continue;
+            }
             if let Some(h) = sec.get_value("hash") {
                 present_hashes.insert(h.trim().to_lowercase());
             }
@@ -245,7 +328,7 @@ impl DeriveRedirectFixer {
                 .sections
                 .iter()
                 .filter(|sec| {
-                    if !sec.is_texture_override() {
+                    if !sec.is_texture_override() || !sec.belongs_to_component_prefix(host_prefix, doc_prefixes) {
                         return false;
                     }
                     let sec_hash = match sec.get_value("hash") {
@@ -296,6 +379,8 @@ impl DeriveRedirectFixer {
                         &sorted_hashes,
                         &required_hashes,
                         &known_state_suffixes,
+                        host_prefix,
+                        doc_prefixes,
                         symbol_graph,
                         current_file,
                     ) {
@@ -317,6 +402,8 @@ impl DeriveRedirectFixer {
         target_hashes: &[String],
         required_hashes: &HashSet<String>,
         known_state_suffixes: &[String],
+        host_prefix: Option<&str>,
+        doc_prefixes: &HashSet<String>,
         symbol_graph: Option<&SymbolGraph>,
         current_file: Option<&Path>,
     ) -> bool {
@@ -336,11 +423,14 @@ impl DeriveRedirectFixer {
 
         let mut modified = false;
 
-        // Check whether target hash is already covered by an independent override.
+        // Check whether target hash is already covered by an independent override in the same prefix scope.
         let is_hash_covered_by_independent =
             |sections: &[IniCstSection], target_h: &str, current_d_idx: Option<usize>| -> bool {
                 sections.iter().enumerate().any(|(idx, s)| {
-                    if Some(idx) == current_d_idx || !s.is_texture_override() {
+                    if Some(idx) == current_d_idx
+                        || !s.is_texture_override()
+                        || !s.belongs_to_component_prefix(host_prefix, doc_prefixes)
+                    {
                         return false;
                     }
                     let s_name_lower = s.name.to_lowercase();
@@ -399,7 +489,7 @@ impl DeriveRedirectFixer {
 
             if is_outdated {
                 log::info!("Removing outdated derive section: [{}] at index {}", sec.name, d_idx);
-                ini.sections.remove(d_idx);
+                ini.remove_section_at(d_idx);
                 modified = true;
             }
         }

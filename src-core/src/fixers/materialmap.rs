@@ -231,6 +231,16 @@ impl MaterialmapFixer {
                 crate::domain::pipeline::record_prof("materialmap::read_dds", t_read.elapsed().as_micros() as u64);
 
                 let t_export = std::time::Instant::now();
+                if matches!(mode, MaterialmapMode::DiscretePartition { .. })
+                    && crate::infra::dds::is_blank_lightmap(&decoded_img)
+                {
+                    info!(
+                        "Skipping Component {} Materialmap synthesis for blank/dummy Lightmap: {}",
+                        comp_id,
+                        task.input_path.display()
+                    );
+                    continue;
+                }
                 info!(
                     "Exporting Component {} Materialmap (PNG): {} -> {}",
                     comp_id,

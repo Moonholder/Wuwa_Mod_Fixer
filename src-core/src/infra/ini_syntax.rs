@@ -83,3 +83,19 @@ pub fn extract_ini_hashes(content: &str) -> HashSet<String> {
         .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_lowercase()))
         .collect()
 }
+
+/// Case-insensitively strips an ASCII prefix without slicing across multi-byte UTF-8 boundaries.
+#[inline]
+pub fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
+/// Truncates a string to at most `max_chars` Unicode scalar values cleanly on a UTF-8 boundary.
+#[inline]
+pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     domain::control_flow::ControlFlowBlock,
-    infra::ini_syntax::{parse_line, parse_line_ref},
+    infra::ini_syntax::{parse_line, parse_line_ref, strip_ascii_prefix_ignore_case},
 };
 
 /// Concrete Syntax Tree representation of an INI section.
@@ -14,6 +14,7 @@ pub struct IniCstSection {
     pub name: String,               // Section header identifier
     pub header_comment: Option<String>, // Inline trailing comment on header line
     pub lines: Vec<String>,         // Raw body lines
+    pub blank_before: bool,         // Whether at least one blank line separates this section from the previous one
 }
 
 impl IniCstSection {
@@ -23,6 +24,7 @@ impl IniCstSection {
             name: name.to_string(),
             header_comment: None,
             lines: Vec::new(),
+            blank_before: true,
         }
     }
 
@@ -114,6 +116,13 @@ impl IniCstSection {
             }
         }
         None
+    }
+
+    /// Parses `match_priority` (defaulting to `0` per 3DMigoto semantics).
+    pub fn match_priority(&self) -> i32 {
+        self.get_value_ref("match_priority")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(0)
     }
 
     /// Returns the value string of the specified key.
@@ -213,33 +222,185 @@ impl IniCstSection {
 
     // ── Domain Predicates ────────────────────────────────────────────────────────
 
+    /// Returns the component section name for `prefix` and `component_id`.
+    pub fn component_section_name(prefix: Option<&str>, component_id: u32) -> String {
+        match prefix {
+            Some(p) if !p.is_empty() => format!("TextureOverride_{}_Component{}", p, component_id),
+            _ => format!("TextureOverrideComponent{}", component_id),
+        }
+    }
+
+    /// Returns the trigger command-list section name for `prefix`.
+    pub fn trigger_commandlist_name(prefix: Option<&str>) -> String {
+        match prefix {
+            Some(p) if !p.is_empty() => format!("CommandList_{}_TriggerResourceOverrides", p),
+            _ => "CommandListTriggerResourceOverrides".to_string(),
+        }
+    }
+
+    /// Returns the cleanup command-list section name for `prefix`.
+    pub fn cleanup_commandlist_name(prefix: Option<&str>) -> String {
+        match prefix {
+            Some(p) if !p.is_empty() => format!("CommandList_{}_CleanupSharedResources", p),
+            _ => "CommandListCleanupSharedResources".to_string(),
+        }
+    }
+
+    /// Returns the shared-resources override command-list section name for `prefix`.
+    pub fn override_shared_commandlist_name(prefix: Option<&str>) -> String {
+        match prefix {
+            Some(p) if !p.is_empty() => format!("CommandList_{}_OverrideSharedResources", p),
+            _ => "CommandListOverrideSharedResources".to_string(),
+        }
+    }
+
+    /// Returns the `$object_detected` variable name for `prefix`.
+    pub fn object_detected_var_name(prefix: Option<&str>) -> String {
+        match prefix {
+            Some(p) if !p.is_empty() => format!("$object_detected_{}", p),
+            _ => "$object_detected".to_string(),
+        }
+    }
+
+    /// Returns the `$active` variable name for `prefix`.
+    pub fn active_var_name(prefix: Option<&str>) -> String {
+        match prefix {
+            Some(p) if !p.is_empty() => format!("$active_{}", p),
+            _ => "$active".to_string(),
+        }
+    }
+
+    fn split_component_id_and_suffix(rest: &str) -> Option<(u32, Option<&str>)> {
+        match rest.find('_') {
+            Some(idx) if idx + 1 < rest.len() => {
+                let cid = rest[..idx].parse::<u32>().ok()?;
+                Some((cid, Some(&rest[idx + 1..])))
+            }
+            Some(_) => None,
+            None => rest.parse::<u32>().ok().map(|cid| (cid, None)),
+        }
+    }
+
+    fn parse_component_header_parts(name: &str) -> Option<(Option<&str>, u32, Option<&str>)> {
+        if let Some(rest) = strip_ascii_prefix_ignore_case(name, "TextureOverrideComponent") {
+            if let Some((cid, suffix)) = Self::split_component_id_and_suffix(rest) {
+                return Some((None, cid, suffix));
+            }
+        }
+        if let Some(after) = strip_ascii_prefix_ignore_case(name, "TextureOverride_") {
+            let after_low = after.to_ascii_lowercase();
+            if let Some(pos) = after_low.rfind("_component") {
+                let prefix = &after[..pos];
+                let rest = &after[pos + "_component".len()..];
+                if !prefix.is_empty() && !rest.is_empty() {
+                    if let Some((cid, suffix)) = Self::split_component_id_and_suffix(rest) {
+                        return Some((Some(prefix), cid, suffix));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Extracts `(optional_prefix, component_id)` from `TextureOverrideComponent<N>` (plus optional
+    /// `_<suffix>` such as `_LOD0`) or merged-INI `TextureOverride_<Prefix>_Component<N>` headers.
+    pub fn parse_component_header(name: &str) -> Option<(Option<&str>, u32)> {
+        Self::parse_component_header_parts(name).map(|(prefix, cid, _)| (prefix, cid))
+    }
+
+    /// Returns true if section carries a non-zero `_LOD<n>` suffix (`n >= 1`), e.g. `Component0_LOD1`.
+    pub fn has_non_zero_lod_suffix(&self) -> bool {
+        let Some((_, _, suffix)) = Self::parse_component_header_parts(&self.name) else {
+            return false;
+        };
+        suffix.is_some_and(|s| {
+            strip_ascii_prefix_ignore_case(s, "lod")
+                .and_then(|num| num.parse::<u32>().ok())
+                .is_some_and(|n| n > 0)
+        })
+    }
+
     /// Returns true if section represents a pure texture override (excludes component/shapekey).
     #[inline]
     pub fn is_texture_override(&self) -> bool {
         let lower = self.name.to_ascii_lowercase();
-        lower.starts_with("textureoverride")
-            && !lower.starts_with("textureoverridecomponent")
-            && !lower.starts_with("textureoverrideshapekey")
+        lower.starts_with("textureoverride") && !self.is_component_section() && !self.is_shapekey_section()
     }
 
     /// Returns true if section represents a component draw call override.
     #[inline]
     pub fn is_component_section(&self) -> bool {
-        self.name.to_ascii_lowercase().starts_with("textureoverridecomponent")
+        Self::parse_component_header(&self.name).is_some()
+    }
+
+    /// Infers which merged-INI component prefix (lowercased) a non-component override targets, if any.
+    pub fn override_prefix(&self, known_prefixes: &HashSet<String>) -> Option<String> {
+        if known_prefixes.is_empty() {
+            return None;
+        }
+        for line in &self.lines {
+            let code = line.split(';').next().unwrap_or("");
+            let bytes = code.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'$' {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    let tok_low = code[start..i].to_ascii_lowercase();
+                    for base in ["$object_detected_", "$active_"] {
+                        if let Some(suff) = tok_low.strip_prefix(base) {
+                            if known_prefixes.contains(suff) {
+                                return Some(suff.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if let Some(after) = strip_ascii_prefix_ignore_case(&self.name, "TextureOverride_") {
+            if let Some((cand, _)) = after.split_once('_') {
+                let cand_low = cand.to_ascii_lowercase();
+                if known_prefixes.contains(&cand_low) {
+                    return Some(cand_low);
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns true if a non-component override belongs to `host_prefix` given `known_prefixes`.
+    pub fn belongs_to_component_prefix(&self, host_prefix: Option<&str>, known_prefixes: &HashSet<String>) -> bool {
+        if known_prefixes.is_empty() && host_prefix.is_none() {
+            return true;
+        }
+        match self.override_prefix(known_prefixes) {
+            Some(ov_pref) => host_prefix.is_some_and(|hp| hp.eq_ignore_ascii_case(&ov_pref)),
+            None => host_prefix.is_none(),
+        }
+    }
+
+    /// Returns the merged-INI component prefix (e.g. `Some("A")` for `[TextureOverride_A_Component0]`).
+    #[inline]
+    pub fn component_prefix(&self) -> Option<&str> {
+        Self::parse_component_header(&self.name).and_then(|(prefix, _)| prefix)
     }
 
     /// Extracts component index if section is a component override.
     pub fn component_id(&self) -> Option<u32> {
-        let lower = self.name.to_ascii_lowercase();
-        lower
-            .strip_prefix("textureoverridecomponent")
-            .and_then(|s| s.parse::<u32>().ok())
+        Self::parse_component_header(&self.name).map(|(_, cid)| cid)
     }
 
     /// Returns true if section represents a shape key override.
     #[inline]
     pub fn is_shapekey_section(&self) -> bool {
-        self.name.to_ascii_lowercase().starts_with("textureoverrideshapekey")
+        let lower = self.name.to_ascii_lowercase();
+        lower.starts_with("textureoverrideshapekey")
+            || (lower.starts_with("textureoverride_") && lower.contains("_shapekey"))
     }
 
     /// Returns true if section represents a dhash `[Filter*]` section.
@@ -281,7 +442,7 @@ impl IniCstSection {
             let (k, _, _) = parse_line_ref(line);
             k.is_some_and(|key| {
                 let t = key.trim();
-                t.len() >= 6 && t[..5].eq_ignore_ascii_case("ps-t[") && t.ends_with(']')
+                t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ps-t[")) && t.len() >= 6 && t.ends_with(']')
             })
         })
     }
@@ -335,11 +496,13 @@ pub struct IniCstDocument {
 
 impl IniCstDocument {
     /// Splits leading comments bound to the subsequent section from preceding buffer lines.
-    fn split_leading_lines(buf: &mut Vec<String>) -> Vec<String> {
+    /// Returns `(leading_lines, had_blank_before_section)`.
+    fn split_leading_lines(buf: &mut Vec<String>, allow_start_of_buf: bool) -> (Vec<String>, bool) {
         if buf.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
+        let had_trailing_blank = buf.last().is_some_and(|l| l.trim().is_empty());
         let mut idx = buf.len();
         let mut trailing_blank_count = 0;
         while idx > 0 && buf[idx - 1].trim().is_empty() {
@@ -349,7 +512,7 @@ impl IniCstDocument {
 
         if idx == 0 {
             // Buffer contains only blank lines.
-            return Vec::new();
+            return (Vec::new(), true);
         }
 
         let mut comment_count = 0;
@@ -360,29 +523,34 @@ impl IniCstDocument {
 
         if comment_count == 0 {
             // No comment lines detected.
-            return Vec::new();
+            return (Vec::new(), had_trailing_blank);
         }
 
         let comment_start_idx = idx;
 
-        // Preserves trailing comments of preceding section when separated from header by blanks:
-        // code -> comment -> blank -> [Next]
-        if trailing_blank_count > 0 && comment_start_idx > 0 {
-            let prev_line = &buf[comment_start_idx - 1];
-            if !prev_line.trim().is_empty() {
-                return Vec::new();
+        // Preserves comments belonging to the preceding section when separated from the next
+        // header by blank lines (both `sec_start -> comment -> blank -> [Next]` and
+        // `code -> comment -> blank -> [Next]`).
+        if trailing_blank_count > 0 {
+            if comment_start_idx > 0 {
+                if !buf[comment_start_idx - 1].trim().is_empty() {
+                    return (Vec::new(), had_trailing_blank);
+                }
+            } else if !allow_start_of_buf {
+                return (Vec::new(), had_trailing_blank);
             }
         }
 
         // Extract leading comments belonging to the next section.
         let leading = buf.drain(comment_start_idx..).collect::<Vec<_>>();
+        let had_blank_before = buf.last().is_some_and(|l| l.trim().is_empty());
 
-        // Strip remaining trailing blank lines.
-        while buf.last().map_or(false, |l| l.trim().is_empty()) {
+        // Strip remaining trailing blank lines so `blank_before` emits the single separator cleanly.
+        while buf.last().is_some_and(|l| l.trim().is_empty()) {
             buf.pop();
         }
 
-        leading
+        (leading, had_blank_before)
     }
 
     pub fn parse(content: &str) -> Self {
@@ -424,17 +592,30 @@ impl IniCstDocument {
             let trimmed = clean_line.trim();
 
             if trimmed.starts_with('[') {
-                let mut name_part = &trimmed[1..];
-                if name_part.ends_with(']') {
-                    name_part = &name_part[..name_part.len() - 1];
-                }
-                let name = name_part.trim();
+                let open_pos = line_str.find('[').unwrap();
+                let limit = comment_idx.unwrap_or(line_str.len());
+                let close_pos = line_str[open_pos + 1..limit].find(']').map(|rel| open_pos + 1 + rel);
+
+                let (name, header_comment) = if let Some(cpos) = close_pos {
+                    let parsed_name = line_str[open_pos + 1..cpos].trim();
+                    let between = &line_str[cpos + 1..limit];
+                    let hc = if between.trim().is_empty() {
+                        comment_idx.map(|idx| line_str[idx..].to_string())
+                    } else {
+                        Some(line_str[cpos + 1..].to_string())
+                    };
+                    (parsed_name, hc)
+                } else {
+                    let parsed_name = trimmed[1..].trim();
+                    let hc = comment_idx.map(|idx| line_str[idx..].to_string());
+                    (parsed_name, hc)
+                };
 
                 if !name.is_empty() {
-                    let leading_lines = if let Some(sec) = &mut current_section {
-                        Self::split_leading_lines(&mut sec.lines)
+                    let (leading_lines, blank_before) = if let Some(sec) = &mut current_section {
+                        Self::split_leading_lines(&mut sec.lines, false)
                     } else {
-                        Self::split_leading_lines(&mut pre_lines)
+                        Self::split_leading_lines(&mut pre_lines, true)
                     };
 
                     if let Some(sec) = current_section.take() {
@@ -442,9 +623,8 @@ impl IniCstDocument {
                     }
                     let mut sec = IniCstSection::new(name);
                     sec.leading_lines = leading_lines;
-                    if let Some(idx) = comment_idx {
-                        sec.header_comment = Some(line_str[idx..].to_string());
-                    }
+                    sec.blank_before = blank_before;
+                    sec.header_comment = header_comment;
                     current_section = Some(sec);
                     continue;
                 }
@@ -476,7 +656,7 @@ impl IniCstDocument {
             out.push_str(&self.line_ending);
         }
         for (i, sec) in self.sections.iter().enumerate() {
-            if i > 0 || !self.pre_lines.is_empty() {
+            if sec.blank_before && (i > 0 || !self.pre_lines.is_empty()) {
                 if !out.is_empty() && !out.ends_with(&format!("{}{}", self.line_ending, self.line_ending)) {
                     if out.ends_with(&self.line_ending) {
                         out.push_str(&self.line_ending);
@@ -522,9 +702,102 @@ impl IniCstDocument {
     }
 
     pub fn remove_section(&mut self, name: &str) -> bool {
-        let before_len = self.sections.len();
-        self.sections.retain(|s| !s.name.eq_ignore_ascii_case(name));
-        self.sections.len() != before_len
+        self.retain_sections(|s| !s.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn remove_section_at(&mut self, index: usize) -> bool {
+        let mut cur = 0usize;
+        self.retain_sections(|_| {
+            let keep = cur != index;
+            cur += 1;
+            keep
+        })
+    }
+
+    /// Retains sections matching `keep`, preserving detached comment banners and footers
+    /// that were separated from a removed section by blank lines or divider rules (`---`).
+    pub fn retain_sections<F>(&mut self, mut keep: F) -> bool
+    where
+        F: FnMut(&IniCstSection) -> bool,
+    {
+        self.retain_sections_by_index(|_, sec| keep(sec))
+    }
+
+    pub fn retain_sections_by_index<F>(&mut self, mut keep: F) -> bool
+    where
+        F: FnMut(usize, &IniCstSection) -> bool,
+    {
+        fn is_detached_comment_block(leading: &[String]) -> bool {
+            let has_comment = leading.iter().any(|l| l.trim_start().starts_with(';'));
+            if !has_comment {
+                return false;
+            }
+            leading.last().is_some_and(|l| l.trim().is_empty()) || leading.iter().any(|l| l.contains("---"))
+        }
+
+        let sections = std::mem::take(&mut self.sections);
+        let mut kept: Vec<IniCstSection> = Vec::with_capacity(sections.len());
+        let mut pending_comments: Vec<String> = Vec::new();
+        let mut pending_blank = false;
+        let mut removed = false;
+
+        for (sec_idx, mut sec) in sections.into_iter().enumerate() {
+            if !keep(sec_idx, &sec) {
+                removed = true;
+                pending_blank |= sec.blank_before;
+                if is_detached_comment_block(&sec.leading_lines) {
+                    if !pending_comments.is_empty() && pending_comments.last().is_some_and(|l| !l.trim().is_empty()) {
+                        pending_comments.push(String::new());
+                    }
+                    pending_comments.extend(sec.leading_lines);
+                }
+                continue;
+            }
+            if pending_blank {
+                sec.blank_before = true;
+                pending_blank = false;
+            }
+            if !pending_comments.is_empty() {
+                let mut combined = std::mem::take(&mut pending_comments);
+                if !sec.leading_lines.is_empty()
+                    && combined.last().is_some_and(|l| !l.trim().is_empty())
+                    && !sec.leading_lines[0].trim().is_empty()
+                {
+                    combined.push(String::new());
+                }
+                combined.extend(std::mem::take(&mut sec.leading_lines));
+                sec.leading_lines = combined;
+            }
+            kept.push(sec);
+        }
+
+        if !pending_comments.is_empty() {
+            while pending_comments.last().is_some_and(|l| l.trim().is_empty()) {
+                pending_comments.pop();
+            }
+            if !pending_comments.is_empty() {
+                if let Some(last) = kept.last_mut() {
+                    while last.lines.last().is_some_and(|l| l.trim().is_empty()) {
+                        last.lines.pop();
+                    }
+                    if !last.lines.is_empty() {
+                        last.lines.push(String::new());
+                    }
+                    last.lines.extend(pending_comments);
+                } else {
+                    while self.pre_lines.last().is_some_and(|l| l.trim().is_empty()) {
+                        self.pre_lines.pop();
+                    }
+                    if !self.pre_lines.is_empty() {
+                        self.pre_lines.push(String::new());
+                    }
+                    self.pre_lines.extend(pending_comments);
+                }
+            }
+        }
+
+        self.sections = kept;
+        removed
     }
 
     pub fn add_section(&mut self, name: &str) -> &mut IniCstSection {
@@ -651,11 +924,80 @@ impl IniCstDocument {
         crate::domain::sections::CommandListSectionView::new(sec)
     }
 
+    /// Collects all unique lowercased non-empty component prefixes declared in this document.
+    pub fn collect_component_prefixes(&self) -> HashSet<String> {
+        self.sections
+            .iter()
+            .filter_map(|s| s.component_prefix().map(|p| p.to_ascii_lowercase()))
+            .collect()
+    }
+
     /// Returns a typed view for the specified component override section.
     pub fn as_component_mut(&mut self, component_id: u32) -> Option<crate::domain::sections::ComponentSectionView<'_>> {
-        let sec_name = format!("TextureOverrideComponent{}", component_id);
-        self.get_section_mut(&sec_name)
+        self.as_component_in_prefix_mut(None, component_id)
+    }
+
+    /// Returns a typed view for the component override section scoped to `prefix`.
+    /// Prefers exact unsuffixed `[TextureOverride*Component<N>]`, falling back to `_LOD0`/suffixed sections.
+    pub fn as_component_in_prefix_mut(
+        &mut self,
+        prefix: Option<&str>,
+        component_id: u32,
+    ) -> Option<crate::domain::sections::ComponentSectionView<'_>> {
+        let exact_name = IniCstSection::component_section_name(prefix, component_id);
+        let match_idx = self
+            .sections
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(&exact_name))
+            .or_else(|| {
+                self.sections.iter().position(|s| {
+                    IniCstSection::parse_component_header(&s.name).is_some_and(|(sec_pref, cid)| {
+                        cid == component_id
+                            && match (sec_pref, prefix) {
+                                (None, None) => true,
+                                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                _ => false,
+                            }
+                            && !s.has_non_zero_lod_suffix()
+                    })
+                })
+            })
+            .or_else(|| {
+                self.sections.iter().position(|s| {
+                    IniCstSection::parse_component_header(&s.name).is_some_and(|(sec_pref, cid)| {
+                        cid == component_id
+                            && match (sec_pref, prefix) {
+                                (None, None) => true,
+                                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                _ => false,
+                            }
+                    })
+                })
+            })?;
+        self.sections
+            .get_mut(match_idx)
             .map(|s| crate::domain::sections::ComponentSectionView::new(s, component_id))
+    }
+
+    /// Invokes `visitor` on every component section matching `(prefix, component_id)`,
+    /// handling suffixed (`_LOD0`) and duplicate component headers consistently.
+    pub fn for_each_component_in_prefix_mut<F>(&mut self, prefix: Option<&str>, component_id: u32, mut visitor: F)
+    where
+        F: FnMut(crate::domain::sections::ComponentSectionView<'_>),
+    {
+        for sec in &mut self.sections {
+            let matches = IniCstSection::parse_component_header(&sec.name).is_some_and(|(sec_pref, cid)| {
+                cid == component_id
+                    && match (sec_pref, prefix) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        _ => false,
+                    }
+            });
+            if matches {
+                visitor(crate::domain::sections::ComponentSectionView::new(sec, component_id));
+            }
+        }
     }
 
     /// Returns a typed view for the specified [Resource] section.
@@ -749,7 +1091,10 @@ impl IniCstDocument {
                 }
 
                 if min_offset != usize::MAX {
-                    comp_map.insert(comp_id as u8, (max_end_offset - min_offset, min_offset));
+                    let key = comp_id as u8;
+                    if !comp_map.contains_key(&key) || !sec.has_non_zero_lod_suffix() {
+                        comp_map.insert(key, (max_end_offset - min_offset, min_offset));
+                    }
                 }
             }
         }
@@ -800,7 +1145,10 @@ impl IniCstDocument {
             }
 
             if min_offset != usize::MAX {
-                comp_map.insert(comp_id as u8, (max_end_offset - min_offset, min_offset));
+                let key = comp_id as u8;
+                if !comp_map.contains_key(&key) || !sec.has_non_zero_lod_suffix() {
+                    comp_map.insert(key, (max_end_offset - min_offset, min_offset));
+                }
             }
         }
 
@@ -831,12 +1179,16 @@ impl IniCstDocument {
         let mut offsets = HashMap::new();
         for sec in &self.sections {
             if let Some(comp_id) = sec.component_id() {
+                let key = comp_id as u8;
+                if offsets.contains_key(&key) && sec.has_non_zero_lod_suffix() {
+                    continue;
+                }
                 for line in &sec.lines {
                     let (k, v, _) = parse_line_ref(line);
-                    if let (Some(key), Some(val)) = (k, v) {
-                        if key.to_ascii_lowercase().ends_with("vg_offset") {
+                    if let (Some(key_str), Some(val)) = (k, v) {
+                        if key_str.to_ascii_lowercase().ends_with("vg_offset") {
                             if let Ok(offset_val) = val.trim().parse::<u16>() {
-                                offsets.insert(comp_id as u8, offset_val);
+                                offsets.insert(key, offset_val);
                             }
                         }
                     }
@@ -1144,6 +1496,150 @@ $\WWMIv1\shapekey_id = 161
         assert!(parsed.contains(&108));
         assert!(parsed.contains(&161));
         assert!(!parsed.contains(&120));
+    }
+
+    #[test]
+    fn retain_sections_preserves_detached_banners_and_wwmi_footer_comments() {
+        let ini = "\
+[HeaderSec]
+k = 1
+
+; Shading: Textures -------------------------
+
+[RemovedFirst]
+hash = 11111111
+
+; glued dead note
+[RemovedGlued]
+hash = 44444444
+
+[KeptTexture]
+hash = 22222222
+
+; Autogenerated -------------------------
+
+; This mod.ini was generated by WWMI Tools Blender addon v1.7.3
+
+; XXMI Launcher GitHub: https://github.com/SpectrumQT/XXMI-Launcher
+; SHA256 CHECKSUM: deadbeef
+
+[RemovedTrailing]
+hash = 33333333
+";
+        let mut doc = IniCstDocument::parse(ini);
+        assert!(doc.retain_sections(|s| !s.name.starts_with("Removed")));
+        let rendered = doc.to_string();
+
+        assert!(
+            rendered.contains("; Shading: Textures -------------------------"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("glued dead note"), "{rendered}");
+        assert!(rendered.contains("[KeptTexture]"), "{rendered}");
+        assert!(
+            rendered.contains("; Autogenerated -------------------------"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("; This mod.ini was generated by WWMI Tools Blender addon v1.7.3"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("; XXMI Launcher GitHub: https://github.com/SpectrumQT/XXMI-Launcher"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("; SHA256 CHECKSUM: deadbeef"), "{rendered}");
+        assert!(!rendered.contains("[RemovedFirst]"), "{rendered}");
+        assert!(!rendered.contains("[RemovedGlued]"), "{rendered}");
+        assert!(!rendered.contains("[RemovedTrailing]"), "{rendered}");
+    }
+
+    #[test]
+    fn preserves_adjacent_empty_sections_and_commented_section_bodies_without_extra_blanks() {
+        let ini = "\
+[ResourceMergedSkeletonRemap]
+[ResourceExtraMergedSkeletonRemap]
+
+[ResourceModDesc]
+; type = Buffer
+; data = \"Empty\"
+
+[ResourceModLink]
+type = Buffer
+";
+        let mut doc = IniCstDocument::parse(ini);
+        assert_eq!(doc.to_string(), ini);
+
+        // Programmatically inserted sections still receive a blank separator line.
+        let mut filter = super::IniCstSection::new("FilterNew");
+        filter.lines.push("match_format = BC7_UNORM".to_string());
+        doc.insert_section_after("ResourceModLink", filter);
+        let rendered = doc.to_string();
+        assert!(rendered.contains("type = Buffer\n\n[FilterNew]"), "{rendered}");
+        assert!(
+            rendered.contains("[ResourceMergedSkeletonRemap]\n[ResourceExtraMergedSkeletonRemap]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[ResourceModDesc]\n; type = Buffer\n; data = \"Empty\"\n\n[ResourceModLink]"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn remove_section_at_preserves_multi_paragraph_wwmi_footer() {
+        let ini = "\
+[ResourceShapeKeyVertexOffsetBuffer]
+type = Buffer
+
+; Autogenerated -------------------------
+
+; This mod.ini was automatically generated by WWMI Tools Blender addon v1.4.1
+
+; XXMI Launcher GameBanana: https://gamebanana.com/tools/17252
+; SHA256 CHECKSUM: b424a656
+
+[TextureOverrideYangyangPosition_LOD]
+hash = 08bbee12
+
+[TextureOverrideYangyangPosition_LOD_0]
+hash = bba349e7
+";
+        let mut doc = IniCstDocument::parse(ini);
+        assert!(doc.remove_section_at(2));
+        assert!(doc.remove_section_at(1));
+        let rendered = doc.to_string();
+
+        assert!(
+            rendered.contains("; Autogenerated -------------------------"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("; This mod.ini was automatically generated by WWMI Tools Blender addon v1.4.1"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("; XXMI Launcher GameBanana: https://gamebanana.com/tools/17252"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("; SHA256 CHECKSUM: b424a656"), "{rendered}");
+        assert!(!rendered.contains("08bbee12"), "{rendered}");
+        assert!(!rendered.contains("bba349e7"), "{rendered}");
+    }
+
+    #[test]
+    fn section_header_with_inline_suffix_roundtrips_without_extra_bracket() {
+        let ini = "\
+[CustomShaderTransparencyCloth1]body_tag
+blend = ADD BLEND_FACTOR INV_BLEND_FACTOR
+
+[ResourceTexture2] tag]; note
+filename = Textures/cloth.dds
+";
+        let doc = IniCstDocument::parse(ini);
+        assert_eq!(doc.sections[0].name, "CustomShaderTransparencyCloth1");
+        assert_eq!(doc.sections[1].name, "ResourceTexture2");
+        assert_eq!(doc.to_string(), ini);
     }
 }
 

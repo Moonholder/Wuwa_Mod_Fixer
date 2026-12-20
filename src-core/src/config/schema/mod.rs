@@ -112,6 +112,7 @@ pub struct CharacterConfig {
     pub stride_fix: Option<StrideFix>,
     pub shapekey_fix: Option<ShapeKeyFixConfig>,
     pub skip_components: Option<Vec<u8>>,
+    pub skip_overrides: Option<Vec<String>>,
     pub materialmap_adapt: Option<Vec<MaterialmapAdaptRule>>,
     pub fallback_masks: Option<Vec<FallbackMaskRule>>,
     #[serde(alias = "rover_hair_fix")]
