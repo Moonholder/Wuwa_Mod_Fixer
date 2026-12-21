@@ -92,16 +92,24 @@ pub fn find_rule<'a>(configs: &'a HashMap<String, CharacterConfig>, rule_id: &st
         .find(|rule| rule.rule_id == rule_id)
 }
 
-/// Resolves a batch of phase-2 decisions.
+/// Detailed result returned by phase-2 slot-overlap resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotResolveOutcome {
+    pub touched: usize,
+    pub changed: usize,
+    pub modified_inis: Vec<String>,
+}
+
+/// Resolves a batch of phase-2 decisions and returns touched/changed counts plus modified INI paths.
 ///
 /// `shift_ids` are interpreted as "old version, shift them", `keep_ids` as
 /// "new version, keep and pin". Every item reuses `session_ts`.
-pub fn resolve_session(
+pub fn resolve_session_detailed(
     session_ts: &str,
     configs: &HashMap<String, CharacterConfig>,
     shift_ids: &[String],
     keep_ids: &[String],
-) -> Result<(usize, usize), FixerError> {
+) -> Result<SlotResolveOutcome, FixerError> {
     let manifest = load_session_manifest(session_ts).ok_or_else(|| {
         FixerError::IoError(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -114,6 +122,8 @@ pub fn resolve_session(
 
     let mut changed = 0usize;
     let mut touched = 0usize;
+    let mut modified_inis = Vec::new();
+    let mut seen_modified = HashSet::new();
     for item in &manifest.items {
         let decision = if shift_set.contains(item.item_id.as_str()) {
             Some(OverlapDecision::Shift)
@@ -136,6 +146,10 @@ pub fn resolve_session(
         };
         if resolve_ambiguous_item(item, rule, config, decision, session_ts)? {
             changed += 1;
+            let norm_key = item.abs_ini_path.replace('\\', "/").to_ascii_lowercase();
+            if seen_modified.insert(norm_key) {
+                modified_inis.push(item.abs_ini_path.clone());
+            }
         }
         touched += 1;
     }
@@ -143,5 +157,23 @@ pub fn resolve_session(
     if touched > 0 {
         clear_session_manifest(session_ts);
     }
-    Ok((touched, changed))
+    Ok(SlotResolveOutcome {
+        touched,
+        changed,
+        modified_inis,
+    })
+}
+
+/// Resolves a batch of phase-2 decisions.
+///
+/// `shift_ids` are interpreted as "old version, shift them", `keep_ids` as
+/// "new version, keep and pin". Every item reuses `session_ts`.
+pub fn resolve_session(
+    session_ts: &str,
+    configs: &HashMap<String, CharacterConfig>,
+    shift_ids: &[String],
+    keep_ids: &[String],
+) -> Result<(usize, usize), FixerError> {
+    let outcome = resolve_session_detailed(session_ts, configs, shift_ids, keep_ids)?;
+    Ok((outcome.touched, outcome.changed))
 }

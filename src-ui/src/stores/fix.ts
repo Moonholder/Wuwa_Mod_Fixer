@@ -122,6 +122,15 @@ export const useFixStore = defineStore('fix', {
       this.lastVerifyReport = null
     },
 
+    clearReports() {
+      if (this.isProcessing) return
+      this.summary = null
+      this.lastReport = null
+      this.lastVerifyReport = null
+      this.activeRightTab = 'console'
+      this.resetSlotSession()
+    },
+
     buildDiagnosticExportText(): string {
       const lines = this.logs.map((l) => {
         if (l.rawText) return l.rawText
@@ -362,11 +371,17 @@ export const useFixStore = defineStore('fix', {
         else keepIds.push(item.item_id)
       }
       try {
-        const res = await invoke<{ session_ts: string; touched: number; changed: number }>('resolve_ambiguous_slots', {
+        const res = await invoke<{
+          session_ts: string
+          touched: number
+          changed: number
+          modified_inis?: string[]
+        }>('resolve_ambiguous_slots', {
           sessionTs: this.slotSessionTs,
           shiftIds,
           keepIds,
         })
+        this._syncReportAfterSlotResolve(res.modified_inis ?? [])
         this.pushLog('INFO', `✓ ${i18n.global.t('slot.done', { changed: res.changed, touched: res.touched })}`)
         this.resetSlotSession()
         return true
@@ -376,6 +391,71 @@ export const useFixStore = defineStore('fix', {
       } finally {
         this.isApplyingSlot = false
       }
+    },
+
+    _syncReportAfterSlotResolve(modifiedInis: string[]) {
+      const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase()
+      const report = this.lastReport
+      if (!report) {
+        if (this.summary) {
+          this.summary = { ...this.summary, ambiguous_items: [] }
+        }
+        return
+      }
+
+      let newlyModifiedCount = 0
+      const updatedPackages = report.packages.map((pkg) => {
+        const pkgRootNorm = norm(pkg.root_dir).replace(/\/+$/, '')
+        const matchedPaths = modifiedInis.filter((iniPath) => {
+          const iniNorm = norm(iniPath)
+          if (pkg.modified_inis.some((p) => norm(p) === iniNorm)) return true
+          if (pkg.skipped_inis.some((p) => norm(p) === iniNorm)) return true
+          return !!pkgRootNorm && iniNorm.startsWith(pkgRootNorm + '/')
+        })
+        if (matchedPaths.length === 0) return pkg
+
+        const nextModified = [...pkg.modified_inis]
+        let nextSkipped = [...pkg.skipped_inis]
+        for (const iniPath of matchedPaths) {
+          const iniNorm = norm(iniPath)
+          const alreadyModified = nextModified.some((p) => norm(p) === iniNorm)
+          if (!alreadyModified) {
+            nextModified.push(iniPath)
+            const beforeLen = nextSkipped.length
+            nextSkipped = nextSkipped.filter((p) => norm(p) !== iniNorm)
+            if (nextSkipped.length < beforeLen || pkg.status === 'skipped') {
+              newlyModifiedCount += 1
+            }
+          }
+        }
+
+        const nextFixers = pkg.applied_fixers.includes('SlotFixer')
+          ? pkg.applied_fixers
+          : [...pkg.applied_fixers, 'SlotFixer']
+        const nextStatus = pkg.status === 'skipped' ? 'fixed' : pkg.status
+
+        return {
+          ...pkg,
+          status: nextStatus,
+          applied_fixers: nextFixers,
+          modified_inis: nextModified,
+          skipped_inis: nextSkipped,
+        }
+      })
+
+      const nextSummary: FixSummaryPayload = {
+        ...report.summary,
+        success_count: report.summary.success_count + newlyModifiedCount,
+        skipped_count: Math.max(0, report.summary.skipped_count - newlyModifiedCount),
+        ambiguous_items: [],
+      }
+
+      this.lastReport = {
+        ...report,
+        summary: nextSummary,
+        packages: updatedPackages,
+      }
+      this.summary = nextSummary
     },
 
     async cancelFix() {

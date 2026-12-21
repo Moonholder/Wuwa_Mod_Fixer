@@ -6,6 +6,7 @@ pub mod context;
 pub mod control_flow;
 pub mod cst;
 pub mod dhash_lifecycle;
+pub mod editor;
 pub mod embedded_assets;
 pub mod filter_registry;
 pub mod invariant_verifier;

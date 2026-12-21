@@ -15,7 +15,7 @@ use walkdir::WalkDir;
 
 use super::reports::{
     AssetChange, AssetChangeKind, Diagnostic, DiagnosticSeverity, FixReport, ModPackageReport, ModPackageStatus,
-    diagnostics_from_invariant_report,
+    diagnostics_from_invariant_report, diagnostics_from_invariant_report_with_content,
 };
 use crate::{
     config::{CharacterConfig, CharacterDHashIndex, SharedTextureNode, try_config},
@@ -283,6 +283,8 @@ impl ModFixer {
                             message: err_msg.clone(),
                             path: Some(doc.path.clone()),
                             section: None,
+                            line: None,
+                            end_line: None,
                         });
                         self.event_sink.emit(PipelineEvent::FileError {
                             path: doc.path.display().to_string(),
@@ -304,7 +306,17 @@ impl ModFixer {
                             }
                         }
                         if let Some(ref inv_report) = doc.invariant_report {
-                            diagnostics.extend(diagnostics_from_invariant_report(&doc.path, inv_report));
+                            let rendered = if doc.ini_modified {
+                                Some(doc.ini.to_string())
+                            } else {
+                                None
+                            };
+                            let raw = rendered.as_deref().unwrap_or(doc.original_content.as_str());
+                            diagnostics.extend(diagnostics_from_invariant_report_with_content(
+                                &doc.path,
+                                inv_report,
+                                Some(raw),
+                            ));
                         }
 
                         if doc.ini_modified || doc.asset_modified {

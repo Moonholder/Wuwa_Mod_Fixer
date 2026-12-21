@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useFixStore } from '../stores/fix'
+import { useEditorStore } from '../stores/editor'
 import type { ModPackageReportPayload, ModPackageStatus } from '../types/ipc'
 
 type PackageFilter = 'all' | 'changed' | 'issues' | 'skipped'
@@ -13,6 +14,7 @@ const emit = defineEmits<{
 }>()
 
 const fix = useFixStore()
+const editor = useEditorStore()
 const expandedPackages = ref<Record<string, boolean>>({})
 const statusFilter = ref<PackageFilter>('all')
 const searchQuery = ref('')
@@ -231,17 +233,23 @@ async function openPackageFolder(path: string) {
             :key="file.path"
             class="p-2.5 rounded-lg bg-zinc-50 dark:bg-[#08090d] border border-zinc-200/70 dark:border-white/5 space-y-1.5"
           >
-            <div class="text-[11px] font-mono font-semibold text-zinc-700 dark:text-zinc-200 break-all select-text">
+            <button
+              @click="editor.openWorkbench({ packageOrFilePath: file.path, tab: 'code', focusFile: file.path, line: 1 })"
+              class="text-left text-[11px] font-mono font-semibold text-zinc-700 dark:text-zinc-200 hover:text-sky-600 dark:hover:text-sky-400 break-all cursor-pointer"
+            >
               {{ file.path }}
-            </div>
-            <div
+            </button>
+            <button
               v-for="(diag, idx) in file.diagnostics"
               :key="idx"
-              class="text-[10.5px] font-mono select-text"
+              @click="editor.openWorkbench({ packageOrFilePath: file.path, tab: 'code', focusFile: file.path, line: diag.line ?? 1 })"
+              class="block w-full text-left text-[10.5px] font-mono hover:underline cursor-pointer"
               :class="diag.severity === 'error' ? 'text-rose-500' : 'text-amber-500'"
             >
-              [{{ diag.severity.toUpperCase() }}] {{ diag.code }}<span v-if="diag.section"> [{{ diag.section }}]</span>: {{ diag.message }}
-            </div>
+              [{{ diag.severity.toUpperCase() }}]
+              <span v-if="diag.line" class="text-sky-600 dark:text-sky-400">L{{ diag.line }} </span>
+              {{ diag.code }}<span v-if="diag.section"> [{{ diag.section }}]</span>: {{ diag.message }}
+            </button>
           </div>
         </div>
       </div>
@@ -436,6 +444,13 @@ async function openPackageFolder(path: string) {
               <span>{{ pkg.modified_inis.length }} INI</span>
               <span v-if="pkg.asset_changes.length > 0">{{ pkg.asset_changes.length }} AST</span>
               <button
+                @click.stop="editor.openWorkbench({ packageOrFilePath: pkg.root_dir, tab: 'visual' })"
+                :title="$t('editor.inspect_package_hint')"
+                class="px-2 py-0.5 rounded-md border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 text-sky-600 dark:text-sky-300 text-[10px] font-sans font-semibold cursor-pointer transition-colors"
+              >
+                {{ $t('editor.inspect_btn') }}
+              </button>
+              <button
                 @click.stop="openPackageFolder(pkg.root_dir)"
                 :title="$t('slot.open_folder_hint')"
                 class="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
@@ -465,28 +480,44 @@ async function openPackageFolder(path: string) {
             <div v-if="pkg.modified_inis.length > 0" class="space-y-1 font-mono text-[10.5px]">
               <div class="text-zinc-400 font-sans font-semibold">{{ $t('workbench.modified_inis') }}:</div>
               <div class="flex flex-wrap gap-1.5">
-                <span
+                <button
                   v-for="iniPath in pkg.modified_inis"
                   :key="iniPath"
-                  class="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 select-text"
-                  :title="iniPath"
+                  @click="
+                    editor.openWorkbench({
+                      packageOrFilePath: pkg.root_dir,
+                      tab: 'diff',
+                      focusFile: iniPath,
+                      diffMode: fix.lastReport?.dry_run ? 'dry_run_preview' : 'latest_backup',
+                      backupGroupKey: fix.lastReport?.dry_run ? null : (fix.lastReport?.summary.session_ts || null),
+                    })
+                  "
+                  class="px-1.5 py-0.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 hover:border-emerald-500/45 cursor-pointer transition-colors"
+                  :title="`${iniPath} (${$t('editor.view_diff_hint')})`"
                 >
                   {{ relativeToPackage(iniPath, pkg.root_dir) }}
-                </span>
+                </button>
               </div>
             </div>
 
             <div v-if="pkg.failed_inis.length > 0" class="space-y-1 font-mono text-[10.5px]">
               <div class="text-rose-500 font-sans font-semibold">{{ $t('workbench.failed_inis') }}:</div>
               <div class="flex flex-wrap gap-1.5">
-                <span
+                <button
                   v-for="iniPath in pkg.failed_inis"
                   :key="iniPath"
-                  class="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-600 dark:text-rose-300 border border-rose-500/20 select-text"
+                  @click="
+                    editor.openWorkbench({
+                      packageOrFilePath: pkg.root_dir,
+                      tab: 'code',
+                      focusFile: iniPath,
+                    })
+                  "
+                  class="px-1.5 py-0.5 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 border border-rose-500/20 hover:border-rose-500/45 cursor-pointer transition-colors"
                   :title="iniPath"
                 >
                   {{ relativeToPackage(iniPath, pkg.root_dir) }}
-                </span>
+                </button>
               </div>
             </div>
 
@@ -504,14 +535,27 @@ async function openPackageFolder(path: string) {
               <div
                 v-for="(diag, dIdx) in pkg.diagnostics"
                 :key="dIdx"
-                class="p-2 rounded-lg border text-[11px] font-mono select-text"
-                :class="
+                @click="
+                  diag.path &&
+                    editor.openWorkbench({
+                      packageOrFilePath: pkg.root_dir,
+                      tab: 'code',
+                      focusFile: diag.path,
+                      line: diag.line ?? 1,
+                    })
+                "
+                class="p-2 rounded-lg border text-[11px] font-mono select-text transition-colors"
+                :class="[
                   diag.severity === 'error'
                     ? 'bg-rose-500/10 border-rose-500/25 text-rose-600 dark:text-rose-300'
-                    : 'bg-amber-500/10 border-amber-500/25 text-amber-600 dark:text-amber-300'
-                "
+                    : 'bg-amber-500/10 border-amber-500/25 text-amber-600 dark:text-amber-300',
+                  diag.path ? 'cursor-pointer hover:brightness-110' : '',
+                ]"
               >
                 <span class="font-bold">[{{ diag.severity.toUpperCase() }}]</span>
+                <span v-if="diag.line" class="ml-1 px-1 py-0.2 rounded bg-sky-500/20 text-sky-600 dark:text-sky-300 text-[9.5px]">
+                  L{{ diag.line }}
+                </span>
                 {{ diag.code }}
                 <span v-if="diag.section"> [{{ diag.section }}]</span>: {{ diag.message }}
               </div>

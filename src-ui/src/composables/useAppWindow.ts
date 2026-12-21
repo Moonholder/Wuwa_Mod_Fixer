@@ -4,10 +4,12 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { useSettingsStore } from '../stores/settings'
 import { useAppStore } from '../stores/app'
+import { useEditorStore } from '../stores/editor'
 
 export function useAppWindow() {
   const settings = useSettingsStore()
   const app = useAppStore()
+  const editor = useEditorStore()
   const appWindow = getCurrentWindow()
 
   const os = ref('windows')
@@ -64,8 +66,13 @@ export function useAppWindow() {
       unlistenDrop = await listen<{ paths: string[] }>('tauri://drag-drop', async (event) => {
         app.isDragging = false
         if (event.payload?.paths?.length > 0) {
-          settings.last_folder = event.payload.paths[0]
+          const droppedPath = event.payload.paths[0]
+          const prevFolder = settings.last_folder
+          settings.last_folder = droppedPath
           await settings.save()
+          if (prevFolder && droppedPath.toLowerCase() === prevFolder.toLowerCase()) {
+            await editor.handleWorkspaceFolderChange(droppedPath, true)
+          }
           if (app.currentView !== 'main') {
             app.currentView = 'main'
           }

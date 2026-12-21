@@ -1,7 +1,12 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { useEditorStore } from '../../stores/editor'
 import type { BackupGroupPayload, PackageBackupSummaryPayload } from '../../types/ipc'
-import { formatGroupKey, groupFilesByDir } from '../../utils/backupFormat'
+import { formatGroupKey, splitPackageDisplayName } from '../../utils/backupFormat'
+import BackupFileTree from './BackupFileTree.vue'
+
+const editor = useEditorStore()
 
 const props = defineProps<{
   packages: PackageBackupSummaryPayload[]
@@ -16,18 +21,57 @@ const emit = defineEmits<{
   'confirm-rollback': [pkg: PackageBackupSummaryPayload]
 }>()
 
+const expandedRoots = ref<Record<string, boolean>>({})
+
+function toggleExpanded(packageRoot: string) {
+  expandedRoots.value = {
+    ...expandedRoots.value,
+    [packageRoot]: !expandedRoots.value[packageRoot],
+  }
+}
+
+function activeGroupKey(pkg: PackageBackupSummaryPayload): string {
+  return props.selectedGroups[pkg.package_root] || pkg.latest_group_key
+}
+
 function activePackageGroup(pkg: PackageBackupSummaryPayload): BackupGroupPayload | undefined {
-  const key = props.selectedGroups[pkg.package_root] || pkg.latest_group_key
+  const key = activeGroupKey(pkg)
   return pkg.groups.find((g) => g.group_key === key) || pkg.groups[0]
 }
 
-function isLatestSelected(pkg: PackageBackupSummaryPayload): boolean {
-  const key = props.selectedGroups[pkg.package_root] || pkg.latest_group_key
-  return key === pkg.latest_group_key
+function isHistoricalSelected(pkg: PackageBackupSummaryPayload): boolean {
+  return activeGroupKey(pkg) !== pkg.latest_group_key
 }
 
 function onSelectGroup(packageRoot: string, event: Event) {
   emit('select-group', packageRoot, (event.target as HTMLSelectElement).value)
+}
+
+function firstIniInActiveGroup(pkg: PackageBackupSummaryPayload): string | undefined {
+  return activePackageGroup(pkg)?.files.find((f) =>
+    f.original_path.toLowerCase().endsWith('.ini')
+  )?.original_path
+}
+
+function compactFileLabel(pkg: PackageBackupSummaryPayload): string {
+  const files = activePackageGroup(pkg)?.files ?? []
+  if (files.length === 0) return ''
+  const primary =
+    files.find((f) => f.original_path.toLowerCase().endsWith('.ini')) || files[0]
+  const parts = primary.original_path.split(/[\\/]/)
+  const firstName = parts[parts.length - 1] || primary.original_path
+  if (files.length === 1) return firstName
+  return `${firstName} +${files.length - 1}`
+}
+
+function openDiffForFile(pkg: PackageBackupSummaryPayload, filePath: string) {
+  editor.openWorkbench({
+    packageOrFilePath: pkg.package_root,
+    tab: 'diff',
+    focusFile: filePath,
+    diffMode: 'latest_backup',
+    backupGroupKey: activeGroupKey(pkg),
+  })
 }
 
 async function openPackageFolder(path: string) {
@@ -40,106 +84,173 @@ async function openPackageFolder(path: string) {
 </script>
 
 <template>
-  <div class="space-y-3">
+  <div class="space-y-1.5">
     <div
       v-for="pkg in packages"
       :key="pkg.package_root"
-      class="bg-white/70 dark:bg-[#101115]/60 rounded-[10px] border shadow-sm overflow-hidden transition-all duration-200"
-      :class="pendingPackageRoot === pkg.package_root ? 'border-amber-400/80 dark:border-amber-500/50 ring-1 ring-amber-400/20' : 'border-zinc-200/80 dark:border-white/5'"
+      class="bg-white dark:bg-[#161922]/90 rounded-lg border transition-colors duration-150 overflow-hidden"
+      :class="
+        pendingPackageRoot === pkg.package_root
+          ? 'border-amber-400/80 dark:border-amber-500/50 ring-1 ring-amber-400/20'
+          : 'border-zinc-200/80 dark:border-white/[0.07] hover:bg-zinc-50/60 dark:hover:bg-[#1a1e28] hover:border-zinc-300 dark:hover:border-white/[0.12]'
+      "
     >
-      <div class="p-3.5 flex flex-col gap-2.5">
-        <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-zinc-100 dark:border-zinc-800/60">
-          <div class="min-w-0 flex-1 space-y-1.5">
-            <div class="flex items-center gap-1.5 min-w-0">
-              <span class="text-xs font-bold text-zinc-800 dark:text-zinc-100 truncate select-text" :title="pkg.package_root">
-                {{ pkg.display_name }}
-              </span>
-              <button
-                @click.stop="openPackageFolder(pkg.package_root)"
-                :title="$t('slot.open_folder_hint')"
-                class="p-0.5 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 shrink-0 transition-colors"
-              >
-                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
-                </svg>
-              </button>
-            </div>
+      <div class="px-3 py-2 flex flex-col gap-1.5">
+        <!-- Row 1: Full-width uniform single-line title + quiet folder icon -->
+        <div class="flex items-center justify-between gap-2 min-w-0">
+          <button
+            @click="toggleExpanded(pkg.package_root)"
+            class="min-w-0 flex-1 flex items-center gap-1.5 text-left group cursor-pointer"
+            :title="pkg.package_root"
+            :aria-expanded="!!expandedRoots[pkg.package_root]"
+          >
+            <svg
+              class="w-3.5 h-3.5 text-zinc-400 group-hover:text-zinc-700 dark:group-hover:text-zinc-200 transition-transform duration-150 shrink-0"
+              :class="{ 'rotate-90': expandedRoots[pkg.package_root] }"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+            </svg>
 
-            <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[12.5px] font-medium text-zinc-800 dark:text-zinc-100/90 truncate select-text">
+              {{ splitPackageDisplayName(pkg.display_name).leaf }}
+            </span>
+
+            <span
+              v-if="splitPackageDisplayName(pkg.display_name).parent"
+              class="text-[11px] text-zinc-500 dark:text-zinc-400 truncate shrink min-w-0"
+            >
+              · {{ splitPackageDisplayName(pkg.display_name).parent }}
+            </span>
+          </button>
+
+          <button
+            @click.stop="openPackageFolder(pkg.package_root)"
+            :title="$t('slot.open_folder_hint')"
+            class="p-1 -mr-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-white/[0.06] shrink-0 transition-colors cursor-pointer"
+          >
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.8">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Row 2: Compact version selector + .ini-first file summary (left) | Actions (right) -->
+        <div class="pl-5 flex items-center justify-between gap-2 min-w-0">
+          <div class="flex items-center gap-1.5 min-w-0 flex-1">
+            <div v-if="pkg.groups.length > 1" class="relative inline-flex items-center shrink-0">
               <select
-                v-if="pkg.groups.length > 1"
-                :value="selectedGroups[pkg.package_root] || pkg.latest_group_key"
+                :value="activeGroupKey(pkg)"
                 @change="onSelectGroup(pkg.package_root, $event)"
-                class="font-mono text-[10px] font-bold text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-950/40 px-2 py-0.5 rounded border border-sky-200/50 dark:border-sky-500/20 shadow-sm focus:outline-none focus:border-sky-400 cursor-pointer"
+                class="appearance-none font-mono text-[10.5px] pl-2 pr-5 py-0.5 rounded border transition-all focus:outline-none cursor-pointer"
+                :class="
+                  isHistoricalSelected(pkg)
+                    ? 'text-amber-700 dark:text-amber-300 bg-amber-500/10 border-amber-500/30 focus:border-amber-400 focus:ring-2 focus:ring-amber-500/20'
+                    : 'text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 dark:bg-white/[0.05] border-zinc-200/80 dark:border-white/[0.08] hover:border-zinc-300 dark:hover:border-white/[0.15] focus:border-sky-400 focus:ring-2 focus:ring-sky-500/20'
+                "
               >
-                <option v-for="g in pkg.groups" :key="g.group_key" :value="g.group_key" class="bg-white dark:bg-zinc-900 text-zinc-800 dark:text-zinc-100">
-                  {{ formatGroupKey(g.group_key) }} ({{ g.files.length }})
+                <option
+                  v-for="g in pkg.groups"
+                  :key="g.group_key"
+                  :value="g.group_key"
+                  class="bg-white dark:bg-zinc-900 text-zinc-800 dark:text-zinc-100"
+                >
+                  {{ formatGroupKey(g.group_key) }}
                 </option>
               </select>
-              <span v-else class="font-mono text-[10px] font-bold text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-950/40 px-2 py-0.5 rounded border border-sky-200/50 dark:border-sky-500/20 shadow-sm leading-relaxed">
-                {{ formatGroupKey(pkg.latest_group_key) }}
-              </span>
-
-              <span class="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 border border-zinc-200/80 dark:border-zinc-700/60 leading-none select-none">
-                {{ $t('rollback.file_count', { n: activePackageGroup(pkg)?.files.length ?? pkg.total_files }) }}
-              </span>
-
-              <span v-if="isLatestSelected(pkg)" class="px-1.5 py-0.5 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 text-[9px] font-black rounded uppercase tracking-wider leading-none select-none border border-emerald-500/20">
-                {{ $t('rollback.latest_state') || 'Latest' }}
-              </span>
+              <svg
+                class="w-3 h-3 absolute right-1.5 pointer-events-none"
+                :class="isHistoricalSelected(pkg) ? 'text-amber-500' : 'text-zinc-400'"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+              </svg>
             </div>
+            <span
+              v-else
+              class="font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400 shrink-0"
+            >
+              {{ formatGroupKey(pkg.latest_group_key) }}
+            </span>
+
+            <span class="text-zinc-300 dark:text-zinc-600 select-none shrink-0">·</span>
+
+            <button
+              @click="toggleExpanded(pkg.package_root)"
+              class="text-[10.5px] text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors truncate font-mono min-w-0 cursor-pointer"
+              :title="$t('rollback.file_count', { n: activePackageGroup(pkg)?.files.length ?? pkg.total_files })"
+            >
+              {{ compactFileLabel(pkg) }}
+            </button>
           </div>
 
-          <div class="flex items-center gap-1.5 justify-end shrink-0 select-none">
-            <div v-if="pendingPackageRoot === pkg.package_root" class="flex gap-1.5">
+          <div class="flex items-center gap-1 shrink-0 select-none">
+            <template v-if="pendingPackageRoot === pkg.package_root">
               <button
                 :disabled="busy"
                 @click="emit('confirm-rollback', pkg)"
-                class="px-3 py-1.5 bg-rose-600 text-white rounded-[8px] text-[11px] font-medium transition-all shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_1px_2px_rgba(0,0,0,0.1)] active:scale-[0.98] hover:bg-rose-500 disabled:opacity-50 disabled:pointer-events-none"
+                class="px-2.5 py-1 bg-rose-600 text-white rounded-md text-[11px] font-medium transition-colors hover:bg-rose-500 active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none cursor-pointer"
               >
                 {{ $t('rollback.confirm_restore') || 'Confirm' }}
               </button>
               <button
                 :disabled="busy"
                 @click="emit('request-rollback', null)"
-                class="px-3 py-1.5 bg-white dark:bg-[#1f2128] border border-zinc-200/80 dark:border-white/5 hover:bg-zinc-50 dark:hover:bg-[#252830] text-zinc-700 dark:text-zinc-200 rounded-[8px] text-[11px] font-medium transition-all active:scale-[0.98] shadow-sm disabled:opacity-50 disabled:pointer-events-none"
+                class="px-2 py-1 text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] rounded-md text-[11px] font-medium transition-colors active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none cursor-pointer"
               >
                 {{ $t('common.cancel') || 'Cancel' }}
               </button>
-            </div>
-            <button
-              v-else
-              :disabled="busy"
-              @click="emit('request-rollback', pkg.package_root)"
-              class="px-3 py-1.5 bg-white dark:bg-[#1f2128] border border-zinc-200/80 dark:border-white/5 hover:bg-sky-50 dark:hover:bg-sky-500/10 hover:text-sky-600 dark:hover:text-sky-400 hover:border-sky-200 dark:hover:border-sky-500/30 text-zinc-700 dark:text-zinc-200 rounded-[8px] text-[11px] font-medium transition-all shadow-sm active:scale-[0.98] flex items-center gap-1 disabled:opacity-50 disabled:pointer-events-none"
-            >
-              <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12.066 11.2a1 1 0 000 1.6l5.334 4A1 1 0 0019 16V8a1 1 0 00-1.6-.8l-5.334 4z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4.066 11.2a1 1 0 000 1.6l5.334 4A1 1 0 0011 16V8a1 1 0 00-1.6-.8l-5.334 4z"></path></svg>
-              {{ $t('rollback.restore_package') }}
-            </button>
-          </div>
-        </div>
-
-        <!-- Files List -->
-        <div class="bg-zinc-50 dark:bg-[#08090a] rounded-[8px] p-2.5 border border-zinc-200/60 dark:border-white/5 shadow-inner max-h-[136px] overflow-y-auto space-y-2">
-          <div v-for="[dir, files] in groupFilesByDir(activePackageGroup(pkg)?.files, pkg.package_root)" :key="dir" class="text-[10.5px] font-mono leading-normal flex flex-col">
-            <span class="text-sky-600 dark:text-sky-400 font-bold flex items-center gap-1 select-all break-all mb-0.5">
-              <svg class="w-3 h-3 shrink-0 text-sky-500/80" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"></path></svg>
-              {{ dir }}/
-            </span>
-            <span class="text-zinc-500 dark:text-zinc-400 break-all pl-4 select-text leading-relaxed">
-              {{ files.join(', ') }}
-            </span>
+            </template>
+            <template v-else>
+              <button
+                v-if="firstIniInActiveGroup(pkg)"
+                :disabled="busy"
+                @click="openDiffForFile(pkg, firstIniInActiveGroup(pkg)!)"
+                class="px-2 py-1 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.06] rounded-md text-[11px] font-medium transition-colors active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
+                :title="$t('editor.view_diff_hint')"
+              >
+                {{ $t('editor.compare_diff_btn') }}
+              </button>
+              <button
+                :disabled="busy"
+                @click="emit('request-rollback', pkg.package_root)"
+                class="px-2 py-1 bg-sky-50/70 dark:bg-sky-500/[0.08] border border-sky-200/70 dark:border-sky-400/20 hover:bg-sky-100/80 dark:hover:bg-sky-500/20 hover:border-sky-300 dark:hover:border-sky-400/40 text-sky-700 dark:text-sky-300 rounded-md text-[11px] font-medium transition-colors active:scale-[0.98] flex items-center gap-1 disabled:opacity-50 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
+              >
+                <svg class="w-3 h-3 shrink-0 opacity-80" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M12.066 11.2a1 1 0 000 1.6l5.334 4A1 1 0 0019 16V8a1 1 0 00-1.6-.8l-5.334 4z" />
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M4.066 11.2a1 1 0 000 1.6l5.334 4A1 1 0 0011 16V8a1 1 0 00-1.6-.8l-5.334 4z" />
+                </svg>
+                {{ $t('rollback.restore') || 'Restore' }}
+              </button>
+            </template>
           </div>
         </div>
 
         <!-- Revert Warning Indicator -->
-        <div v-if="pendingPackageRoot === pkg.package_root" class="bg-amber-500/5 text-amber-600 dark:text-amber-400 text-[11px] p-2.5 rounded-lg border border-amber-500/20 flex items-start gap-2">
-          <svg class="w-4 h-4 shrink-0 mt-0.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>
-          <div class="font-bold leading-relaxed flex-1">
+        <div
+          v-if="pendingPackageRoot === pkg.package_root"
+          class="bg-amber-500/8 text-amber-700 dark:text-amber-400 text-[11px] px-2.5 py-2 rounded-md border border-amber-500/25 flex items-start gap-2 mt-0.5"
+        >
+          <svg class="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+          </svg>
+          <div class="font-medium leading-relaxed flex-1">
             {{ $t('rollback.warn_restore_package', { name: pkg.display_name }) }}
           </div>
         </div>
       </div>
+
+      <!-- Shared Collapsible File Tree Drawer -->
+      <BackupFileTree
+        v-if="expandedRoots[pkg.package_root]"
+        :files="activePackageGroup(pkg)?.files"
+        :base-path="pkg.package_root"
+        @open-diff="(filePath) => openDiffForFile(pkg, filePath)"
+      />
     </div>
   </div>
 </template>

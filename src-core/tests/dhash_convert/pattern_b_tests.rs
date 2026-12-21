@@ -3698,11 +3698,7 @@ filename = Textures/other.dds
 fn deferred_slot_fix_defers_pattern_a_until_resolution_for_shift_and_keep() {
     use std::sync::Arc;
     use wuwa_mod_core::{
-        domain::{
-            context::ModContext,
-            options::FixerOptions,
-            pipeline::PipelineFixer,
-        },
+        domain::{context::ModContext, options::FixerOptions, pipeline::PipelineFixer},
         fixers::{
             dhash_convert::DHashConvertFixer,
             slot_fix::{AmbiguousLinePreview, AmbiguousSlotItem, OverlapPolicy, SlotFixSession},
@@ -3831,7 +3827,11 @@ endif
     // while still allowing unrelated TextureOverrideTexture32 to convert.
     let phase1_ini = make_ini("ps-t7 = ResourceTexture0b1");
     std::fs::write(&ini_path, &phase1_ini).unwrap();
-    let session = Arc::new(SlotFixSession::new("2026-01-01 00-00-00", OverlapPolicy::Ask, dir.clone()));
+    let session = Arc::new(SlotFixSession::new(
+        "2026-01-01 00-00-00",
+        OverlapPolicy::Ask,
+        dir.clone(),
+    ));
     session.push_ambiguous(AmbiguousSlotItem {
         item_id: "1ef94d15".to_string(),
         mod_folder_name: "sample".to_string(),
@@ -4263,7 +4263,10 @@ filename = Textures/N5.dds
     assert!(!out.contains("[TextureOverrideForm2]"), "{out}");
     assert!(!out.contains("[TextureOverrideForm2_LOD]"), "{out}");
     assert!(!out.contains("[TextureOverrideForm2_LOD_1]"), "{out}");
-    assert!(out.contains("if @ResourceTextureD6 != 0 && @ps-t3 == @ResourceTextureD6"), "{out}");
+    assert!(
+        out.contains("if @ResourceTextureD6 != 0 && @ps-t3 == @ResourceTextureD6"),
+        "{out}"
+    );
     assert!(out.contains("$form2Check = 1"), "{out}");
 
     // C5 diffuse pair must be hoisted unconditionally before `if $form2 == 1` with no cross-state duplicates.
@@ -4466,7 +4469,10 @@ filename = Textures/missing_16.dds
 
     assert!(!out.contains("[TextureOverrideForm2]"), "{out}");
     assert!(!out.contains("= null"), "{out}");
-    assert!(out.contains("if @ResourceTextureD6 != 0 && @ps-t3 == @ResourceTextureD6"), "{out}");
+    assert!(
+        out.contains("if @ResourceTextureD6 != 0 && @ps-t3 == @ResourceTextureD6"),
+        "{out}"
+    );
 
     let c3 = out
         .split("[TextureOverrideComponent3]")
@@ -4638,7 +4644,10 @@ filename = Textures/ult.dds
 
     assert!(!out.contains("[TextureOverrideUltForm]"), "{out}");
     assert!(!out.contains("[TextureOverrideUltForm_LOD]"), "{out}");
-    assert!(out.contains("if @ResourceTexUlt != 0 && @ps-t3 == @ResourceTexUlt"), "{out}");
+    assert!(
+        out.contains("if @ResourceTexUlt != 0 && @ps-t3 == @ResourceTexUlt"),
+        "{out}"
+    );
     assert_eq!(out.matches("= ref ResourceTexNorm").count(), 1, "{out}");
     assert_eq!(out.matches("= ref ResourceTexUlt").count(), 1, "{out}");
     assert!(out.contains("[TextureOverrideJellyA]"), "{out}");

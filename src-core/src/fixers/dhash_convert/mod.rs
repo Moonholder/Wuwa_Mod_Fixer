@@ -884,7 +884,8 @@ fn apply_conversion_plan(
             modified = true;
         }
         if removed_triggers {
-            let (recomputed_keep, recomputed_all) = recompute_legacy_check_slot_requirements(ini, config, index, analysis);
+            let (recomputed_keep, recomputed_all) =
+                recompute_legacy_check_slot_requirements(ini, config, index, analysis);
             keep_slots = recomputed_keep;
             preserve_all_ps_t = recomputed_all;
         }

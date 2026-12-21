@@ -66,10 +66,7 @@ impl StateTriggerContext {
         if latches.is_empty() {
             return Self::default();
         }
-        let check_to_state: HashMap<String, String> = latches
-            .into_iter()
-            .map(|l| (l.check_var, l.state_var))
-            .collect();
+        let check_to_state: HashMap<String, String> = latches.into_iter().map(|l| (l.check_var, l.state_var)).collect();
 
         // Group every section that assigns `$check_var = <val>` by `check_var`.
         // Only migrate when ALL writers of that `check_var` are pure texture-hash
@@ -88,10 +85,7 @@ impl StateTriggerContext {
             if sec.name.eq_ignore_ascii_case("present")
                 || sec.name.eq_ignore_ascii_case("constants")
                 || sec.is_filter_section()
-                || sec
-                    .name
-                    .get(..8)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("resource"))
+                || sec.name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("resource"))
             {
                 continue;
             }
@@ -100,9 +94,7 @@ impl StateTriggerContext {
             if touched_checks.is_empty() {
                 continue;
             }
-            if !sec.is_texture_override()
-                || sec.component_id().is_some()
-                || !analysis.override_matches_host_prefix(sec)
+            if !sec.is_texture_override() || sec.component_id().is_some() || !analysis.override_matches_host_prefix(sec)
             {
                 for cv in touched_checks {
                     polluted_checks.insert(cv);
@@ -161,10 +153,9 @@ impl StateTriggerContext {
                 continue;
             }
             let canon_hash = first_target.canonical_hash.clone();
-            if writers
-                .iter()
-                .any(|w| index.resolve_by_hash(&w.hash_low).map(|t| t.canonical_hash.as_str()) != Some(canon_hash.as_str()))
-            {
+            if writers.iter().any(|w| {
+                index.resolve_by_hash(&w.hash_low).map(|t| t.canonical_hash.as_str()) != Some(canon_hash.as_str())
+            }) {
                 continue;
             }
 
@@ -220,18 +211,12 @@ impl StateTriggerContext {
             let low = trimmed.to_ascii_lowercase();
             if let Some(rest) = low.strip_prefix("if").filter(|r| r.starts_with(char::is_whitespace)) {
                 let expr = rest.split(';').next().unwrap_or("").trim();
-                let matched = self
-                    .triggers
-                    .iter()
-                    .enumerate()
-                    .find_map(|(t_idx, trig)| {
-                        eval_binary_state_condition(expr, &trig.state_var, trig.assigned_value)
-                            .map(|then_is_trig| (t_idx, then_is_trig))
-                    });
+                let matched = self.triggers.iter().enumerate().find_map(|(t_idx, trig)| {
+                    eval_binary_state_condition(expr, &trig.state_var, trig.assigned_value)
+                        .map(|then_is_trig| (t_idx, then_is_trig))
+                });
                 stack.push((idx, None, false, matched));
-            } else if low.starts_with("elif")
-                && low.get(4..5).is_some_and(|c| c.starts_with(char::is_whitespace))
-            {
+            } else if low.starts_with("elif") && low.get(4..5).is_some_and(|c| c.starts_with(char::is_whitespace)) {
                 if let Some(top) = stack.last_mut() {
                     top.2 = true;
                 }
@@ -428,9 +413,7 @@ pub(super) fn upgrade_state_triggers(
         modified = true;
     }
 
-    if !sections_to_remove.is_empty()
-        && ini.retain_sections_by_index(|idx, _| !sections_to_remove.contains(&idx))
-    {
+    if !sections_to_remove.is_empty() && ini.retain_sections_by_index(|idx, _| !sections_to_remove.contains(&idx)) {
         modified = true;
         removed_triggers = true;
     }
@@ -536,10 +519,10 @@ fn target_for_filter_on_component<'a>(
     if target.is_shared || !target.component_ids.contains(&cid) {
         return None;
     }
-    let fmt_ok = target.dh.iter().any(|e| {
-        e.dhash == meta.dhash_low
-            && expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(&meta.fmt_upper)
-    });
+    let fmt_ok = target
+        .dh
+        .iter()
+        .any(|e| e.dhash == meta.dhash_low && expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(&meta.fmt_upper));
     fmt_ok.then_some(target)
 }
 
@@ -627,10 +610,9 @@ fn hoist_branch_filters_in_section(
             if consumed_trig.contains(&tb.line_idx) || drop_set.contains(&tb.line_idx) {
                 continue;
             }
-            let Some(ob) = opp_bindings
-                .iter()
-                .find(|o| !consumed_opp.contains(&o.line_idx) && o.filter_low == tb.filter_low && o.res_low == tb.res_low)
-            else {
+            let Some(ob) = opp_bindings.iter().find(|o| {
+                !consumed_opp.contains(&o.line_idx) && o.filter_low == tb.filter_low && o.res_low == tb.res_low
+            }) else {
                 continue;
             };
             if is_outer_duplicate(&tb.filter_low) || !emitted_in_branch.insert(tb.filter_low.clone()) {
@@ -687,8 +669,7 @@ fn hoist_branch_filters_in_section(
             };
             let matches_trigger_state = |t: &ResolvedDHashTarget| {
                 t.canonical_hash == trig.target_hash
-                    || (trig.trigger_state_label.is_some()
-                        && t.state.as_deref() == trig.trigger_state_label.as_deref())
+                    || (trig.trigger_state_label.is_some() && t.state.as_deref() == trig.trigger_state_label.as_deref())
             };
             let matches_opp_state = |t: &ResolvedDHashTarget| {
                 let is_direct_peer = key.0
@@ -699,7 +680,10 @@ fn hoist_branch_filters_in_section(
                         .and_then(|s| s.first().copied())
                         .unwrap_or(u32::MAX)
                     && t.canonical_hash != trig.target_hash
-                    && t_list.iter().chain(o_list.iter()).any(|(_, _, x)| x.canonical_hash == trig.target_hash);
+                    && t_list
+                        .iter()
+                        .chain(o_list.iter())
+                        .any(|(_, _, x)| x.canonical_hash == trig.target_hash);
                 is_direct_peer
                     || (trig.opposite_state_label.is_some()
                         && t.state.as_deref() == trig.opposite_state_label.as_deref())
@@ -783,8 +767,10 @@ fn group_bindings_by_slot_fmt<'a>(
     analysis: &ModAnalysis,
     filter_meta: &'a HashMap<String, FilterSectionMeta>,
 ) -> HashMap<(u32, String), Vec<(&'a ParsedFilterBinding, &'a FilterSectionMeta, &'a ResolvedDHashTarget)>> {
-    let mut map: HashMap<(u32, String), Vec<(&'a ParsedFilterBinding, &'a FilterSectionMeta, &'a ResolvedDHashTarget)>> =
-        HashMap::new();
+    let mut map: HashMap<
+        (u32, String),
+        Vec<(&'a ParsedFilterBinding, &'a FilterSectionMeta, &'a ResolvedDHashTarget)>,
+    > = HashMap::new();
     for b in bindings {
         if consumed.contains(&b.line_idx) || drop_set.contains(&b.line_idx) {
             continue;
@@ -862,12 +848,13 @@ fn find_trigger_probe_anchor(
                 }
             }
 
-            let Some((trig_line_idx, trig_meta, trig_res_low, trig_res_raw)) = active_bindings.iter().find(|(_, m, _, _)| {
-                target.dh.iter().any(|e| {
-                    e.dhash == m.dhash_low
-                        && expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(&m.fmt_upper)
+            let Some((trig_line_idx, trig_meta, trig_res_low, trig_res_raw)) =
+                active_bindings.iter().find(|(_, m, _, _)| {
+                    target.dh.iter().any(|e| {
+                        e.dhash == m.dhash_low && expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(&m.fmt_upper)
+                    })
                 })
-            }) else {
+            else {
                 continue;
             };
 
@@ -1114,7 +1101,10 @@ fn parse_pure_flag_trigger_body(lines: &[String], check_low: &str) -> Option<(St
         };
         let k_trim = k.trim();
         let k_low = k_trim.to_ascii_lowercase();
-        if matches!(k_low.as_str(), "hash" | "match_priority" | "match_type" | "allow_duplicate_hash") {
+        if matches!(
+            k_low.as_str(),
+            "hash" | "match_priority" | "match_type" | "allow_duplicate_hash"
+        ) {
             continue;
         }
         if k_low != check_low {

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod editor;
 pub mod fix;
 pub mod rollback;
 pub mod settings;
@@ -40,5 +41,15 @@ pub fn generate_handlers() -> impl Fn(tauri::ipc::Invoke) -> bool {
         shell::pick_folder,
         shell::open_url,
         shell::open_path,
+        // Semantic Inspector & INI Workbench
+        editor::editor_list_packages,
+        editor::editor_inspect_package,
+        editor::editor_read_ini,
+        editor::editor_validate_buffer,
+        editor::editor_save_ini,
+        editor::editor_save_structured_patches,
+        editor::editor_diff_ini,
+        editor::editor_list_diff_files,
+        editor::editor_preview_texture,
     ]
 }

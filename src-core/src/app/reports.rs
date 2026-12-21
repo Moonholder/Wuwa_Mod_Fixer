@@ -63,6 +63,10 @@ pub struct Diagnostic {
     pub path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -138,6 +142,16 @@ pub struct VerifyReport {
 
 /// Maps `InvariantVerifier` findings into structured application-layer diagnostics.
 pub fn diagnostics_from_invariant_report(path: &Path, report: &InvariantReport) -> Vec<Diagnostic> {
+    diagnostics_from_invariant_report_with_content(path, report, None)
+}
+
+/// Maps `InvariantVerifier` findings with exact 1-based physical line ranges when raw source is supplied.
+pub fn diagnostics_from_invariant_report_with_content(
+    path: &Path,
+    report: &InvariantReport,
+    raw_content: Option<&str>,
+) -> Vec<Diagnostic> {
+    let spans = raw_content.map(crate::domain::editor::span_index::compute_section_spans);
     report
         .violations
         .iter()
@@ -168,12 +182,18 @@ pub fn diagnostics_from_invariant_report(path: &Path, report: &InvariantReport) 
                     ("unbalanced_control_flow", Some(section.clone()))
                 }
             };
+            let (line, end_line) = match (spans.as_deref(), raw_content) {
+                (Some(sp), Some(src)) => crate::domain::editor::span_index::resolve_violation_lines(sp, src, &v.kind),
+                _ => (None, None),
+            };
             Diagnostic {
                 severity,
                 code: code.to_string(),
                 message: v.message.clone(),
                 path: Some(path.to_path_buf()),
                 section,
+                line,
+                end_line,
             }
         })
         .collect()

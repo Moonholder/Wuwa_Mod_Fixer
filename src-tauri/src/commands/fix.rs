@@ -265,11 +265,12 @@ pub async fn resolve_ambiguous_slots(
     keep_ids: Vec<String>,
 ) -> Result<SlotResolvePayload, AppError> {
     let cfg = core::config::config();
-    match core::slot_fix::resolve_session(&session_ts, cfg.characters_ref(), &shift_ids, &keep_ids) {
-        Ok((touched, changed)) => Ok(SlotResolvePayload {
+    match core::slot_fix::resolve_session_detailed(&session_ts, cfg.characters_ref(), &shift_ids, &keep_ids) {
+        Ok(outcome) => Ok(SlotResolvePayload {
             session_ts,
-            touched,
-            changed,
+            touched: outcome.touched,
+            changed: outcome.changed,
+            modified_inis: outcome.modified_inis,
         }),
         Err(e) => Err(AppError::Internal(e.to_string())),
     }
@@ -280,6 +281,7 @@ pub struct SlotResolvePayload {
     pub session_ts: String,
     pub touched: usize,
     pub changed: usize,
+    pub modified_inis: Vec<String>,
 }
 
 #[cfg(test)]

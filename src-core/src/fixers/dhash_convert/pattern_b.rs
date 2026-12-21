@@ -781,18 +781,21 @@ pub(super) fn stage_pattern_b(
             };
             let has_compatible_entry = |cands: &[&crate::config::ResolvedDHashTarget]| {
                 cands.iter().any(|target| {
-                    select_form_b_entry_matches(&target.dh, fmt_hint, srgb_hint).iter().any(|entry| {
-                        let fmt_upper = expand_dxgi_format_code(&entry.format).trim().to_ascii_uppercase();
-                        if let Some(ref allowed) = allowed_slot_formats {
-                            if !allowed.iter().any(|a| fmt_upper.eq_ignore_ascii_case(a)) {
+                    select_form_b_entry_matches(&target.dh, fmt_hint, srgb_hint)
+                        .iter()
+                        .any(|entry| {
+                            let fmt_upper = expand_dxgi_format_code(&entry.format).trim().to_ascii_uppercase();
+                            if let Some(ref allowed) = allowed_slot_formats {
+                                if !allowed.iter().any(|a| fmt_upper.eq_ignore_ascii_case(a)) {
+                                    return false;
+                                }
+                            }
+                            if is_incompatible_float_hint(fmt_hint, &fmt_upper) {
                                 return false;
                             }
-                        }
-                        if is_incompatible_float_hint(fmt_hint, &fmt_upper) {
-                            return false;
-                        }
-                        fmt_upper != "R8_UNORM" || is_resource_compatible_with_r8(&res_low, analysis, &res_binds_non_r8)
-                    })
+                            fmt_upper != "R8_UNORM"
+                                || is_resource_compatible_with_r8(&res_low, analysis, &res_binds_non_r8)
+                        })
                 })
             };
 
@@ -1047,9 +1050,9 @@ pub(super) fn has_same_branch_emitted_filter(
     let Some(prevs) = emitted.get(filter_name_low) else {
         return false;
     };
-    prevs
-        .iter()
-        .any(|(prev_idx, _)| scope.same_branch(*prev_idx, line_idx) && !has_draw_boundary_between(lines, *prev_idx, line_idx))
+    prevs.iter().any(|(prev_idx, _)| {
+        scope.same_branch(*prev_idx, line_idx) && !has_draw_boundary_between(lines, *prev_idx, line_idx)
+    })
 }
 
 fn render_filter_assignment_lines_dedup(

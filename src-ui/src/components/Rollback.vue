@@ -216,27 +216,27 @@ watch(
 <template>
   <div class="h-full flex-1 min-h-0 flex flex-col bg-white dark:bg-zinc-900/50 relative select-none rounded-t-none rounded-b-xl overflow-hidden">
     <!-- Toolbar -->
-    <div class="px-4 py-3 border-b border-zinc-200/80 dark:border-white/5 flex flex-wrap items-center justify-between bg-zinc-50/80 dark:bg-[#101115]/80 shrink-0 gap-2">
-      <div class="flex items-center gap-2">
-        <button @click="refreshBackups(false)" class="px-3 py-1.5 bg-white dark:bg-[#1f2128] border border-zinc-200/80 dark:border-white/5 hover:bg-zinc-50 dark:hover:bg-[#252830] text-zinc-700 dark:text-zinc-200 rounded-[8px] text-[11px] font-medium transition-all flex items-center gap-1.5 shadow-sm active:scale-[0.98] shrink-0" :disabled="isBusy">
+    <div class="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-white/[0.06] flex flex-wrap items-center justify-between bg-zinc-50/90 dark:bg-[#13161e]/90 shrink-0 gap-2">
+      <div class="flex items-center gap-2 min-w-0">
+        <button @click="refreshBackups(false)" class="px-2.5 py-1.5 bg-white dark:bg-[#1c202a] border border-zinc-200/80 dark:border-white/[0.08] hover:bg-zinc-50 dark:hover:bg-[#232836] text-zinc-700 dark:text-zinc-200 rounded-lg text-[11px] font-medium transition-all flex items-center gap-1.5 shadow-sm active:scale-[0.98] shrink-0" :disabled="isBusy">
           <svg class="w-3.5 h-3.5" :class="{'animate-spin': loading}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
           {{ $t('rollback.refresh') || 'Refresh' }}
         </button>
 
-        <div v-if="packageBackups.length > 0" class="inline-flex bg-zinc-200/60 dark:bg-[#0a0b0d] p-0.5 rounded-lg border border-black/5 dark:border-white/5">
+        <div v-if="packageBackups.length > 0" class="inline-flex bg-zinc-200/60 dark:bg-[#0d0f15] p-0.5 rounded-lg border border-black/5 dark:border-white/[0.06]">
           <button
             @click="setViewMode('package')"
             :disabled="rollingBack"
-            class="px-2 py-1 text-[10.5px] font-medium rounded-md transition-all"
-            :class="viewMode === 'package' ? 'bg-white dark:bg-[#1f2128] text-zinc-900 dark:text-white shadow-sm' : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'"
+            class="px-2.5 py-1 text-[11px] font-medium rounded-md transition-all whitespace-nowrap"
+            :class="viewMode === 'package' ? 'bg-white dark:bg-[#222633] text-zinc-900 dark:text-zinc-100 shadow-sm ring-1 ring-black/5 dark:ring-white/[0.08]' : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'"
           >
             {{ $t('rollback.view_by_package') }} ({{ packageBackups.length }})
           </button>
           <button
             @click="setViewMode('session')"
             :disabled="rollingBack"
-            class="px-2 py-1 text-[10.5px] font-medium rounded-md transition-all"
-            :class="viewMode === 'session' ? 'bg-white dark:bg-[#1f2128] text-zinc-900 dark:text-white shadow-sm' : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'"
+            class="px-2.5 py-1 text-[11px] font-medium rounded-md transition-all whitespace-nowrap"
+            :class="viewMode === 'session' ? 'bg-white dark:bg-[#222633] text-zinc-900 dark:text-zinc-100 shadow-sm ring-1 ring-black/5 dark:ring-white/[0.08]' : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'"
           >
             {{ $t('rollback.view_by_session') }} ({{ backups.length }})
           </button>
@@ -244,14 +244,14 @@ watch(
       </div>
 
       <!-- Backup volume info -->
-      <div v-if="settings.last_folder && backupCount > 0" class="flex items-center gap-1.5 text-xs text-zinc-500 select-none">
-        <svg class="w-3.5 h-3.5 text-zinc-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4"/></svg>
-        <span class="font-mono text-zinc-700 dark:text-zinc-300 font-bold px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-700/60 bg-zinc-100 dark:bg-zinc-800 shadow-sm leading-none">{{ backupSizeText }}</span>
+      <div v-if="settings.last_folder && backupCount > 0" class="flex items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400 select-none shrink-0">
+        <svg class="w-3.5 h-3.5 opacity-70" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4"/></svg>
+        <span class="font-mono text-zinc-700 dark:text-zinc-300 font-semibold">{{ backupSizeText }}</span>
       </div>
     </div>
 
     <!-- Search Bar (when list is large) -->
-    <div v-if="showSearch" class="px-4 py-2 border-b border-zinc-200/70 dark:border-white/5 bg-zinc-50/40 dark:bg-[#0d0e13]/70 shrink-0">
+    <div v-if="showSearch" class="px-3.5 py-2 border-b border-zinc-200/70 dark:border-white/[0.05] bg-zinc-50/50 dark:bg-[#11141c]/80 shrink-0">
       <div class="relative flex items-center">
         <svg class="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
@@ -260,23 +260,27 @@ watch(
           v-model="searchQuery"
           type="text"
           :placeholder="$t('rollback.search_placeholder')"
-          class="w-full pl-8 pr-7 py-1.5 text-[11px] rounded-lg bg-white dark:bg-[#14161d] border border-zinc-200/80 dark:border-white/10 text-zinc-800 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:border-sky-400"
+          class="w-full pl-8 pr-16 py-1.5 text-[11px] rounded-lg bg-white dark:bg-[#181b24] border border-zinc-200/80 dark:border-white/[0.08] text-zinc-800 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 transition-all focus:outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-500/20"
         />
-        <button
-          v-if="searchQuery"
-          @click="searchQuery = ''"
-          class="absolute right-2 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
-          :aria-label="$t('common.cancel')"
-        >
-          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-          </svg>
-        </button>
+        <div v-if="searchQuery" class="absolute right-2 flex items-center gap-1.5">
+          <span class="font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+            {{ viewMode === 'package' ? filteredPackageBackups.length : filteredBackups.length }}/{{ viewMode === 'package' ? packageBackups.length : backups.length }}
+          </span>
+          <button
+            @click="searchQuery = ''"
+            class="text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
+            :aria-label="$t('common.cancel')"
+          >
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
       </div>
     </div>
 
     <!-- Backup List (keep mounted across refreshes to preserve scroll & avoid flicker) -->
-    <div class="flex-1 overflow-y-auto p-4 min-h-0 bg-transparent transition-opacity duration-150" :class="{ 'opacity-65 pointer-events-none': loading && backups.length > 0 }">
+    <div class="flex-1 overflow-y-auto p-3 min-h-0 bg-transparent transition-opacity duration-150" :class="{ 'opacity-65 pointer-events-none': loading && backups.length > 0 }">
       <div v-if="loading && backups.length === 0" class="text-center text-zinc-400 py-10 animate-pulse text-sm font-medium">{{ $t('rollback.scanning') || 'Scanning file histories...' }}</div>
 
       <div v-else-if="backups.length === 0" class="flex flex-col items-center justify-center h-full text-zinc-400">

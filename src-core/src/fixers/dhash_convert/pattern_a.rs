@@ -120,7 +120,11 @@ fn is_deferred_by_slot_fix(
             .and_then(|m| m.get(&cid))
             .map(|v| v.as_slice())
             .or(legacy_slots)
-            .is_some_and(|slots| slots.iter().any(|slot| deferred_component_slots.contains(&(cid, *slot))))
+            .is_some_and(|slots| {
+                slots
+                    .iter()
+                    .any(|slot| deferred_component_slots.contains(&(cid, *slot)))
+            })
     })
 }
 
@@ -135,7 +139,11 @@ fn preserve_deferred_override(
 ) {
     let mut found_slots = false;
     for &cid in host_cids {
-        if let Some(slots) = comp_slots.and_then(|m| m.get(&cid)).map(|v| v.as_slice()).or(legacy_slots) {
+        if let Some(slots) = comp_slots
+            .and_then(|m| m.get(&cid))
+            .map(|v| v.as_slice())
+            .or(legacy_slots)
+        {
             keep_slots.extend(slots.iter().copied());
             found_slots = true;
         }
@@ -214,7 +222,12 @@ pub(super) fn stage_pattern_a(
                     } = *fallback
                     {
                         let comp_slots = analysis.texture_slots_by_hash.get(&target.canonical_hash);
-                        if is_deferred_by_slot_fix(comp_slots, fb_cids, legacy_slots.as_deref(), deferred_component_slots) {
+                        if is_deferred_by_slot_fix(
+                            comp_slots,
+                            fb_cids,
+                            legacy_slots.as_deref(),
+                            deferred_component_slots,
+                        ) {
                             preserve_deferred_override(
                                 comp_slots,
                                 fb_cids,
@@ -284,7 +297,12 @@ pub(super) fn stage_pattern_a(
                 removed_active,
             } => {
                 let comp_slots = analysis.texture_slots_by_hash.get(&target.canonical_hash);
-                if is_deferred_by_slot_fix(comp_slots, &host_cids, legacy_slots.as_deref(), deferred_component_slots) {
+                if is_deferred_by_slot_fix(
+                    comp_slots,
+                    &host_cids,
+                    legacy_slots.as_deref(),
+                    deferred_component_slots,
+                ) {
                     preserve_deferred_override(
                         comp_slots,
                         &host_cids,

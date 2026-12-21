@@ -10,13 +10,21 @@ use super::{
     batch_runner::ModFixer,
     reports::{
         Diagnostic, DiagnosticSeverity, FixReport, FixRequest, VerifyFileReport, VerifyReport,
-        diagnostics_from_invariant_report,
+        diagnostics_from_invariant_report_with_content,
     },
 };
 use crate::{
     config::{CharacterConfig, config},
     domain::{
-        cst::IniCstDocument, invariant_verifier::InvariantVerifier, package::group_into_packages,
+        cst::IniCstDocument,
+        editor::{
+            inspector::{
+                build_package_semantic_index, collect_dangling_ref_diagnostics, collect_syntax_and_semantic_diagnostics,
+            },
+            span_index::{SectionSpan, compute_section_spans},
+        },
+        invariant_verifier::InvariantVerifier,
+        package::group_into_packages,
         symbol_graph::SymbolGraph,
     },
     events::EventSink,
@@ -63,11 +71,13 @@ impl FixApplicationService {
         let mut files_with_warnings = 0usize;
 
         for pkg in packages {
-            let mut parsed_docs: Vec<(std::path::PathBuf, IniCstDocument)> = Vec::new();
+            let mut parsed_docs: Vec<(std::path::PathBuf, String, IniCstDocument, Vec<SectionSpan>)> = Vec::new();
             for path in pkg.ini_files {
                 match std::fs::read_to_string(&path) {
                     Ok(content) => {
-                        parsed_docs.push((path, IniCstDocument::parse(&content)));
+                        let cst = IniCstDocument::parse(&content);
+                        let spans = compute_section_spans(&content);
+                        parsed_docs.push((path, content, cst, spans));
                     }
                     Err(e) => {
                         files_with_errors += 1;
@@ -82,6 +92,8 @@ impl FixApplicationService {
                                 message: e.to_string(),
                                 path: Some(path),
                                 section: None,
+                                line: None,
+                                end_line: None,
                             }],
                         });
                     }
@@ -89,12 +101,41 @@ impl FixApplicationService {
             }
 
             let doc_refs: Vec<(std::path::PathBuf, &IniCstDocument)> =
-                parsed_docs.iter().map(|(p, d)| (p.clone(), d)).collect();
+                parsed_docs.iter().map(|(p, _, d, _)| (p.clone(), d)).collect();
+            let semantic_docs: Vec<(std::path::PathBuf, &str, &IniCstDocument, &[SectionSpan])> = parsed_docs
+                .iter()
+                .map(|(p, raw, d, spans)| (p.clone(), raw.as_str(), d, spans.as_slice()))
+                .collect();
+            let doc_by_path: HashMap<&std::path::Path, (&str, &[SectionSpan])> = parsed_docs
+                .iter()
+                .map(|(p, raw, _, spans)| (p.as_path(), (raw.as_str(), spans.as_slice())))
+                .collect();
             let graph = SymbolGraph::from_doc_refs(&doc_refs);
+            let semantic_index = build_package_semantic_index(&semantic_docs);
+
             for (path, inv) in InvariantVerifier::verify_package(&doc_refs, &graph) {
-                let error_count = inv.errors().len();
-                let warning_count = inv.warnings().len();
-                let clean = inv.is_clean();
+                let raw_and_spans = doc_by_path.get(path.as_path()).copied();
+                let mut diagnostics =
+                    diagnostics_from_invariant_report_with_content(&path, &inv, raw_and_spans.map(|(r, _)| r));
+                if let Some((raw, spans)) = raw_and_spans {
+                    diagnostics.extend(collect_dangling_ref_diagnostics(&path, raw, spans, &graph));
+                    diagnostics.extend(collect_syntax_and_semantic_diagnostics(
+                        &path,
+                        raw,
+                        spans,
+                        &semantic_index,
+                    ));
+                }
+
+                let error_count = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == DiagnosticSeverity::Error)
+                    .count();
+                let warning_count = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == DiagnosticSeverity::Warning)
+                    .count();
+                let clean = error_count == 0 && warning_count == 0;
                 if clean {
                     clean_files += 1;
                 }
@@ -104,7 +145,6 @@ impl FixApplicationService {
                 if warning_count > 0 {
                     files_with_warnings += 1;
                 }
-                let diagnostics = diagnostics_from_invariant_report(&path, &inv);
                 files.push(VerifyFileReport {
                     path,
                     clean,

@@ -41,6 +41,8 @@ export interface DiagnosticPayload {
   message: string
   path?: string
   section?: string
+  line?: number
+  end_line?: number
 }
 
 export interface AssetChangePayload {

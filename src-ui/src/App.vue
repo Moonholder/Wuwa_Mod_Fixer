@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useFixStore } from './stores/fix'
 import { useSettingsStore } from './stores/settings'
 import { useUpdateStore } from './stores/update'
 import { useAppStore } from './stores/app'
+import { useEditorStore } from './stores/editor'
 import { useAppWindow } from './composables/useAppWindow'
 import { normalizeSlotPolicy, type FixRequestPayload } from './types/ipc'
 import TitleBar from './components/TitleBar.vue'
@@ -19,10 +20,13 @@ import AppFooter from './components/AppFooter.vue'
 import DragOverlay from './components/DragOverlay.vue'
 import ToastStack from './components/ToastStack.vue'
 
+const PackageEditorModal = defineAsyncComponent(() => import('./components/editor/PackageEditorModal.vue'))
+
 const fix = useFixStore()
 const settings = useSettingsStore()
 const update = useUpdateStore()
 const app = useAppStore()
+const editor = useEditorStore()
 const { t, locale } = useI18n()
 const { os, isMaximized, initWindow, cleanupWindow } = useAppWindow()
 
@@ -33,6 +37,16 @@ const showUpToDateFeedback = ref(false)
 watch(locale, async () => {
   await app.fetchAndPrintIntroLogs(true, locale.value)
 })
+
+watch(
+  () => settings.last_folder,
+  (nextFolder, prevFolder) => {
+    if (nextFolder !== prevFolder) {
+      fix.clearReports()
+      void editor.handleWorkspaceFolderChange(nextFolder ?? null)
+    }
+  }
+)
 
 const optionsInfo = computed(() => {
   const parts = [
@@ -232,6 +246,7 @@ onUnmounted(() => {
 
   <UpdateModal />
   <SlotOverlapDrawer />
+  <PackageEditorModal />
   <DragOverlay />
   <ToastStack />
 </template>

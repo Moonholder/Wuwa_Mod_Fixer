@@ -3,6 +3,7 @@ import { useFixStore } from '../stores/fix'
 import { useSettingsStore } from '../stores/settings'
 import { useUpdateStore } from '../stores/update'
 import { useAppStore } from '../stores/app'
+import { useEditorStore } from '../stores/editor'
 
 defineProps<{
   fixFinished: boolean
@@ -19,6 +20,7 @@ const fix = useFixStore()
 const settings = useSettingsStore()
 const update = useUpdateStore()
 const app = useAppStore()
+const editor = useEditorStore()
 
 function handleMainButtonClick() {
   if (!settings.last_folder) {
@@ -81,6 +83,17 @@ function handleMainButtonClick() {
           <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
         </svg>
         <span class="truncate">{{ fix.isVerifying ? $t('app.verifying') : $t('app.verify_inis') }}</span>
+      </button>
+
+      <button
+        @click="editor.openFromWorkspacePicker()"
+        :disabled="fix.isVerifying || update.status?.mandatory"
+        class="col-span-2 py-1.5 px-3 rounded-[9px] border border-zinc-200/90 dark:border-white/10 bg-white/60 dark:bg-[#161820] hover:bg-sky-50 dark:hover:bg-sky-500/10 hover:border-sky-300 dark:hover:border-sky-500/30 text-zinc-700 dark:text-zinc-200 hover:text-sky-600 dark:hover:text-sky-300 text-[11px] font-medium transition-all active:scale-[0.99] disabled:opacity-50 disabled:pointer-events-none flex items-center justify-center gap-1.5"
+      >
+        <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4" />
+        </svg>
+        <span class="truncate">{{ $t('editor.open_workbench_btn') }}</span>
       </button>
     </div>
 
