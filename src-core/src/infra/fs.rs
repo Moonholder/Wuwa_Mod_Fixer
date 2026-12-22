@@ -150,11 +150,52 @@ pub fn ensure_subdir(base_dir: &Path, sub_dir: &str) -> Result<PathBuf, FixerErr
 }
 
 /// Safely resolves a relative path against a base directory, trimming whitespace, quotes, and leading slashes.
+/// Normalizes Windows-style backslashes (`\`) to `/` so INI asset references work on Linux/macOS, and falls
+/// back to case-insensitive segment resolution when the exact-case path does not exist on disk.
 pub fn resolve_relative_path(base_dir: &Path, raw_path: &str) -> Option<PathBuf> {
     let clean = raw_path.trim().trim_matches('"');
     let clean = clean.trim_start_matches(|c: char| c == '/' || c == '\\');
     if clean.is_empty() {
         return None;
     }
-    Some(base_dir.join(clean))
+    let normalized = clean.replace('\\', "/");
+    let exact = base_dir.join(&normalized);
+    if !exact.exists() {
+        if let Some(resolved) = resolve_case_insensitive_segments(base_dir, &normalized) {
+            return Some(resolved);
+        }
+    }
+    Some(exact)
+}
+
+fn resolve_case_insensitive_segments(base_dir: &Path, normalized_rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let mut current = base_dir.to_path_buf();
+    for comp in Path::new(normalized_rel).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => current.push(".."),
+            Component::Normal(seg) => {
+                let direct = current.join(seg);
+                if direct.exists() {
+                    current = direct;
+                    continue;
+                }
+                let seg_str = seg.to_string_lossy();
+                let entries = std::fs::read_dir(&current).ok()?;
+                let matched = entries.flatten().find_map(|entry| {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().eq_ignore_ascii_case(&seg_str) {
+                        Some(entry.path())
+                    } else {
+                        None
+                    }
+                })?;
+                current = matched;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if current.exists() { Some(current) } else { None }
 }

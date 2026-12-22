@@ -626,14 +626,36 @@ async function copyDiagnosticText(diag: DiagnosticPayload, key: string) {
   const loc = diag.line ? `L${diag.line}` : ''
   const header = [rel, loc].filter(Boolean).join(':') || ''
   const text = `${diag.severity.toUpperCase()} ${header ? `${header} ` : ''}${formatDiagMessage(diag)}`
+  let copied = false
   try {
-    await navigator.clipboard.writeText(text)
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      copied = true
+    }
+  } catch {
+    copied = false
+  }
+  if (!copied) {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      ta.style.pointerEvents = 'none'
+      document.body.appendChild(ta)
+      ta.select()
+      copied = document.execCommand('copy')
+      document.body.removeChild(ta)
+    } catch {
+      copied = false
+    }
+  }
+  if (copied) {
     copiedDiagKey.value = key
     window.setTimeout(() => {
       if (copiedDiagKey.value === key) copiedDiagKey.value = null
     }, 1500)
-  } catch {
-    // Fallback ignored if clipboard permission is unavailable
   }
 }
 
