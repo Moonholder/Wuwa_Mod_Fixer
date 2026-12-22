@@ -872,7 +872,7 @@ fn inspect_document_resources(
 
 fn normalize_command_or_resource_rhs(raw: &str) -> Option<&str> {
     let mut s = raw.trim().trim_matches('"').trim();
-    for prefix in ["copy_desc ", "ref ", "copy "] {
+    for prefix in ["copy_desc ", "reference ", "ref ", "copy "] {
         if let Some(rest) = strip_ascii_prefix_ignore_case(s, prefix) {
             s = rest.trim().trim_matches('"').trim();
             break;
@@ -1075,6 +1075,7 @@ fn collect_commandlist_cycle_diagnostics(
 }
 
 fn strip_inline_comment(line: &str) -> &str {
+    let line = line.trim_start_matches('\u{FEFF}');
     let mut in_quotes = false;
     for (idx, ch) in line.char_indices() {
         match ch {
@@ -1238,6 +1239,8 @@ fn is_builtin_runtime_var(var_low: &str) -> bool {
             | "cursor_y"
             | "cursor_window_x"
             | "cursor_window_y"
+            | "cursor_screen_x"
+            | "cursor_screen_y"
             | "cursor_showing"
             | "time"
             | "hunting"
@@ -1333,13 +1336,18 @@ fn extract_raw_key_binding_rhs(raw_line: &str) -> Option<String> {
     }
 }
 
-fn is_known_section_name(name: &str) -> bool {
-    let low = name.trim().to_ascii_lowercase();
-    if matches!(
-        low.as_str(),
+/// 3DMigoto / XXMI singleton & global hook sections that are merged automatically
+/// when they appear multiple times in the same file or namespace.
+fn is_mergeable_singleton_section(name_low: &str) -> bool {
+    matches!(
+        name_low,
         "constants"
             | "present"
             | "include"
+            | "clearrendertargetview"
+            | "cleardepthstencilview"
+            | "clearunorderedaccessviewuint"
+            | "clearunorderedaccessviewfloat"
             | "rendering"
             | "loader"
             | "logging"
@@ -1350,7 +1358,12 @@ fn is_known_section_name(name: &str) -> bool {
             | "profile"
             | "convergence"
             | "settings"
-    ) {
+    )
+}
+
+fn is_known_section_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if is_mergeable_singleton_section(&low) {
         return true;
     }
     matches!(
@@ -1360,9 +1373,14 @@ fn is_known_section_name(name: &str) -> bool {
             || s.starts_with("shaderregex")
             || s.starts_with("customshader")
             || s.starts_with("commandlist")
+            || s.starts_with("builtincommandlist")
+            || s.starts_with("builtincustomshader")
             || s.starts_with("resource")
             || s.starts_with("filter")
             || s.starts_with("key")
+            || s.starts_with("preset")
+            || s.starts_with("pool")
+            || s.starts_with("include")
     )
 }
 
@@ -1423,6 +1441,7 @@ pub fn build_package_semantic_index(
 
 fn classify_control_flow_keyword(code: &str) -> Option<&'static str> {
     let low = code.to_ascii_lowercase();
+    let is_cond_delim = |b: &u8| b.is_ascii_whitespace() || *b == b'(';
     if low == "endif" || (low.starts_with("endif") && low.as_bytes().get(5).is_some_and(|b| b.is_ascii_whitespace())) {
         return Some("endif");
     }
@@ -1431,15 +1450,15 @@ fn classify_control_flow_keyword(code: &str) -> Option<&'static str> {
     }
     if low.starts_with("else") && low.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace()) {
         let rest = low[4..].trim_start();
-        if rest.starts_with("if") && rest.as_bytes().get(2).is_none_or(|b| b.is_ascii_whitespace()) {
+        if rest.starts_with("if") && rest.as_bytes().get(2).is_none_or(is_cond_delim) {
             return Some("else if");
         }
         return Some("else");
     }
-    if low.starts_with("elif") && low.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace()) {
+    if low.starts_with("elif") && low.as_bytes().get(4).is_some_and(is_cond_delim) {
         return Some("elif");
     }
-    if low.starts_with("if") && low.as_bytes().get(2).is_some_and(|b| b.is_ascii_whitespace()) {
+    if low.starts_with("if") && low.as_bytes().get(2).is_some_and(is_cond_delim) {
         return Some("if");
     }
     None
@@ -1605,9 +1624,9 @@ pub fn collect_syntax_and_semantic_diagnostics(
             });
         }
 
-        // 3DMigoto merges multiple `[Constants]` sections (within a file or across a namespace),
-        // so repeated `[Constants]` headers are valid (duplicate variable declarations are checked separately).
-        if span.name_lower != "constants" {
+        // 3DMigoto merges singleton/global hook sections (`[Constants]`, `[Present]`, `[Include]`,
+        // `[Clear*View]`, etc.) within a file or across a namespace, so repeated headers are valid.
+        if !is_mergeable_singleton_section(&span.name_lower) {
             if let Some(bucket) = current_bucket {
                 if let Some(defs) = bucket.sections.get(&span.name_lower) {
                     if defs.len() > 1 {
@@ -1643,6 +1662,7 @@ pub fn collect_syntax_and_semantic_diagnostics(
         let sec_is_constants = sec_low == "constants";
         let sec_is_key = sec_low.starts_with("key");
         let mut key_has_binding = false;
+        let mut has_any_code_line = false;
 
         let mut local_vars: HashSet<String> = HashSet::new();
         for line_no in start..=end {
@@ -1662,6 +1682,7 @@ pub fn collect_syntax_and_semantic_diagnostics(
             if code.is_empty() {
                 continue;
             }
+            has_any_code_line = true;
 
             let cf = classify_control_flow_keyword(code);
             match cf {
@@ -1792,12 +1813,12 @@ pub fn collect_syntax_and_semantic_diagnostics(
                     let val_trim = v.trim().trim_matches('"');
                     if sec_is_key && key_low == "type" && !val_trim.is_empty() {
                         let type_low = val_trim.to_ascii_lowercase();
-                        if !matches!(type_low.as_str(), "hold" | "toggle" | "cycle" | "trigger") {
+                        if !matches!(type_low.as_str(), "hold" | "toggle" | "cycle" | "trigger" | "activate") {
                             diagnostics.push(Diagnostic {
                                 severity: DiagnosticSeverity::Warning,
                                 code: "key_section_invalid".to_string(),
                                 message: format!(
-                                    "[{}] has invalid key `type = {val_trim}` (expected hold, toggle, cycle, or trigger)",
+                                    "[{}] has invalid key `type = {val_trim}` (expected hold, toggle, cycle, trigger, or activate)",
                                     span.name
                                 ),
                                 path: Some(ini_path.to_path_buf()),
@@ -1894,7 +1915,7 @@ pub fn collect_syntax_and_semantic_diagnostics(
             }
         }
 
-        if sec_is_key && !key_has_binding {
+        if sec_is_key && has_any_code_line && !key_has_binding {
             diagnostics.push(Diagnostic {
                 severity: DiagnosticSeverity::Warning,
                 code: "key_section_invalid".to_string(),

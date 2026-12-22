@@ -82,6 +82,7 @@ pub fn join_raw_lines(lines: &[String], line_ending: &str, had_trailing_nl: bool
 }
 
 fn strip_comment_ignoring_quotes(line: &str) -> &str {
+    let line = line.trim_start_matches('\u{FEFF}');
     let mut in_quotes = false;
     let mut escaped = false;
     for (idx, c) in line.char_indices() {
