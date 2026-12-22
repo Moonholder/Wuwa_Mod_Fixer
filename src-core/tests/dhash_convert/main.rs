@@ -1,3 +1,4 @@
+mod cross_file_tests;
 mod format_dispatch_tests;
 mod lifecycle_and_rabbitfx_tests;
 mod pattern_a_tests;

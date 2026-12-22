@@ -20,7 +20,8 @@ use super::reports::{
 use crate::{
     config::{CharacterConfig, CharacterDHashIndex, SharedTextureNode, try_config},
     domain::{
-        asset_store::StagedAssetKind, options::FixerOptions, package::group_into_packages,
+        asset_store::StagedAssetKind, options::FixerOptions,
+        package::{group_into_packages, merge_sibling_namespace_packages},
         package_workspace::PackageWorkspace, pipeline::FixerPipeline, symbol_graph::SymbolGraph,
     },
     errors::FixerError,
@@ -188,7 +189,7 @@ impl ModFixer {
         let started = std::sync::atomic::AtomicUsize::new(0);
         let emit_lock = std::sync::Mutex::new(0usize);
 
-        let packages = group_into_packages(dir, &target_files);
+        let packages = merge_sibling_namespace_packages(group_into_packages(dir, &target_files));
 
         // Execute packages in parallel; within each package, all INIs share one PackageWorkspace
         // (single parse, live SymbolGraph, shared AssetStore, and atomic package commit).
