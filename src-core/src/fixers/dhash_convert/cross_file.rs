@@ -37,9 +37,7 @@ use super::{
         collect_existing_filter_bindings, has_same_branch_emitted_filter, is_resource_compatible_with_r8,
         parse_convertible_slot_line, select_form_b_candidates, select_form_b_entry_matches,
     },
-    state_trigger::{
-        collect_filter_meta, leading_whitespace, parse_filter_ref_line, target_for_filter_on_component,
-    },
+    state_trigger::{collect_filter_meta, leading_whitespace, parse_filter_ref_line, target_for_filter_on_component},
 };
 
 fn extract_raw_namespace(doc: &IniCstDocument) -> Option<String> {
@@ -1200,18 +1198,16 @@ fn parse_present_time_latches(ini: &IniCstDocument) -> Vec<PresentTimeLatch> {
         let latch_depths: Vec<usize> = latches[start_idx..]
             .iter()
             .map(|l| {
-                sec.lines[..l.if_header_idx]
-                    .iter()
-                    .fold(0usize, |d, line| {
-                        let low = line.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-                        if low.starts_with("if") && low.get(2..3).is_some_and(|c| c.starts_with(char::is_whitespace)) {
-                            d + 1
-                        } else if low == "endif" {
-                            d.saturating_sub(1)
-                        } else {
-                            d
-                        }
-                    })
+                sec.lines[..l.if_header_idx].iter().fold(0usize, |d, line| {
+                    let low = line.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                    if low.starts_with("if") && low.get(2..3).is_some_and(|c| c.starts_with(char::is_whitespace)) {
+                        d + 1
+                    } else if low == "endif" {
+                        d.saturating_sub(1)
+                    } else {
+                        d
+                    }
+                })
             })
             .collect();
         for (offset, latch) in latches[start_idx..].iter_mut().enumerate() {
@@ -1317,7 +1313,10 @@ fn parse_time_latch_trigger_body(
                 let Some((g_var, g_val)) = guard else {
                     continue;
                 };
-                if let Some(&ov_val) = latch.override_branch_values.get(&(g_var.clone(), *g_val, local_var.clone())) {
+                if let Some(&ov_val) = latch
+                    .override_branch_values
+                    .get(&(g_var.clone(), *g_val, local_var.clone()))
+                {
                     if !blocked_values.contains(&ov_val) {
                         blocked_values.push(ov_val);
                     }
@@ -1398,11 +1397,13 @@ fn find_companion_same_frame_sync_sites(
         if !target_cids.contains(&cid) {
             continue;
         }
-        if sec
-            .lines
-            .iter()
-            .any(|l| l.split(';').next().unwrap_or("").to_ascii_lowercase().contains(probe_ref_low))
-        {
+        if sec.lines.iter().any(|l| {
+            l.split(';')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains(probe_ref_low)
+        }) {
             continue;
         }
 
@@ -1623,7 +1624,9 @@ pub(crate) fn migrate_cross_file_time_latches_in_package(
                 if !writes_seen {
                     continue;
                 }
-                if sec.name.eq_ignore_ascii_case("present") || !sec.is_texture_override() || sec.component_id().is_some()
+                if sec.name.eq_ignore_ascii_case("present")
+                    || !sec.is_texture_override()
+                    || sec.component_id().is_some()
                 {
                     polluted = true;
                     break;
@@ -1774,7 +1777,10 @@ pub(crate) fn migrate_cross_file_time_latches_in_package(
                             let t = l.trim();
                             !t.is_empty() && !t.starts_with(';')
                         })
-                        .is_some_and(|l| l.to_ascii_lowercase().contains(&format!("@{res_raw}").to_ascii_lowercase()))
+                        .is_some_and(|l| {
+                            l.to_ascii_lowercase()
+                                .contains(&format!("@{res_raw}").to_ascii_lowercase())
+                        })
                         && sec.lines[line_idx + 1..]
                             .iter()
                             .take(3)
@@ -1825,8 +1831,9 @@ pub(crate) fn migrate_cross_file_time_latches_in_package(
 
             let probe_ref = format!("$\\{host_ns}\\wmf_seen_{canon_hash}");
             let probe_ref_low = probe_ref.to_ascii_lowercase();
-            let if_indent =
-                leading_whitespace(&workspace.docs[comp_idx].ini.sections[latch.present_sec_idx].lines[latch.if_header_idx]);
+            let if_indent = leading_whitespace(
+                &workspace.docs[comp_idx].ini.sections[latch.present_sec_idx].lines[latch.if_header_idx],
+            );
             let sync_line = format!("{if_indent}{} = {probe_ref}", latch.seen_var_raw);
             let entry = (latch.present_sec_idx, latch.if_header_idx, vec![sync_line]);
             if !comp_inserts.iter().any(|existing| {
@@ -1989,8 +1996,13 @@ fn qualify_host_vars_in_expr(expr: &str, host_ns: &str, host_consts: &HashSet<St
 }
 
 enum HostFilterNode {
-    Bind { filter_name: String, res_name: String },
-    IfChain { branches: Vec<(&'static str, Option<String>, Vec<HostFilterNode>)> },
+    Bind {
+        filter_name: String,
+        res_name: String,
+    },
+    IfChain {
+        branches: Vec<(&'static str, Option<String>, Vec<HostFilterNode>)>,
+    },
 }
 
 fn extract_host_filter_nodes(
@@ -2195,7 +2207,11 @@ fn render_host_filter_nodes(
     }
 }
 
-fn section_has_active_draw(doc: &IniCstDocument, sec: &crate::domain::cst::IniCstSection, visited: &mut HashSet<String>) -> bool {
+fn section_has_active_draw(
+    doc: &IniCstDocument,
+    sec: &crate::domain::cst::IniCstSection,
+    visited: &mut HashSet<String>,
+) -> bool {
     let sec_low = sec.name.to_ascii_lowercase();
     if !visited.insert(sec_low) {
         return false;
@@ -2370,9 +2386,7 @@ pub(crate) fn propagate_host_filters_to_companion_components_in_package(
             let Some((insert_idx, indent)) = find_companion_filter_insert_pos(comp_sec) else {
                 continue;
             };
-            let comp_hash = comp_sec
-                .get_value_ref("hash")
-                .map(|h| h.trim().to_ascii_lowercase());
+            let comp_hash = comp_sec.get_value_ref("hash").map(|h| h.trim().to_ascii_lowercase());
             let Some(host_sec) = host_snapshot.sections.iter().find(|hs| {
                 hs.component_id() == Some(cid)
                     && hs.lines.iter().any(|l| parse_filter_ref_line(l).is_some())

@@ -147,7 +147,10 @@ impl StateTriggerContext {
                     &check_low,
                     true,
                     false,
-                    Some((&analysis.resources.missing_resources, &analysis.resources.valid_resources)),
+                    Some((
+                        &analysis.resources.missing_resources,
+                        &analysis.resources.valid_resources,
+                    )),
                 )
             } else {
                 None
@@ -1046,14 +1049,15 @@ fn collect_present_latches(ini: &IniCstDocument) -> Vec<StateLatch> {
                 depth = depth.saturating_sub(1);
                 continue;
             }
-            let post_stripped = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(trimmed, "post ")
-                .map(str::trim);
+            let post_stripped =
+                crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(trimmed, "post ").map(str::trim);
             let stripped = post_stripped.unwrap_or(trimmed);
             if let (Some(k), Some(v), _) = parse_line_ref(stripped) {
                 let kl = k.trim().to_ascii_lowercase();
                 if kl.starts_with('$') && v.trim() == "0" {
                     reset_vars.insert(kl.clone());
-                    if depth == 0 && post_stripped.is_some() && !kl.contains('\\') && !direct_post_resets.contains(&kl) {
+                    if depth == 0 && post_stripped.is_some() && !kl.contains('\\') && !direct_post_resets.contains(&kl)
+                    {
                         direct_post_resets.push(kl);
                     }
                 } else if kl.starts_with('$') && is_countdown_decrement_rhs(&kl, v.trim()) {
@@ -1233,9 +1237,7 @@ fn parse_flag_trigger_body(
                     let res_key = res_name.replace('/', "\\").to_ascii_lowercase();
                     // Tolerate both declared-empty/missing resources (e.g. VF3.61 `[ResourceEF2]`)
                     // and completely undeclared unqualified echo resources (e.g. VF3.6 `this = ResourceEF2`).
-                    if missing_res.contains(&res_key)
-                        || (!valid_res.contains(&res_key) && !res_key.contains('\\'))
-                    {
+                    if missing_res.contains(&res_key) || (!valid_res.contains(&res_key) && !res_key.contains('\\')) {
                         continue;
                     }
                 }

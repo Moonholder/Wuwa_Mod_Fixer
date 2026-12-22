@@ -19,6 +19,7 @@ pub struct ShapeKeyRebuilder<'a> {
     config: &'a ShapeKeyFixConfig,
     surface_components: Option<(u32, u32)>,
     custom_shapekey_ids: std::collections::HashSet<u32>,
+    apply_modern_shift: bool,
 }
 
 pub type ShapeKeyFixer<'a> = ShapeKeyRebuilder<'a>;
@@ -69,6 +70,7 @@ impl<'a> ShapeKeyRebuilder<'a> {
             config,
             surface_components,
             custom_shapekey_ids: std::collections::HashSet::new(),
+            apply_modern_shift: false,
         })
     }
 
@@ -79,6 +81,10 @@ impl<'a> ShapeKeyRebuilder<'a> {
 
     pub fn set_custom_shapekeys(&mut self, ids: std::collections::HashSet<u32>) {
         self.custom_shapekey_ids = ids;
+    }
+
+    pub fn set_apply_modern_shift(&mut self, apply: bool) {
+        self.apply_modern_shift = apply;
     }
 
     /// Decides whether the buffers have to be processed at all.
@@ -92,10 +98,12 @@ impl<'a> ShapeKeyRebuilder<'a> {
         match ShapeKeyLayout::detect(offset_buf) {
             ShapeKeyLayout::Legacy | ShapeKeyLayout::Malformed => true,
             ShapeKeyLayout::Modern => {
-                self.config
-                    .channel_substitutes
-                    .as_ref()
-                    .is_some_and(|table| !table.is_empty())
+                self.apply_modern_shift
+                    || self
+                        .config
+                        .channel_substitutes
+                        .as_ref()
+                        .is_some_and(|table| !table.is_empty())
                     || !self.transplant_channels(false).is_empty()
                     || (self.surface_components.is_some() && self.config.reference_asset.is_some())
             }
@@ -177,9 +185,39 @@ impl<'a> ShapeKeyRebuilder<'a> {
                 vertex_offset_base += batch_vertex_count;
             }
 
+            if self.apply_modern_shift {
+                if let Some(shift) = &self.config.modern_channel_shift {
+                    if shift.delta != 0 {
+                        let mut shifted = std::collections::HashMap::with_capacity(extracted_shapekeys.len());
+                        for (ch, data) in extracted_shapekeys {
+                            if ch >= shift.from_channel
+                                && ch <= shift.to_channel
+                                && !self.custom_shapekey_ids.contains(&(ch as u32))
+                            {
+                                let dst = ch as isize + shift.delta;
+                                if dst >= 0 {
+                                    let dst_u = dst as usize;
+                                    if !self.custom_shapekey_ids.contains(&(dst_u as u32)) {
+                                        shifted.insert(dst_u, data);
+                                    }
+                                }
+                            } else {
+                                shifted.insert(ch, data);
+                            }
+                        }
+                        extracted_shapekeys = shifted;
+                        info!(
+                            "Applied modern shapekey channel shift: {}..={} by {:+}",
+                            shift.from_channel, shift.to_channel, shift.delta
+                        );
+                    }
+                }
+            }
+
+            let aa_ch = self.config.resolved_mouth_open_channel();
             let surface_partition = partition.map(|part| {
                 if stride == 12 {
-                    if let Some((_, ids, values)) = extracted_shapekeys.get(&44) {
+                    if let Some((_, ids, values)) = extracted_shapekeys.get(&aa_ch) {
                         return part.with_mouth_motion(ids, values);
                     }
                 }
@@ -604,17 +642,18 @@ impl<'a> ShapeKeyRebuilder<'a> {
         }
 
         let mut surface_partition = partition.cloned();
+        let aa_ch = self.config.resolved_mouth_open_channel();
         let has_aa_remap = self
             .config
             .expression_remap
             .as_ref()
             .and_then(|remap| remap.get(&22))
-            .is_some_and(|targets| targets.iter().any(|t| t.target_channel == 44));
+            .is_some_and(|targets| targets.iter().any(|t| t.target_channel == aa_ch as u16));
         if stride == 12 && has_aa_remap {
             let aa_source = extracted_shapekeys.get(&22).or_else(|| {
                 extracted_shapekeys
                     .contains_key(&86)
-                    .then(|| extracted_shapekeys.get(&44))
+                    .then(|| extracted_shapekeys.get(&aa_ch))
                     .flatten()
             });
             if let (Some(part), Some((_, ids, vals))) = (partition, aa_source) {
@@ -689,7 +728,10 @@ impl<'a> ShapeKeyRebuilder<'a> {
                 return false;
             }
         };
-        let Some(surface) = transplant::transfer_legacy_surface(&asset, pos, part, face, eyes) else {
+        let aa_ch = self.config.resolved_mouth_open_channel();
+        let Some(surface) =
+            super::surface_transfer::transfer_legacy_surface_with_aa(&asset, pos, part, face, eyes, aa_ch)
+        else {
             return false;
         };
         // Fully custom-UV heads (non-official head swaps) carry bespoke visemes
@@ -700,10 +742,14 @@ impl<'a> ShapeKeyRebuilder<'a> {
         }
         let mut missing_stubs = Vec::new();
         let mut incompatible = Vec::new();
+        let b0_shift = aa_ch.saturating_sub(44);
+        let shift_b0 = |c: usize| if c >= 16 && c < 127 { c + b0_shift } else { c };
         const MOUTH_ANCHORS: &[usize] = &[44, 45, 48, 63, 75, 103, 104, 105, 106, 131, 132];
         const SECONDARY_MORPHS: &[usize] = &[
             22, 23, 87, 88, 103, 104, 105, 106, 110, 111, 113, 114, 115, 116, 126, 131, 132, 146,
         ];
+        let is_mouth_anchor = |ch: usize| MOUTH_ANCHORS.iter().any(|&c| shift_b0(c) == ch);
+        let is_secondary_morph = |ch: usize| SECONDARY_MORPHS.iter().any(|&c| shift_b0(c) == ch);
         if heal_only {
             // Check official channels against reference model. Exclude custom shapekeys.
             for channel in &surface.channels {
@@ -715,7 +761,7 @@ impl<'a> ShapeKeyRebuilder<'a> {
                     continue;
                 };
                 if slot.0 == 0 {
-                    if !channel.ids.is_empty() && (SECONDARY_MORPHS.contains(&ch) || !MOUTH_ANCHORS.contains(&ch)) {
+                    if !channel.ids.is_empty() && (is_secondary_morph(ch) || !is_mouth_anchor(ch)) {
                         missing_stubs.push(ch);
                     }
                     continue;
@@ -879,7 +925,10 @@ impl<'a> ShapeKeyRebuilder<'a> {
         diffusion: f32,
     ) -> Vec<transplant::Transplanted> {
         if let (Some(part), Some((face, eyes))) = (partition, self.surface_components) {
-            if let Some(surface) = transplant::transfer_legacy_surface(asset, positions, part, face, eyes) {
+            let aa_ch = self.config.resolved_mouth_open_channel();
+            if let Some(surface) =
+                super::surface_transfer::transfer_legacy_surface_with_aa(asset, positions, part, face, eyes, aa_ch)
+            {
                 let remaining: Vec<_> = channels
                     .iter()
                     .copied()

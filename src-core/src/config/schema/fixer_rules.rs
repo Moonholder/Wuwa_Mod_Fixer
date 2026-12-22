@@ -248,6 +248,24 @@ pub struct ShapeKeyFixConfig {
     /// Radius used to spread a transplanted displacement onto neighbouring mod
     /// vertices that have no coincident reference vertex. `0` disables it.
     pub transplant_diffusion: Option<String>,
+    /// Optional channel index of the mouth-open (AA) shapekey in the target build's
+    /// numbering. Defaults to `44`; set to `45` when a preceding Batch 0 channel
+    /// insertion shifts AA by +1 (e.g. RoverMale).
+    #[serde(default)]
+    pub mouth_open_channel: Option<usize>,
+    /// Optional Batch 0 channel shift applied to pre-shift modern (multi-batch) mods
+    /// identified by `trigger_hash`, before surface repair and channel transplant.
+    #[serde(default)]
+    pub modern_channel_shift: Option<ModernChannelShift>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct ModernChannelShift {
+    pub trigger_hash: Vec<String>,
+    pub from_channel: usize,
+    pub to_channel: usize,
+    pub delta: isize,
 }
 
 impl ShapeKeyFixConfig {
@@ -262,6 +280,10 @@ impl ShapeKeyFixConfig {
             "RoverMale" | "MRoverSkin1" => Some((1, 4)),
             _ => None,
         }
+    }
+
+    pub fn resolved_mouth_open_channel(&self) -> usize {
+        self.mouth_open_channel.unwrap_or(44)
     }
 }
 

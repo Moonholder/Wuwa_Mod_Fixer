@@ -219,8 +219,16 @@ endif
         host_after.contains("if @ResourceTexture31A != 0 && @ps-t0 == @ResourceTexture31A"),
         "{host_after}"
     );
-    assert_eq!(host_after.matches("$wmf_seen_11e01fe8 = time").count(), 2, "{host_after}");
-    assert_eq!(host_after.matches("if $lowerWaterState != 2").count(), 2, "{host_after}");
+    assert_eq!(
+        host_after.matches("$wmf_seen_11e01fe8 = time").count(),
+        2,
+        "{host_after}"
+    );
+    assert_eq!(
+        host_after.matches("if $lowerWaterState != 2").count(),
+        2,
+        "{host_after}"
+    );
     assert_eq!(host_after.matches("$lowerWaterState = 1").count(), 2, "{host_after}");
 
     assert!(!acc_after.contains("[TextureOverrideTexture31]"), "{acc_after}");
@@ -230,7 +238,9 @@ endif
         "{acc_after}"
     );
     assert!(
-        acc_after.find("$activeDSeen = $\\hiyuki\\main\\wmf_seen_11e01fe8").unwrap()
+        acc_after
+            .find("$activeDSeen = $\\hiyuki\\main\\wmf_seen_11e01fe8")
+            .unwrap()
             < acc_after.find("if $pressR == 2").unwrap(),
         "{acc_after}"
     );
@@ -241,7 +251,10 @@ endif
         .expect("companion Component3 must sync latched state before branching");
     let read_pos = comp3_body.find("if $activeD == 0").unwrap();
     assert!(sync_pos < read_pos, "{comp3_body}");
-    assert!(comp3_body[sync_pos..read_pos].contains("if $pressR != 2"), "{comp3_body}");
+    assert!(
+        comp3_body[sync_pos..read_pos].contains("if $pressR != 2"),
+        "{comp3_body}"
+    );
     assert!(comp3_body[sync_pos..read_pos].contains("$activeD = 1"), "{comp3_body}");
     assert!(
         acc_after.contains("ps-t0 = Resource\\hiyuki\\main\\Texture34"),
@@ -350,7 +363,10 @@ $activeD = 2
 
     assert!(!host_after.contains("$wmf_seen_"), "{host_after}");
     assert!(acc_after.contains("[TextureOverrideMeshTrigger]"), "{acc_after}");
-    assert!(acc_after.contains("[TextureOverrideImpureTextureTrigger]"), "{acc_after}");
+    assert!(
+        acc_after.contains("[TextureOverrideImpureTextureTrigger]"),
+        "{acc_after}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -489,26 +505,55 @@ endif
     let c3_start = acc_after.find("[TextureOverrideComponent3]").unwrap();
     let c0_body = &acc_after[c0_start..c3_start];
     let c3_body = &acc_after[c3_start..];
-    assert!(!c0_body.contains("ps-t[Filter_"), "drawless Component0 must not inherit filters: {c0_body}");
+    assert!(
+        !c0_body.contains("ps-t[Filter_"),
+        "drawless Component0 must not inherit filters: {c0_body}"
+    );
 
-    let filter_pos = c3_body.find("if $\\hiyuki\\main\\color2 == 0").expect("qualified guard missing");
+    let filter_pos = c3_body
+        .find("if $\\hiyuki\\main\\color2 == 0")
+        .expect("qualified guard missing");
     let save_pos = c3_body.find("ResourcePST0Ref = ref ps-t0").unwrap();
-    assert!(filter_pos < save_pos, "inherited filters must run before saving caller slots: {c3_body}");
-    assert!(c3_body.contains("ps-t[Filter_C3_N_6c53d6a5] = ref Resource\\hiyuki\\main\\Texture31"), "{c3_body}");
+    assert!(
+        filter_pos < save_pos,
+        "inherited filters must run before saving caller slots: {c3_body}"
+    );
+    assert!(
+        c3_body.contains("ps-t[Filter_C3_N_6c53d6a5] = ref Resource\\hiyuki\\main\\Texture31"),
+        "{c3_body}"
+    );
     assert!(c3_body.contains("elif $\\hiyuki\\main\\color2 == 1"), "{c3_body}");
-    assert!(c3_body.contains("ps-t[Filter_C3_N_6c53d6a5] = ref Resource\\hiyuki\\main\\Texture31A"), "{c3_body}");
-    assert!(c3_body.contains("ps-t[Filter_C3_N_6c65c9e6] = ref Resource\\hiyuki\\main\\Texture34"), "{c3_body}");
-    assert!(!c3_body.contains("@ResourceTexture31"), "host pointer probe must not propagate: {c3_body}");
-    assert!(!c3_body.contains("$wmf_seen_"), "host probe write must not propagate: {c3_body}");
+    assert!(
+        c3_body.contains("ps-t[Filter_C3_N_6c53d6a5] = ref Resource\\hiyuki\\main\\Texture31A"),
+        "{c3_body}"
+    );
+    assert!(
+        c3_body.contains("ps-t[Filter_C3_N_6c65c9e6] = ref Resource\\hiyuki\\main\\Texture34"),
+        "{c3_body}"
+    );
+    assert!(
+        !c3_body.contains("@ResourceTexture31"),
+        "host pointer probe must not propagate: {c3_body}"
+    );
+    assert!(
+        !c3_body.contains("$wmf_seen_"),
+        "host probe write must not propagate: {c3_body}"
+    );
 
     assert!(acc_after.contains("[Filter_C3_N_6c53d6a5]"), "{acc_after}");
     assert!(acc_after.contains("[Filter_C3_N_6c65c9e6]"), "{acc_after}");
     assert!(acc_after.contains("run = SnapshotInitialTextures"), "{acc_after}");
     assert!(acc_after.contains("run = RestoreInitialTextures"), "{acc_after}");
-    assert!(acc_after.trim_end().ends_with("; SHA256 CHECKSUM: keep-at-eof"), "{acc_after}");
+    assert!(
+        acc_after.trim_end().ends_with("; SHA256 CHECKSUM: keep-at-eof"),
+        "{acc_after}"
+    );
 
     let ws2 = run_package_once(&tmp, &ini_paths, &configs, &hash_to_chars);
-    assert!(ws2.docs.iter().all(|d| !d.ini_modified), "second pass must be idempotent");
+    assert!(
+        ws2.docs.iter().all(|d| !d.ini_modified),
+        "second pass must be idempotent"
+    );
     assert_eq!(std::fs::read_to_string(&acc_path).unwrap(), acc_after);
     for doc in &ws2.docs {
         let report = InvariantVerifier::verify(&doc.ini);

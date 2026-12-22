@@ -142,7 +142,11 @@ fn scan_file_namespaces(path: &Path, declared: &mut HashSet<String>, referenced:
             }
         }
         for tok in code.split(|c: char| {
-            c.is_whitespace() || matches!(c, '=' | ',' | '(' | ')' | '&' | '|' | '!' | '"' | '\'' | '+' | '*' | '@')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '=' | ',' | '(' | ')' | '&' | '|' | '!' | '"' | '\'' | '+' | '*' | '@'
+                )
         }) {
             let norm = tok.replace('/', "\\").to_ascii_lowercase();
             let ns_opt = if let Some(rest) = norm.strip_prefix("$\\") {
@@ -150,7 +154,10 @@ fn scan_file_namespaces(path: &Path, declared: &mut HashSet<String>, referenced:
             } else {
                 ["resource\\", "commandlist\\", "customshader\\", "textureoverride\\"]
                     .iter()
-                    .find_map(|prefix| norm.strip_prefix(prefix).and_then(|rest| rest.rsplit_once('\\').map(|(ns, _)| ns)))
+                    .find_map(|prefix| {
+                        norm.strip_prefix(prefix)
+                            .and_then(|rest| rest.rsplit_once('\\').map(|(ns, _)| ns))
+                    })
             };
             if let Some(ns) = ns_opt {
                 if !ns.is_empty() && !is_framework_namespace(ns) {

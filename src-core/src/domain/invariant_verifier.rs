@@ -468,12 +468,17 @@ impl InvariantVerifier {
                 }
             }
 
-            let has_snapshot = !direct_snapshots.is_empty() || (trigger_has_snapshot && !trigger_calls.is_empty());
+            let has_direct_snapshot = !direct_snapshots.is_empty();
+            let has_snapshot = has_direct_snapshot || (trigger_has_snapshot && !trigger_calls.is_empty());
             let has_restore = !direct_sync_restores.is_empty()
                 || !direct_post_restores.is_empty()
                 || (cleanup_has_restore && calls_cleanup);
 
-            if (has_filter_binding || has_snapshot || has_restore) && !(has_snapshot && has_restore) {
+            // Calling a shared `CommandListTriggerResourceOverrides` (e.g. from a LOD component that
+            // has no `ps-t[Filter*]` bindings and uses its own `CommandListCleanupSharedResourcesLOD`)
+            // only snapshots slots without mutating `ps-t*`, so it does not require `RestoreInitialTextures`.
+            let needs_lifecycle_pair = has_filter_binding || has_direct_snapshot || has_restore;
+            if needs_lifecycle_pair && !(has_snapshot && has_restore) {
                 violations.push(InvariantViolation {
                     severity: InvariantSeverity::Error,
                     kind: InvariantKind::UnpairedSnapshotRestore {

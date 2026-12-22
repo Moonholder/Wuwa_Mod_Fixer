@@ -20,9 +20,12 @@ use super::reports::{
 use crate::{
     config::{CharacterConfig, CharacterDHashIndex, SharedTextureNode, try_config},
     domain::{
-        asset_store::StagedAssetKind, options::FixerOptions,
+        asset_store::StagedAssetKind,
+        options::FixerOptions,
         package::{group_into_packages, merge_sibling_namespace_packages},
-        package_workspace::PackageWorkspace, pipeline::FixerPipeline, symbol_graph::SymbolGraph,
+        package_workspace::PackageWorkspace,
+        pipeline::FixerPipeline,
+        symbol_graph::SymbolGraph,
     },
     errors::FixerError,
     events::{EventSink, FixSummary, PipelineEvent},

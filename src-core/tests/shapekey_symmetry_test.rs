@@ -70,6 +70,8 @@ fn test_spatial_symmetry_split() {
         transplant_tolerance: None,
         transplant_diffusion: None,
         face_partition_components: None,
+        mouth_open_channel: None,
+        modern_channel_shift: None,
     };
 
     let rebuilder = ShapeKeyRebuilder::new(&config, "RoverMale").unwrap();

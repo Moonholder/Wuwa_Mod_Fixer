@@ -297,19 +297,16 @@ fn collect_valid_pattern_a_target_resources(
         let mut binding_cf = cf;
         binding_cf.retain_this_bindings_only();
         binding_cf.strip_outer_object_detected();
-        let is_uncond = !binding_cf
-            .to_lines()
-            .iter()
-            .any(|l| {
-                matches!(
-                    crate::domain::scope_tree::CfKeyword::parse(l),
-                    Some(
-                        crate::domain::scope_tree::CfKeyword::If(_)
-                            | crate::domain::scope_tree::CfKeyword::Elif(_)
-                            | crate::domain::scope_tree::CfKeyword::Else
-                    )
+        let is_uncond = !binding_cf.to_lines().iter().any(|l| {
+            matches!(
+                crate::domain::scope_tree::CfKeyword::parse(l),
+                Some(
+                    crate::domain::scope_tree::CfKeyword::If(_)
+                        | crate::domain::scope_tree::CfKeyword::Elif(_)
+                        | crate::domain::scope_tree::CfKeyword::Else
                 )
-            });
+            )
+        });
         let entry = map.entry(target.canonical_hash.clone()).or_default();
         for res in resources {
             let res_low = res.to_ascii_lowercase();

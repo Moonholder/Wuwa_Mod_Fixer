@@ -220,6 +220,13 @@ if (data && data.characters) {
             if (sk.new_vertex_count !== undefined) sk.new_vertex_count = Number(sk.new_vertex_count);
             if (sk.offset_stride !== undefined) sk.offset_stride = Number(sk.offset_stride);
             if (sk.custom_values_array !== undefined) sk.custom_values_array = Number(sk.custom_values_array);
+            if (sk.mouth_open_channel !== undefined) sk.mouth_open_channel = Number(sk.mouth_open_channel);
+            if (sk.modern_channel_shift && typeof sk.modern_channel_shift === 'object') {
+                const mcs = sk.modern_channel_shift;
+                if (mcs.from_channel !== undefined) mcs.from_channel = Number(mcs.from_channel);
+                if (mcs.to_channel !== undefined) mcs.to_channel = Number(mcs.to_channel);
+                if (mcs.delta !== undefined) mcs.delta = Number(mcs.delta);
+            }
             if (Array.isArray(sk.face_partition_components)) {
                 sk.face_partition_components = sk.face_partition_components.map(Number);
             }

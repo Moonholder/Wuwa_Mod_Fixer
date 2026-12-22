@@ -131,6 +131,13 @@ impl PipelineFixer for ShapeKeyFixer {
         if let Some(mut fixer) = ShapeKeyRebuilder::new(config, ctx.char_name) {
             let custom_shapekeys = ctx.ini().collect_custom_shapekey_ids();
             fixer.set_custom_shapekeys(custom_shapekeys);
+            let apply_modern_shift = config.modern_channel_shift.as_ref().is_some_and(|shift| {
+                shift
+                    .trigger_hash
+                    .iter()
+                    .any(|h| ctx.original_hashes().contains(&h.to_lowercase()))
+            });
+            fixer.set_apply_modern_shift(apply_modern_shift);
             let off_bytes = ctx.read_buffer(offset_path)?.to_vec();
             let id_bytes = ctx.read_buffer(id_path)?.to_vec();
             let val_bytes = ctx.read_buffer(val_path)?.to_vec();
@@ -180,13 +187,17 @@ impl PipelineFixer for ShapeKeyFixer {
                     let face = config
                         .resolve_face_partition_components(ctx.char_name)
                         .map(|(f, e)| (f as u32, e as u32));
+                    let aa_ch = config.resolved_mouth_open_channel();
                     if let (Some((face, eyes)), Ok(asset)) = (face, transplant::load_asset(reference)) {
                         // The rebuilt AA field carries the upper/lower identity,
                         // including when the input was historically converted.
                         let mut aligned = part.clone();
-                        if result.offset_buf.len() >= 184 {
-                            let start = u32::from_le_bytes(result.offset_buf[176..180].try_into().unwrap()) as usize;
-                            let end = u32::from_le_bytes(result.offset_buf[180..184].try_into().unwrap()) as usize;
+                        let aa_off = aa_ch * 4;
+                        if result.offset_buf.len() >= aa_off + 8 {
+                            let start =
+                                u32::from_le_bytes(result.offset_buf[aa_off..aa_off + 4].try_into().unwrap()) as usize;
+                            let end = u32::from_le_bytes(result.offset_buf[aa_off + 4..aa_off + 8].try_into().unwrap())
+                                as usize;
                             if let (Some(ids), Some(vals)) = (
                                 result.vertex_id_buf.get(start * 4..end * 4),
                                 result.vertex_offset_buf.get(start * 12..end * 12),
@@ -198,7 +209,9 @@ impl PipelineFixer for ShapeKeyFixer {
                         let mut corrected = pos.clone();
                         let mut head_shift = [0.0f32; 3];
                         let mut color_include_face = true;
-                        if let Some(map) = transplant::transfer_legacy_surface(&asset, pos, &aligned, face, eyes) {
+                        if let Some(map) =
+                            surface_transfer::transfer_legacy_surface_with_aa(&asset, pos, &aligned, face, eyes, aa_ch)
+                        {
                             head_shift = map.head_shift;
                             color_include_face = !map.uv_untrusted || map.uv_coverage >= 0.50;
                             let (lips, teeth) =

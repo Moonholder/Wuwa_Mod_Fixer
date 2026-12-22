@@ -18,6 +18,8 @@ fn config() -> ShapeKeyFixConfig {
         transplant_tolerance: None,
         transplant_diffusion: None,
         face_partition_components: None,
+        mouth_open_channel: None,
+        modern_channel_shift: None,
     }
 }
 
@@ -465,4 +467,109 @@ fn heal_only_heals_hybrid_uv_head_but_skips_fully_custom_uv_head() {
     let ch75_e_c = u32::from_le_bytes(preserved.offset_buf[76 * 4..77 * 4].try_into().unwrap());
     assert_eq!(ch75_s_c, ch75_e_c, "fully custom head (<50% UV) must skip heal_only");
     assert_eq!(preserved.vertex_offset_buf, vals);
+}
+
+#[test]
+fn modern_channel_shift_inserts_channel_16_and_shifts_batch0_idempotently() {
+    use crate::config::ModernChannelShift;
+
+    let (_guard, ref_path, positions) = write_temp_skref(
+        "modern_shift_ch16",
+        &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        &[[0.1, 0.1], [0.2, 0.2]],
+        &[(16, &[0], [0x3c00, 0, 0, 0, 0, 0]), (45, &[0], [0x4000, 0, 0, 0, 0, 0])],
+    );
+
+    let mut cfg = config();
+    cfg.reference_asset = Some(ref_path);
+    cfg.mouth_open_channel = Some(45);
+    cfg.channel_transplant = Some("16".into());
+    cfg.modern_channel_shift = Some(ModernChannelShift {
+        trigger_hash: vec!["3b64306a".into()],
+        from_channel: 16,
+        to_channel: 125,
+        delta: 1,
+    });
+
+    let mut counts0 = [0u32; 127];
+    counts0[15] = 1;
+    counts0[16] = 1;
+    counts0[44] = 1;
+    let mut counts1 = [0u32; 127];
+    counts1[0] = 1; // ch 127 (Batch 1)
+    let off = [batch_slots(&counts0), batch_slots(&counts1)].concat();
+
+    let ids: Vec<u8> = [0u32, 1, 0, 1].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let v15 = [0x3800u16, 0, 0, 0, 0, 0]; // 0.5
+    let v16 = [0x3e00u16, 0, 0, 0, 0, 0]; // 1.5
+    let v44 = [0x4000u16, 0, 0, 0, 0, 0]; // 2.0 (matches ref ch45)
+    let v127 = [0x4200u16, 0, 0, 0, 0, 0]; // 3.0
+    let vals: Vec<u8> = [v15, v16, v44, v127]
+        .iter()
+        .flatten()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+
+    let mut tc = Vec::with_capacity(32);
+    for &[u, v] in &[[0.1f32, 0.1], [0.2, 0.2]] {
+        tc.extend_from_slice(&f32_to_f16(u).to_le_bytes());
+        tc.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+        tc.extend_from_slice(&[0; 12]);
+    }
+    let part = transplant::ComponentPartition {
+        face_candidates: vec![0, 1],
+        texcoords: tc,
+        ..Default::default()
+    };
+
+    let mut fixer = ShapeKeyRebuilder::new(&cfg, "RoverMale").unwrap();
+    fixer.set_apply_modern_shift(true);
+    assert!(fixer.needs_fix(&off));
+    let shifted = fixer
+        .rebuild_buffers_partitioned(&off, &ids, &vals, Some(&positions), Some(&part))
+        .unwrap();
+
+    let slots: Vec<u32> = shifted
+        .offset_buf
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let cnt0 = |k: usize| slots[k + 1] - slots[k];
+    assert_eq!(cnt0(15), 1, "ch15 stays in place");
+    assert_eq!(cnt0(16), 1, "new ch16 populated from reference");
+    assert_eq!(cnt0(17), 1, "old ch16 shifted to ch17");
+    assert_eq!(cnt0(44), 0, "old ch44 moved out to ch45");
+    assert_eq!(cnt0(45), 1, "old ch44 shifted to ch45");
+    assert_eq!(slots[129] - slots[128], 1, "batch 1 ch127 stays in place");
+
+    let payload = |ch: usize| -> [u16; 6] {
+        let base = slots[ch] as usize * 12;
+        let mut arr = [0u16; 6];
+        for i in 0..6 {
+            arr[i] = u16::from_le_bytes([
+                shifted.vertex_offset_buf[base + i * 2],
+                shifted.vertex_offset_buf[base + i * 2 + 1],
+            ]);
+        }
+        arr
+    };
+    assert_eq!(payload(15), v15);
+    assert_eq!(payload(16), [0x3c00, 0, 0, 0, 0, 0]);
+    assert_eq!(payload(17), v16);
+    assert_eq!(payload(45), v44);
+
+    // Second pass with updated hash (apply_modern_shift = false) must not double-shift.
+    fixer.set_apply_modern_shift(false);
+    let again = fixer
+        .rebuild_buffers_partitioned(
+            &shifted.offset_buf,
+            &shifted.vertex_id_buf,
+            &shifted.vertex_offset_buf,
+            Some(&positions),
+            Some(&part),
+        )
+        .unwrap();
+    assert_eq!(again.offset_buf, shifted.offset_buf);
+    assert_eq!(again.vertex_id_buf, shifted.vertex_id_buf);
+    assert_eq!(again.vertex_offset_buf, shifted.vertex_offset_buf);
 }

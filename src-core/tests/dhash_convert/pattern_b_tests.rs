@@ -4891,8 +4891,24 @@ fn countdown_latch_tolerates_undeclared_echo_and_preserves_unconditional_pattern
 
     let mut textures = HashMap::new();
     for (h, id, typ, slots, state, dh, derive) in [
-        ("63e009b9", vec![3], "M", vec![0, 2, 5], None, "221521d421a83a0c:r8", HashMap::new()),
-        ("164df2d5", vec![3], "N", vec![0, 3, 8], None, "8e959ad5456bdaae:7u", HashMap::new()),
+        (
+            "63e009b9",
+            vec![3],
+            "M",
+            vec![0, 2, 5],
+            None,
+            "221521d421a83a0c:r8",
+            HashMap::new(),
+        ),
+        (
+            "164df2d5",
+            vec![3],
+            "N",
+            vec![0, 3, 8],
+            None,
+            "8e959ad5456bdaae:7u",
+            HashMap::new(),
+        ),
         (
             "bf997bb0",
             vec![3],
@@ -4902,9 +4918,33 @@ fn countdown_latch_tolerates_undeclared_echo_and_preserves_unconditional_pattern
             "2235378c2bac7532:3u",
             HashMap::from([("Charged".to_string(), vec!["0c9de429".to_string()])]),
         ),
-        ("7a96109f", vec![3, 5], "", vec![1, 6], Some("charged"), "75cbaa87575515cc:3u", HashMap::new()),
-        ("0c9de429", vec![3], "L", vec![2, 7], Some("charged"), "2237378c2bbc7434:3u", HashMap::new()),
-        ("239cabd0", vec![3], "D", vec![3, 4, 9], None, "9ad19ad232aaaab4:7s", HashMap::new()),
+        (
+            "7a96109f",
+            vec![3, 5],
+            "",
+            vec![1, 6],
+            Some("charged"),
+            "75cbaa87575515cc:3u",
+            HashMap::new(),
+        ),
+        (
+            "0c9de429",
+            vec![3],
+            "L",
+            vec![2, 7],
+            Some("charged"),
+            "2237378c2bbc7434:3u",
+            HashMap::new(),
+        ),
+        (
+            "239cabd0",
+            vec![3],
+            "D",
+            vec![3, 4, 9],
+            None,
+            "9ad19ad232aaaab4:7s",
+            HashMap::new(),
+        ),
     ] {
         textures.insert(
             h.to_string(),
@@ -5184,12 +5224,18 @@ endif
     assert!(!out.contains("[TextureOverrideTexture4]"), "{out}");
     assert!(!out.contains("[TextureOverrideTexture4_LOD]"), "{out}");
     assert!(!out.contains("[TextureOverrideTexture4_LOD_0]"), "{out}");
-    assert!(!out.contains("if @ResourceTexture8"), "unrelated active flag must not probe: {out}");
+    assert!(
+        !out.contains("if @ResourceTexture8"),
+        "unrelated active flag must not probe: {out}"
+    );
     let probe_pos = out
         .find("if @ResourceTexture4 != 0 && @ps-t0 == @ResourceTexture4")
         .expect(&out);
     let body_if_pos = out.find("if $body == 1").expect(&out);
-    assert!(probe_pos < body_if_pos, "probe must set $body before Component3 checks it:\n{out}");
+    assert!(
+        probe_pos < body_if_pos,
+        "probe must set $body before Component3 checks it:\n{out}"
+    );
     assert!(out[probe_pos..body_if_pos].contains("$body = 1"), "{out}");
     assert!(out.contains("ps-t[FilterTexture7] = ref ResourceTexture7"), "{out}");
 

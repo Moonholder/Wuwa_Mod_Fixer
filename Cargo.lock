@@ -6094,7 +6094,7 @@ dependencies = [
 
 [[package]]
 name = "wuwa-mod-cli"
-version = "3.8.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6110,7 +6110,7 @@ dependencies = [
 
 [[package]]
 name = "wuwa-mod-core"
-version = "3.8.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6138,7 +6138,7 @@ dependencies = [
 
 [[package]]
 name = "wuwa-mod-tauri"
-version = "3.8.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",

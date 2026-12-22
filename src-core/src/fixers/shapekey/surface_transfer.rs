@@ -95,6 +95,17 @@ pub fn transfer_legacy_surface(
     face_component: u32,
     eyes_component: u32,
 ) -> Option<SurfaceTransfer> {
+    transfer_legacy_surface_with_aa(asset, positions, partition, face_component, eyes_component, 44)
+}
+
+pub fn transfer_legacy_surface_with_aa(
+    asset: &ReferenceAsset,
+    positions: &[u8],
+    partition: &ComponentPartition,
+    face_component: u32,
+    eyes_component: u32,
+    aa_channel: usize,
+) -> Option<SurfaceTransfer> {
     if asset.surface.len() != asset.positions.len() || partition.texcoords.is_empty() {
         return None;
     }
@@ -104,7 +115,7 @@ pub fn transfer_legacy_surface(
     let mut face_uv_untrusted = false;
     let mut uv_matched = std::collections::HashSet::new();
     let mut mouth = vec![[0f32; 3]; asset.positions.len()];
-    if let Some((_, ids, vals)) = asset.channel(44) {
+    if let Some((_, ids, vals)) = asset.channel(aa_channel) {
         for (&id, value) in ids.iter().zip(vals.chunks_exact(6)) {
             if let Some(dst) = mouth.get_mut(id as usize) {
                 *dst = std::array::from_fn(|i| f16_to_f32(value[i]));
