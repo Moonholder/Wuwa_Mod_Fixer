@@ -1929,3 +1929,101 @@ filename = Textures/Diffuse0.dds
     assert!(!lod2.contains("SnapshotInitialTextures"), "{lod2}");
     assert!(!lod2.contains("RestoreInitialTextures"), "{lod2}");
 }
+
+#[test]
+fn alpha_suffixed_component_section_like_component1damage_converts_and_gets_lifecycle() {
+    let dir = std::env::temp_dir().join("wmf_test_component1damage_suffix");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_dx10_dds(&dir.join("Textures/Comp1_D.dds"), 99);
+
+    let cfg = CharacterConfig {
+        main_hashes: vec![wuwa_mod_core::config::Replacement {
+            old: vec!["12b90236".to_string()],
+            new: "c99c5635".to_string(),
+        }],
+        textures: HashMap::from([(
+            "988c2332".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![1],
+                    type_: "D".to_string(),
+                    slot: Some(vec![2]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("89b3999596954f95:7s").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let ini = "\
+[TextureOverrideComponent1]
+hash = c99c5635
+match_first_index = 11400
+match_index_count = 29532
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    drawindexed = 14112, 0, 0
+endif
+
+[TextureOverrideComponent1damage]
+hash = c99c5635
+match_first_index = 11400
+match_index_count = 29532
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    drawindexed = 14112, 0, 0
+endif
+
+[TextureOverrideTexture8]
+hash = 988c2332
+match_priority = 0
+this = ResourceTexture8
+
+[ResourceTexture8]
+filename = Textures/Comp1_D.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    let c1_start = out.find("[TextureOverrideComponent1]\n").unwrap();
+    let dmg_start = out.find("[TextureOverrideComponent1damage]\n").unwrap();
+    let filter_start = out.find("\n[FilterTexture8]").unwrap();
+    let c1_body = &out[c1_start..dmg_start];
+    let dmg_body = &out[dmg_start..filter_start];
+
+    assert!(
+        c1_body.contains("ps-t[FilterTexture8] = ref ResourceTexture8"),
+        "{c1_body}"
+    );
+    assert!(
+        dmg_body.contains("ps-t[FilterTexture8] = ref ResourceTexture8"),
+        "{dmg_body}"
+    );
+    assert!(c1_body.contains("run = SnapshotInitialTextures"), "{c1_body}");
+    assert!(c1_body.contains("post run = RestoreInitialTextures"), "{c1_body}");
+    assert!(dmg_body.contains("run = SnapshotInitialTextures"), "{dmg_body}");
+    assert!(dmg_body.contains("post run = RestoreInitialTextures"), "{dmg_body}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "unexpected violations: {}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

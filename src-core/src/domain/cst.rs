@@ -271,14 +271,22 @@ impl IniCstSection {
     }
 
     fn split_component_id_and_suffix(rest: &str) -> Option<(u32, Option<&str>)> {
-        match rest.find('_') {
-            Some(idx) if idx + 1 < rest.len() => {
-                let cid = rest[..idx].parse::<u32>().ok()?;
-                Some((cid, Some(&rest[idx + 1..])))
-            }
-            Some(_) => None,
-            None => rest.parse::<u32>().ok().map(|cid| (cid, None)),
+        let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len == 0 {
+            return None;
         }
+        let cid = rest[..digit_len].parse::<u32>().ok()?;
+        let tail = &rest[digit_len..];
+        if tail.is_empty() {
+            return Some((cid, None));
+        }
+        if let Some(after_sep) = tail.strip_prefix('_').or_else(|| tail.strip_prefix('.')) {
+            return (!after_sep.is_empty()).then_some((cid, Some(after_sep)));
+        }
+        if tail.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
+            return Some((cid, Some(tail)));
+        }
+        None
     }
 
     fn parse_component_header_parts(name: &str) -> Option<(Option<&str>, u32, Option<&str>)> {

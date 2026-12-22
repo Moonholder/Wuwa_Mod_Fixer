@@ -160,19 +160,17 @@ settings:
     5e57f594: {replace: [5b587436], dh: 000080a03c34e0e0:b8}
     742c5c7b: {replace: [21f813ba], dh: 0010101010101000:7s}
     7a9915c5: {dh: 0000000000020000:r8}
-    7ed83a67: {dh: 8040400000010000:3u}
-    8383cbbf: {}
+    7ed83a67: {replace: [45986bf4], dh: 8040400000010000:3u}
     99527ecc: {dh: f22e9ae4b2821ad5:7u}
-    a506a70d: {dh: 0056c60b0f0f5448:3s}
-    b0f668d2: {dh: 4440400000010000:1s}
-    ea3b578e: {replace: [8a1d2f74]}
+    a506a70d: {replace: [8383cbbf], dh: 0056c60b0f0f5448:3s}
+    b0f668d2: {replace: [ea3b578e, 8a1d2f74], dh: 4440400000010000:1s}
     308e6e5e: {replace: [9006aa46], dh: 96a98ab54a5d363c:r8}
     49f2dadb: {dh: 1818081010e08808:b8s}
     500f741f: {replace: [05231837], dh: b64d72e305da3ab5:7s}
     9934ca23: {dh: 8e73530b4971339e:7s}
     00e3f13b: {dh: 3c29a8cb496bb7de:7s}
-    20bb1b79: {dh: 0010204040404000:1u}
-    3b7bb80a: {dh: 204000000000c040:1s}
+    20bb1b79: {replace: [ee161660], dh: 0010204040404000:1u}
+    3b7bb80a: {replace: [5d18e123], dh: 204000000000c040:1s}
     7a3b35a7: {dh: 50d535aad9999b4a:1u}
     8f4cd91d: {dh: 00102040c0808000:1u}
     '99344498': {dh: 20c0000000000040:1s}
@@ -227,7 +225,7 @@ characters:
     skip_components: [4]
     textures:
       d0d9fec7: {meta: {id: 0, type: 'D', slot: 0}, replace: [41d712e3, 3dcf2a5e], dh: 3d9a762c91e6cb5b:7s}
-      987e39a0: {meta: {id: 0, slot: 1}, replace: [3edd37c6, 4eba0ca3], dh: 4c9b7486e0e7f612:7u}
+      987e39a0: {meta: {id: 0, type: L, slot: 1}, replace: [3edd37c6, 4eba0ca3], dh: 4c9b7486e0e7f612:7u}
       8f8bcf37: {meta: {id: 1, type: 'D', slot: 0}, replace: [78616c21, 7f4b67b2], dh: 949631e0d080f0b0:7s}
       3d2e3ae5: {meta: {id: 2, type: 'N', slot: 0}, replace: [b94cc7e1, b06caa8d], dh: 4a65ac992c2df55a:7u}
       8a4f8e71: {meta: {id: 2, type: 'L', slot: 1}, replace: [be78068e], dh: 0000000000800001:1u}
@@ -417,7 +415,7 @@ characters:
       - {trigger_hash: [37bed36b, 4a2b2eca], vertex_groups: '17:20,18:21,19:18,20:19,21:17,51:53,52:51,53:52,84:85,85:87,86:88,87:89,88:84,89:86,119:122,120:121,121:119,122:120,123:128,124:129,125:126,126:125,127:123,128:124,129:127,133:136,134:137,135:133,136:140,137:141,138:142,139:134,140:135,141:138,142:139', component_remap: [{component_index: '0', indices: '17:20,18:21,19:18,20:19,21:17'}, {component_index: '3', indices: '14:16,15:14,16:15,47:48,48:50,49:51,50:52,51:47,52:49,82:85,83:84,84:82,85:83,86:91,87:92,88:89,89:88,90:86,91:87,92:90,96:99,97:100,98:96,99:103,100:104,101:105,102:97,103:98,104:101,105:102'}, {component_index: '4', indices: '17:21,18:19,19:17,20:18,21:20'}]}
     textures:
       f53d53ca: {meta: {id: 0, type: D, slot: 0}, replace: [f0f101b3, 7404e947], derive: {LOD: [588b7355]}, dh: 2b0e82edd58d8e4e:7s}
-      c04e0311: {meta: {id: 0, slot: 1}, replace: [43ae1deb, 1a09bbb5], dh: d0801409bcccad0a:7u}
+      c04e0311: {meta: {id: 0, type: L, slot: 1}, replace: [43ae1deb, 1a09bbb5], dh: d0801409bcccad0a:7u}
       a8ea4254: {meta: {id: 1, type: D, slot: 0}, replace: [4e4d79b9, 7c460f02], derive: {LOD: [a3636075]}, dh: a66426764699b9af:7s}
       96e747e9: {meta: {id: 1, type: L, slot: 1}, replace: [fe4e4afe, d755a4a9], dh: 4043a307171d1924:7u}
       aec13ff5: {meta: {id: 2, type: D, slot: 0}, replace: [64b13efd, 804d32e9], derive: {LOD: [fcb7c144]}, dh: b28eb2e0a2298180:7s}
@@ -465,7 +463,7 @@ characters:
       - {old: [5943f99a], new: 5943f99a}
     textures:
       cf4ff3f7: {meta: {id: 0, type: D, slot: 0}, replace: [0f4e6e0a, 93f37a93], derive: {LOD: [e77d028f]}, dh: 4b5552b6565aaa27:7s}
-      e115dd0f: {meta: {id: 0, slot: 1}, replace: [10cdc735, 79c389b5], dh: 295d5ab3ca4aaea0:7u}
+      e115dd0f: {meta: {id: 0, type: L, slot: 1}, replace: [10cdc735, 79c389b5], dh: 295d5ab3ca4aaea0:7u}
       86719b26: {meta: {id: 1, type: D, slot: 0}, replace: [ef87053b, 41be688c], derive: {LOD: [eeb2be86]}, dh: b42d97e96db038b8:7s}
       7b561212: {meta: {id: 1, type: L, slot: 1}, replace: [92036301, 567e2ab7], dh: 34ce08e918a429a9:7u}
       3beb30a2: {meta: {id: 2, slot: 0}, replace: [53770d61], dh: 8402040000000000:1u}
@@ -485,7 +483,7 @@ characters:
       - {old: [3acffb93], new: 3acffb93}
     textures:
       30e3b277: {meta: {id: 0, type: 'D', slot: 0}, replace: [8dee1ac6], dh: b5ca286165d0cada:7s}
-      28d5d78d: {meta: {id: 0, slot: 1}, replace: [84912b43], dh: 45082850708e6a5a:7u}
+      28d5d78d: {meta: {id: 0, type: L, slot: 1}, replace: [84912b43], dh: 45082850708e6a5a:7u}
       6864fc55: {meta: {id: 1, type: 'D', slot: 0}, replace: [40adbec5], dh: 9422307495a5b569:7s}
       79a71362: {meta: {id: 1, type: 'L', slot: 1}, replace: [a982c93c], dh: 903292145291914c:7u}
       47e1a57c: {meta: {id: 2, slot: 0}, replace: [d9d80742], dh: 2302220080800000:1u}
@@ -503,7 +501,7 @@ characters:
       - {old: [9c24e7eb], new: 9c24e7eb}
     textures:
       10957a71: {meta: {id: 0, type: D, slot: 0}, replace: [5687b335], dh: 616ae61eae763731:7s}
-      b8801141: {meta: {id: 0, slot: 1}, replace: [d4a87b42, 7e87c77a], dh: 2002032626321114:7u}
+      b8801141: {meta: {id: 0, type: L, slot: 1}, replace: [d4a87b42, 7e87c77a], dh: 2002032626321114:7u}
       4a280edd: {meta: {id: 1, type: D, slot: 0}, replace: [b578f66a, 3320efad], derive: {LOD: [6827684d, aba928d9]}, dh: 59b9b555ca8811bb:7s}
       29d41134: {meta: {id: 1, type: L, slot: 1}, replace: [88fc89dd, 0485b505], dh: 099915554ad28402:7u}
       f32521f0: {meta: {id: 2, slot: 0}, replace: [f3e04a65], derive: {LOD: [2ebfd442, 107a92cf]}, dh: 2306038080808001:1u}
@@ -534,11 +532,11 @@ characters:
       f0c34a19: {meta: {id: [0, 1], slot: 0}, replace: [afadfdbd, 837c1b30], derive: {LOD: [82d321e6,2d9cd43e]}, dh: 34965a35ca4a1568:7s}
       5a9e1b32: {meta: {id: [0, 1], slot: 1}, replace: [b4355151, 6ce51d7a], dh: 240a8301481f144e:7u}
       d3c25884: {meta: {id: 2, type: D, slot: 0}, replace: [4cbab190, faf8f2ae], dh: b28ab2f0e88ec0c0:7s}
-      4a267043: {meta: {id: 3, type: N, slot: 0}, replace: [d8a26ff8, 5d4de02b], dh: a630302ab1da0a1a:7u}
+      72f2e010: {meta: {id: 3, type: N, slot: 0}, replace: [4a267043, d8a26ff8, 5d4de02b], dh: ace2b52941da1a09:7u}
       47ae7506: {meta: {id: 3, type: L, slot: 1}, replace: [d8fd5c40], dh: 1228080600000002:1u}
       c3e86a78: {meta: {id: 3, type: D, slot: 2}, replace: [9b03ba8c, 830aecff], dh: 3cb9d864349aa8ca:7s}
       120ce215: {meta: {id: 3}, replace: [277dcf73, 212d1d6a], derive: {LOD: [802a3cd8,245012b8]}, dh: 3cb9d866245aa8ca:3s}
-      21c818e8: {meta: {id: 4, type: N, slot: 0}, replace: [26e023bb, 0f14fc34], dh: 4866c042451c512e:7u}
+      79c25bf6: {meta: {id: 4, type: N, slot: 0}, replace: [21c818e8, 26e023bb, 0f14fc34], dh: c86c48c26516552d:7u}
       af6c88fe: {meta: {id: 4, type: L, slot: 1}, replace: [29fedfbc], dh: 0000000606e01a04:1u}
       6ff3ee98: {meta: {id: 4, type: D, slot: 2}, replace: [fed8469a, 3a299182], dh: 165252169ef89a44:7s}
       e7723c8d: {meta: {id: 4}, replace: [4f357454, 5f4e6f09], derive: {LOD: [7554e240,856285d6]}, dh: 3653561498f8daa1:3s}
@@ -603,7 +601,7 @@ characters:
       69cca045: {meta: {id: 0, type: D, slot: 0}, replace: [a522548d, ea549e9a], derive: {LOD: [918862db]}, dh: 92664a4d5d2df819:7s}
       a16a1785: {meta: {id: 0, slot: 1, no_dhash: true}, replace: [24d244c6, 2c08bef8], dh: 30466e4c0508ac00:7u}
       b1245e44: {meta: {id: 1, type: D, slot: 0}, replace: [514a16b0, 30bc60f3], derive: {LOD: [f713fa8b]}, dh: e483a1e35154d458:7s}
-      5be8371d: {meta: {id: 1, slot: 1, no_dhash: true}, replace: [df2d1f7b, 9ec0b80f], dh: 284c60cb41042ea8:7u}
+      5be8371d: {meta: {id: 1, type: L, slot: 1, no_dhash: true}, replace: [df2d1f7b, 9ec0b80f], dh: 284c60cb41042ea8:7u}
   CarlottaHairCrystal:
     main_hashes:
       - {old: [873457db], new: 873457db}
@@ -636,9 +634,9 @@ characters:
       - {old: [fef960d0], new: fef960d0}
     textures:
       69cca045: {meta: {id: 0, type: D, slot: 0}, replace: [a522548d, ea549e9a], dh: 92664a4d5d2df819:7s}
-      3674bae1: {meta: {id: 0, slot: 1}, replace: [05824707, 50c8f761], dh: 30466e4c0508ac00:7u}
+      3674bae1: {meta: {id: 0, type: L, slot: 1}, replace: [05824707, 50c8f761], dh: 30466e4c0508ac00:7u}
       b1245e44: {meta: {id: 1, type: D, slot: 0}, replace: [514a16b0, 30bc60f3], dh: e483a1e35154d458:7s}
-      5be8371d: {meta: {id: 1, slot: 1}, replace: [df2d1f7b, 9ec0b80f], dh: 284c60cb41042ea8:7u}
+      5be8371d: {meta: {id: 1, type: L, slot: 1}, replace: [df2d1f7b, 9ec0b80f], dh: 284c60cb41042ea8:7u}
   Cartethyia:
     main_hashes:
       - {old: [b1213fab], new: a48fddd1}
@@ -653,7 +651,7 @@ characters:
       - {trigger_hash: [b1213fab], vertex_groups: '203:204,204:203,218:214,219:215,220:216,224:220,225:221,226:222,232:228,233:229,235:231,236:232,237:233,238:234,239:235,240:236,241:237,242:238,243:239,244:240,246:242,247:243,248:244,249:245,251:247,252:248,253:249,254:250'}
     textures:
       0bfd71fc: {meta: {id: 0, type: 'D', slot: 0}, replace: [d98578ec, 64cd06f9], derive: {LOD: [d4d72003]}, dh: 3969a953b4fd3808:7s}
-      f80dca17: {meta: {id: 0, slot: 1}, replace: [b8b55682, fb32025d], dh: 92c8a8310428389a:7u}
+      f80dca17: {meta: {id: 0, type: L, slot: 1}, replace: [b8b55682, fb32025d], dh: 92c8a8310428389a:7u}
       686062fc: {meta: {id: 0}, dh: 1969a9d3b4fd3808:3s}
       6189a189: {meta: {id: 1, type: 'D', slot: 0}, replace: [5ca9b4f0, 3ff8b56e], derive: {LOD: [3e3bc6a6]}, dh: 65a1ab6a2bb5a1d4:7s}
       67eb6f03: {meta: {id: 1, type: 'L', slot: 1}, replace: [6b7fb28f, d10e2ae1], dh: 20252a2b283060a0:7u}
@@ -728,7 +726,7 @@ characters:
     textures:
       16c9c42e: {meta: {id: 0, type: 'N', slot: 0}, replace: [edd1df6c, 7f7c7b9c], derive: {LOD: [308e414b, ea9f735c]}, dh: 1175c77451d248fa:7u}
       f87e0c3a: {meta: {id: 0, type: 'D', slot: 1}, replace: [45938ff1, 529d2b99], derive: {LOD: [98cc11d6, 977c3a73]}, dh: 66a24aae3c098cb9:7s}
-      bb990db0: {meta: {id: 0, slot: 2}, replace: [b7ea5559, e6947b37], dh: 26464aba14c490e0:7u}
+      bb990db0: {meta: {id: 0, type: L, slot: 2}, replace: [b7ea5559, e6947b37], dh: 26464aba14c490e0:7u}
       fcf01372: {meta: {id: 1, slot: 0}, dh: d7a8b555bbda4a41:7u}
       fc040420: {meta: {id: 1, type: 'D', slot: 1}, replace: [e5a02d0a, bfc103ef], derive: {LOD: [38ffb32d, b9e3da02]}, dh: aeaeaecd4a486db4:7s}
       a5ad8491: {meta: {id: 1, type: 'L', slot: 2}, replace: [0a785985, 91eab4e8], dh: 206c9850944c8980:7u}
@@ -751,7 +749,7 @@ characters:
     main_hashes:
       - {old: [afa1587c], new: afa1587c}
     textures:
-      d3b9ba76: {meta: {id: 0, slot: 0}, replace: [0aaef5a6, fadd0cd0], dh: 000021380c0a0204:3u}
+      d3b9ba76: {meta: {id: 0, type: 'L', slot: 0}, replace: [0aaef5a6, fadd0cd0], dh: 000021380c0a0204:3u}
       f2646d21: {meta: {id: 0, type: 'D', slot: 1}, replace: ['37250244', 8348a33b, 15cddd7c], derive: {LOD: [15fbfc67]}, dh: d187e1d363abe5f5:7s}
       9ccd7ea7: {meta: {id: 0, slot: 5}, replace: [d0d2cc80], dh: c8a56943a3a361b1:7u}
       a842d51f: {meta: {id: 1, type: 'L', slot: 0}, replace: [130a3d58], dh: ffff000000ff0000:3u}
@@ -811,7 +809,7 @@ characters:
       - {old: [9b69878e], new: 9b69878e}
     textures:
       cfd3e3b7: {meta: {id: 0, type: D, slot: 0}, replace: [75333d76, 8f423e37], derive: {LOD: [faf0529c]}, dh: 67616aa7a5a79959:7s}
-      ff5dd065: {meta: {id: 0, slot: 1}, replace: [ab72381e, eee73787], dh: 284022420a2a0801:7u}
+      ff5dd065: {meta: {id: 0, type: L, slot: 1}, replace: [ab72381e, eee73787], dh: 284022420a2a0801:7u}
       4774d118: {meta: {id: 1, type: D, slot: 0}, replace: [873ca04e, ba246036], derive: {LOD: [dd80f74a]}, dh: f369cb2c2ed35a39:7s}
       311691b1: {meta: {id: 1, type: L, slot: 1}, replace: [a7141c04, 4a2657d7], dh: 1055c9ad05420b08:7u}
       b2ce9b20: {meta: {id: 2, slot: 0}, replace: [94d10f56, cb974015], dh: 21020280808080c0:1u}
@@ -831,7 +829,7 @@ characters:
     skip_components: [6]
     textures:
       141dbc74: {meta: {id: 0, type: D, slot: 0}, replace: [10d1aeac, fe853fcf], dh: e56b283125947572:7s}
-      c2bddf85: {meta: {id: 0, slot: 1}, replace: [a20c032a, 19d3de08], dh: 0029312194d45554:7u}
+      c2bddf85: {meta: {id: 0, type: L, slot: 1}, replace: [a20c032a, 19d3de08], dh: 0029312194d45554:7u}
       d08e5294: {meta: {binds: {0: 2, 1: 2, 2: 3, 3: 7, 4: 3, 5: 7, 6: 0, 7: [1, 2]}}, dh: 0003020302030202:7s}
       fb5cd7be: {meta: {id: 1, type: D, slot: 0}, replace: [342dcbc3, 852b2b72], dh: 5588982991674565:7s}
       f6c53a65: {meta: {id: 1, type: L, slot: 1}, replace: [e7f8bb3b, bf7e0ab1], dh: 90ec0c3860605130:7u}
@@ -890,7 +888,7 @@ characters:
       - {old: [9f182348], new: 9f182348}
     textures:
       698b7c01: {meta: {id: 0, type: D, slot: 0}, replace: [cea68862, 1dd49aa4], derive: {LOD: [13f91645, ab76fc06]}, dh: 9b532b4b5b1ba6af:7s}
-      387fd9fd: {meta: {id: 0, slot: 1}, replace: [7536f732, 5da1a7ae], dh: 82aaaaab0a24202a:7u}
+      387fd9fd: {meta: {id: 0, type: L, slot: 1}, replace: [7536f732, 5da1a7ae], dh: 82aaaaab0a24202a:7u}
       42b069e8: {meta: {id: 0}, replace: [45a6240e, bcf3db0a, b66ac42f], derive: {LOD: [d780fac3, 75de5661]}, dh: 9b535b4b0b29a2af:1s}
       75ca69a3: {meta: {id: 1, type: D, slot: 0}, replace: [3802a4e4, f6910c93], derive: {LOD: [e55d3ac3, b1ac6c5c]}, dh: f1c61607878e1e36:7s}
       5572b370: {meta: {id: 1, type: L, slot: 1}, replace: [18a39719, da15e0f7], dh: d00090a04a988c96:7u}
@@ -927,7 +925,7 @@ characters:
       - {trigger_hash: [077c8876], vertex_groups: '73:93,74:94,75:95,76:96,77:97,78:98,79:99,80:100,81:101,82:102,83:103,84:104,85:105,86:106,87:107,88:108,89:109,90:110,91:111,92:112,93:113,94:114,95:115,96:116,97:117,98:118,99:119,100:120,101:121,102:122,103:123,104:124,105:125,106:126,107:127,108:128,109:129,110:130,111:131,112:132,113:133,114:134,115:135,116:136,117:137,118:138,119:139,120:140,121:141,122:142,123:143,124:144,125:145,126:146,127:147,128:148,129:149,130:150,131:151,132:152,133:153,134:154,135:155,136:156,137:157,138:158,139:159,140:160,141:161,142:162,143:163,144:164,145:165,146:166,147:167,148:168,149:169,150:170,151:171,152:172,153:173,154:174,155:175,156:176,157:177,158:178,159:179,160:180,161:181,162:182,163:183,164:184,165:185,166:186,167:187,168:188,169:189,170:190,171:191,172:192,173:193,174:194,175:195,176:196,177:197,178:198,179:199,180:200,181:201,182:202,183:203,184:204,185:205,186:206,187:207,188:208,189:209,190:210,191:211,192:212,193:213,194:214,195:215,196:216,197:217,198:218,199:219,200:220,201:221,202:222,203:223,204:224,205:225,206:226,207:227,208:228,209:229,210:230,211:231,212:232,213:233,214:234,215:235,216:236,217:237,218:238,219:239,220:240,221:241,222:242,223:243,224:244,225:245,229:249,230:250,231:251,232:252,233:253,234:254,235:255,236:256,237:257,238:258,239:259,240:260,241:261,242:262,243:263,244:264,245:265,246:266,247:267,248:268,249:269,250:270,251:271,252:272,253:273,254:274,255:275,256:276,257:277,258:278,259:279,260:280,261:281,262:282,263:283,264:284,265:285,266:286,267:287,268:288,269:289,270:290,271:291,272:292,273:293,274:294,275:295,276:296,277:297,278:298,279:299,280:300,281:301,282:302,283:303,284:304,285:305,286:306,287:307,288:308,289:309,290:310,291:311,292:312,293:313,294:314,295:315,296:316,297:317,298:318,299:319,300:320,301:321,302:322,303:323,304:324,305:325,306:326,307:327,308:328,309:329,310:330,311:331,312:332,313:333,314:334,315:335,316:336,317:337,318:338,319:339,320:340,321:341,322:342,323:343,324:344,325:345,326:346,327:347,328:348,329:349,330:350,331:351,332:352,333:353,334:354'}
     textures:
       083895b3: {meta: {id: 0, type: D}, replace: [09d68397], derive: {LOD: [d5670b94,f0b9c66b,629f18a6,aab5a104]}, dh: 47e9edb26a749a78:7s}
-      5b44af6d: {replace: [62181364], derive: {LOD: [dd126a69, 06822233]}, dh: 2a24110305921820:3u}
+      5b44af6d: {meta: {id: 0, type: L}, replace: [62181364], derive: {LOD: [dd126a69, 06822233]}, dh: 2a24110305921820:3u}
       324c2f74: {replace: [798458c9], dh: 96732150a5748d69:7u}
       b07466a5: {meta: {id: 1, type: D}, replace: [79bfbc77], derive: {LOD: [6d2bf882,4e71ebae]}, dh: 81aaa66e36555af9:7s}
       42e3888a: {replace: [9128876d], dh: d12a525d2b555db1:7u}
@@ -1060,7 +1058,7 @@ characters:
     stride_fix: {trigger_hash: [618a230e, a74b1202, 6a4d2710, 6a6cd394]}
     textures:
       d602d819: {meta: {id: 0, type: 'D', slot: 0}, replace: [4bac35dd, bd6bfc8f, 14e47dee], dh: b466b55b0d5d5558:7s}
-      6fb23061: {meta: {id: 0, slot: 1}, replace: [c51aa8d2, f4e65f69], dh: 052db569281ddd0c:7u}
+      6fb23061: {meta: {id: 0, type: L, slot: 1}, replace: [c51aa8d2, f4e65f69], dh: 052db569281ddd0c:7u}
       f1107aad: {meta: {id: 1, type: 'D', slot: 0}, replace: [50de5497, 1f606caf], dh: 2eba76bcacb52b65:7s}
       f3109732: {meta: {id: 1, type: 'L', slot: 1}, replace: [5eee477c, 8022dc07], dh: 04589496a1696a24:7u}
       93b1592b: {meta: {id: 2, type: 'D', slot: 0}, replace: [b9a64e57, 88f64559, 3766bc13], dh: b2aa33e8d0b2b2d0:7s}
@@ -1191,7 +1189,7 @@ characters:
     skip_components: [6]
     textures:
       5da69469: {meta: {id: 0, type: 'D', slot: 0}, replace: [3c29f760], dh: 96b6521a9eda16cb:7s}
-      84e02bd6: {meta: {id: 0, slot: 1}, replace: [be367fc9], dh: 14168a0d895476c8:7u}
+      84e02bd6: {meta: {id: 0, type: L, slot: 1}, replace: [be367fc9], dh: 14168a0d895476c8:7u}
       de0b8f3e: {meta: {id: 1, type: 'D', slot: 0}, replace: [d30b1a7a], dh: c5c59716aec5961d:7s}
       3848ff74: {meta: {id: 1, type: 'L', slot: 1}, replace: [224c55ef], dh: 80295b93a65254ac:7u}
       ced1306e: {meta: {id: 2, type: 'D', slot: 1}, replace: [73e396e6], dh: 33b2b2f0f0b27061:7s}
@@ -1402,7 +1400,7 @@ characters:
     checksum: '1876'
     textures:
       a95ddb0e: {meta: {id: 0, type: D, slot: 0}, replace: [83744475, 1d823cfb, 0862e376], derive: {LOD: [eed7adf8]}, dh: b83d2a0a2c26e26b:7s}
-      2dbf98f8: {meta: {id: 0, slot: 1}, replace: [6b0f5c7a, 5f672bb2], dh: 0002245584d21308:7u}
+      2dbf98f8: {meta: {id: 0, type: L, slot: 1}, replace: [6b0f5c7a, 5f672bb2], dh: 0002245584d21308:7u}
       771bc28d: {meta: {id: 0}, replace: [af3ba321, 21bc79a7, d05e2737], derive: {LOD: [d208a0da]}, dh: b9ec320e2c26676b:1s}
       c1159ba9: {meta: {id: 1, type: D, slot: 0}, replace: [55023199, 6700cf35], derive: {LOD: [5be78f73]}, dh: 5555b32b6999594b:7s}
       632aff44: {meta: {id: 1, type: L, slot: 1}, replace: [329a04e7, 11dd8502], dh: 8442ca885860aa20:7u}
@@ -1453,7 +1451,7 @@ characters:
       - {trigger_hash: [1f3fe8c7], vertex_groups: '74:113,75:114,76:97,77:105,78:96,79:104,80:74,81:75,82:76,83:77,84:78,85:79,86:80,87:81,88:82,89:83,90:84,91:93,92:101,93:91,94:92,95:99,96:94,97:95,98:85,99:86,101:102,102:103,103:87,104:88,105:89,106:90,107:98,108:106,109:107,110:109,111:108,112:110,113:112,114:111,245:246,247:246,248:246,251:246,252:246', component_remap: [{component_index: '3', indices: '46:85,47:86,48:69,49:77,50:68,51:76,52:46,53:47,54:48,55:49,56:50,57:51,58:52,59:53,60:54,61:55,62:56,63:65,64:73,65:63,66:64,67:71,68:66,69:67,70:57,71:58,73:74,74:75,75:59,76:60,77:61,78:62,79:70,80:78,81:79,82:81,83:80,84:82,85:84,86:83'}, {component_index: '4', indices: '125:126,126:125,130:131,131:132,132:135,133:130,134:133,135:134'}]}
     textures:
       e20f864a: {meta: {id: 0, type: D, slot: 0}, replace: [420bc474, ef3cbf99], derive: {LOD: [1147be82]}, dh: 1846bfbf3e695170:7s}
-      08d30ea7: {meta: {id: 0, slot: 1}, replace: [83b787db, f08bbd4e], dh: 00082a7678aaa424:7u}
+      08d30ea7: {meta: {id: 0, type: L, slot: 1}, replace: [83b787db, f08bbd4e], dh: 00082a7678aaa424:7u}
       52f8d8c1: {meta: {id: 1, type: D, slot: 0}, replace: [2eb74e79, 1ccb4d01], derive: {LOD: [b873797f]}, dh: 59a5abe05454b69c:7s}
       8a791cab: {meta: {id: 1, type: L, slot: 1}, replace: [44a33623, a12dd42b], dh: 082121a024261424:7u}
       f73d7577: {meta: {id: 2, slot: 0}, dh: 0202400000000000:1u}
@@ -1568,13 +1566,18 @@ characters:
       - {trigger_hash: [334d1a92], component_remap: [{component_index: "4", indices: "12:13,13:15,14:12,15:14,"}]}
     textures:
       0d73b1ea: {meta: {id: 0, type: 'L', slot: 0}, replace: [82e13b4e, 0f328fde], derive: {LOD: [04b7fe4a, 2c37a9cd]}, dh: 3154a526373a0c5c:3u}
-      e00640f8: {meta: {id: 0, type: 'D', slot: 1}, replace: [a2b2a26d, 1d9b95f0], derive: {LOD: [7fed3c4a, c95f44f9]}, dh: a68b9a99a4e0b0a4:7s}
+      e00640f8: {meta: {id: 0, type: 'D', slot: 1, state: normal}, replace: [a2b2a26d, 1d9b95f0], derive: {LOD: [7fed3c4a, c95f44f9], Ult: [b76a23ec]}, dh: a68b9a99a4e0b0a4:7s}
+      b76a23ec: {meta: {id: 0, type: 'D', slot: 1, state: ult}, replace: [6b4f1a7e], dh: abc79a99a4e4b0e5:7s}
       94c49038: {meta: {id: 0, slot: 2}, dh: 2b743b21a6559a39:b8}
       755487c8: {meta: {id: 0, type: 'N', slot: 5}, replace: [86b24271, a6acdeb7], dh: d48b8464658cbba8:7u}
-      5a3ba440: {meta: {id: 1, type: 'L', slot: 0}, replace: [927f7e52, afbfb1df], derive: {LOD: [1429bb56, 7849ab56]}, dh: 0000000408040000:3u}
-      b2f4580e: {meta: {id: 1, type: 'D', slot: 1}, replace: [1bcf4e3e, 39af7830], derive: {LOD: [c690d019, ecf1597f]}, dh: d4552a6559a8ebe9:7s}
-      7f221a83: {meta: {id: 1, slot: 2}, dh: 9953356eaa29a116:b8}
-      7c61440e: {meta: {id: 1, type: 'N', slot: 5}, replace: [3e125555, 395b1879], dh: c2533aaaeb589350:7u}
+      5a3ba440: {meta: {id: 1, type: 'L', slot: 0, state: normal}, replace: [927f7e52, afbfb1df], derive: {LOD: [1429bb56, 7849ab56], Ult: [2b162402]}, dh: 0000000408040000:3u}
+      b6ddc926: {meta: {id: 1, slot: 0, state: ult}, replace: [587a2727], dh: 20880d860c440000:7u}
+      b2f4580e: {meta: {id: 1, type: 'D', slot: 1, state: normal}, replace: [1bcf4e3e, 39af7830], derive: {LOD: [c690d019, ecf1597f], Ult: [3a5f285d]}, dh: d4552a6559a8ebe9:7s}
+      2b162402: {meta: {id: 1, type: 'L', slot: 1, state: ult}, replace: [e379df53], dh: 40000a2410040000:3u}
+      3a5f285d: {meta: {id: 1, type: 'D', slot: 2, state: ult}, replace: [56af240d], dh: 50553a79a9a8636d:7s}
+      7f221a83: {meta: {id: 1, slot: [2, 3]}, dh: 9953356eaa29a116:b8}
+      7c61440e: {meta: {id: 1, type: 'N', slot: [5, 6]}, replace: [3e125555, 395b1879], dh: c2533aaaeb589350:7u}
+      36f2c8ff: {meta: {id: 1, slot: 11, state: ult}, replace: [11021e2a], dh: 527b2a6837ac8722:3u}
       8473f396: {meta: {id: 2, type: 'D', slot: 1}, replace: [e615c3be, 688492ef], derive: {LOD: [74331d73, bf48ba57]}, dh: b2b2b2f0e8b271a8:7s}
       3845f69e: {meta: {id: 3, type: 'N', slot: 0}, replace: [0d9e3c02, 6ab6df50], derive: {LOD: [d0c1a225, 49e12765]}, dh: 2ab2bbbc0b2578ca:7u}
       a37179ff: {meta: {id: 3, type: 'L', slot: 1}, replace: [c0030b0a, 3fe9b335], derive: {LOD: [1d5c952d, 4f72dc4b]}, dh: 1365545649991155:3u}
@@ -1592,30 +1595,68 @@ characters:
       a3be2602: {meta: {id: 5, type: 'D', slot: 3}, replace: [e16161d3,cfd0263b], derive: {LOD: [3c3efff4, abcffcac]}, dh: e525e5d8b6b6a6b6:7s}
       336ca740: {meta: {id: 5, slot: [7, 8]}, replace: [067db31a], dh: 9070f051d8d05459:3u}
       ea79bafa: {meta: {id: 6, type: 'D', slot: 2}, replace: [7861e9d8], derive: {LOD: [ea473715, 83cf7484]}, dh: 04334d556948300b:7s}
-      45359ef8: {replace: [48d9ace1], derive: {LOD: [21d48e0e]}}
-      475e2ef0: {replace: [dbd7ca37], derive: {LOD: [82b730bd]}}
-      71994cc3: {replace: [c02e63b4], derive: {LOD: [68c70281]}}
+      45359ef8: {replace: [48d9ace1], derive: {LOD: [21d48e0e]}, dh: b359995a92a62696:7s}
+      475e2ef0: {replace: [dbd7ca37], derive: {LOD: [82b730bd]}, dh: a445958c726c1ead:3u}
+      71994cc3: {replace: [c02e63b4], derive: {LOD: [68c70281]}, dh: 996aa21b5469a560:7u}
+      d73201db: {replace: [f67bed9d], dh: 6b2baea4c89c983b:3u}
       797a56a2: {replace: [11789d7a]}
       7b270f2c: {derive: {LOD: [78c72e7c]}}
-      7ea35de6: {derive: {LOD: [7d12a758]}}
+      7ea35de6: {derive: {LOD: [7d12a758]}, dh: 8444249072642424:r8}
       ed098cfb: {replace: [ff308c6b]}
   LucillaHead:
     main_hashes:
       - {old: [356cc2a3], new: 356cc2a3}
+    skip_components: [4]
     textures:
-      b76a23ec: {meta: {id: 0, type: D}, replace: [6b4f1a7e], derive: {LOD: []}}
-      3a5f285d: {meta: {id: 1, type: D}, replace: [56af240d], derive: {LOD: []}}
-      36f2c8ff: {replace: [11021e2a], derive: {LOD: []}}
-      2b162402: {replace: [e379df53], derive: {LOD: []}}
-      d73201db: {replace: [f67bed9d], derive: {LOD: []}}
-      c69ef92d: {replace: [11fa3f7d], derive: {LOD: []}}
-      df1ea7fe: {replace: [2e7d6b19], derive: {LOD: []}}
+      0d73b1ea: {meta: {id: 0, type: 'L', slot: 0}, replace: [82e13b4e, 0f328fde], derive: {LOD: [04b7fe4a, 2c37a9cd]}, dh: 3154a526373a0c5c:3u}
+      e00640f8: {meta: {id: 0, type: 'D', slot: 1, state: normal}, replace: [a2b2a26d, 1d9b95f0], derive: {LOD: [7fed3c4a, c95f44f9], Ult: [b76a23ec]}, dh: a68b9a99a4e0b0a4:7s}
+      b76a23ec: {meta: {id: 0, type: 'D', slot: 1, state: ult}, replace: [6b4f1a7e], dh: abc79a99a4e4b0e5:7s}
+      94c49038: {meta: {id: 0, slot: 2}, dh: 2b743b21a6559a39:b8}
+      755487c8: {meta: {id: 0, type: 'N', slot: 5}, replace: [86b24271, a6acdeb7], dh: d48b8464658cbba8:7u}
+      5a3ba440: {meta: {id: 1, type: 'L', slot: 0, state: normal}, replace: [927f7e52, afbfb1df], derive: {LOD: [1429bb56, 7849ab56], Ult: [2b162402]}, dh: 0000000408040000:3u}
+      b6ddc926: {meta: {id: 1, slot: 0, state: ult}, replace: [587a2727], dh: 20880d860c440000:7u}
+      b2f4580e: {meta: {id: 1, type: 'D', slot: 1, state: normal}, replace: [1bcf4e3e, 39af7830], derive: {LOD: [c690d019, ecf1597f], Ult: [3a5f285d]}, dh: d4552a6559a8ebe9:7s}
+      2b162402: {meta: {id: 1, type: 'L', slot: 1, state: ult}, replace: [e379df53], dh: 40000a2410040000:3u}
+      3a5f285d: {meta: {id: 1, type: 'D', slot: 2, state: ult}, replace: [56af240d], dh: 50553a79a9a8636d:7s}
+      7f221a83: {meta: {id: 1, slot: [2, 3]}, dh: 9953356eaa29a116:b8}
+      7c61440e: {meta: {id: 1, type: 'N', slot: [5, 6]}, replace: [3e125555, 395b1879], dh: c2533aaaeb589350:7u}
+      36f2c8ff: {meta: {id: 1, slot: 11, state: ult}, replace: [11021e2a], dh: 527b2a6837ac8722:3u}
+      8473f396: {meta: {id: 2, type: 'D', slot: 1}, replace: [e615c3be, 688492ef], derive: {LOD: [74331d73, bf48ba57]}, dh: b2b2b2f0e8b271a8:7s}
+      64e35930: {meta: {id: 3, type: 'N', slot: 0}, replace: [c9ac2d1e, 8e811014], derive: {LOD: [14f3b339, 591cb7de]}, dh: 1849463658c5b569:7u}
+      0952404d: {meta: {id: 3, type: 'L', slot: 1}, replace: [030e5d5e, ba745280], derive: {LOD: [de51c379, 7d1be58]}, dh: 10b0a9896fdea252:3u}
+      ce3ec4b6: {meta: {id: 3, type: M, slot: 2}, replace: [5f3998bf], derive: {LOD: [13615a91, 6a615c04]}, dh: 10a0998966980242:r8}
+      5e96c027: {meta: {id: 3, type: 'D', slot: 3}, replace: [a45d902e, 19078184], derive: {LOD: [79020e09, 2152ca5f]}, dh: b29295e36353db6d:7s}
+      ea79bafa: {meta: {id: 4, type: 'D', slot: 2}, replace: [7861e9d8], derive: {LOD: [ea473715, 83cf7484]}, dh: 04334d556948300b:7s}
+  Lucilla_Upper:
+    main_hashes:
+      - {old: [24d1e3e3], new: 24d1e3e3}
+    textures:
+      3845f69e: {meta: {id: 0, type: 'N', slot: 0}, replace: [0d9e3c02, 6ab6df50], derive: {LOD: [d0c1a225, 49e12765]}, dh: 2ab2bbbc0b2578ca:7u}
+      a37179ff: {meta: {id: 0, type: 'L', slot: 1}, replace: [c0030b0a, 3fe9b335], derive: {LOD: [1d5c952d, 4f72dc4b]}, dh: 1365545649991155:3u}
+      d713b541: {meta: {id: 0, type: M, slot: 2}, derive: {LOD: [0a4c2b66, c1df76d6]}, dh: 8280805268881145:r8}
+      34525bd1: {meta: {id: 0, type: 'D', slot: 3}, replace: [e179225e], derive: {LOD: [3c26bc79, 24ae9894]}, dh: a9faaa6d9466eaed:7s}
+      c69ef92d: {meta: {id: 0, slot: 6}, replace: [11fa3f7d], dh: ad4862b34da9dcda:3u}
+      df1ea7fe: {meta: {id: 0, slot: 7}, replace: [2e7d6b19], dh: 8aa8951ddaa4deaa:7s}
+      590c6192: {meta: {id: 1, type: 'N', slot: 0}, replace: [e37521cb, f84df2dd], derive: {LOD: [3e2abfec, 0569225d]}, dh: 19aa3ad3dae8e6ec:7u}
+      6841a69c: {meta: {id: 1, type: 'L', slot: 1}, replace: [0c3b882d, f650a83c], derive: {LOD: [d164160a, 1ad667ce]}, dh: e0b424e4766cca08:3u}
+      93279721: {meta: {id: 1, type: M, slot: 2}, replace: [15ab26ba], derive: {LOD: [4e780906, 4cd8be6a]}, dh: 7020305032242624:r8}
+      a3be2602: {meta: {id: 1, type: 'D', slot: 3}, replace: [e16161d3,cfd0263b], derive: {LOD: [3c3efff4, abcffcac]}, dh: e525e5d8b6b6a6b6:7s}
+      336ca740: {meta: {id: 1, slot: [7, 8]}, replace: [067db31a], dh: 9070f051d8d05459:3u}
+  Lucilla_Liberupper:
+    main_hashes:
+      - {old: [9c29365d], new: 9c29365d}
+    textures:
+      71994cc3: {meta: {id: 0, type: 'N', slot: 0}, replace: [c02e63b4], derive: {LOD: [68c70281]}, dh: 996aa21b5469a560:7u}
+      475e2ef0: {meta: {id: 0, type: 'L', slot: 1}, replace: [dbd7ca37], derive: {LOD: [82b730bd]}, dh: a445958c726c1ead:3u}
+      7ea35de6: {meta: {id: 0, type: M, slot: 2}, derive: {LOD: [7d12a758]}, dh: 8444249072642424:r8}
+      45359ef8: {meta: {id: 0, type: 'D', slot: 3}, replace: [48d9ace1], derive: {LOD: [21d48e0e]}, dh: b359995a92a62696:7s}
+      d73201db: {meta: {id: 0, slot: 6}, replace: [f67bed9d], dh: 6b2baea4c89c983b:3u}
   Lumi:
     main_hashes:
       - {old: [b441b9f6], new: b441b9f6}
     textures:
       789987f6: {meta: {id: 0, type: D, slot: 0}, replace: [8e28c8e7, 0390820a], derive: {LOD: [f435435b]}, dh: 5dbd550d8c97ae2e:7s}
-      48969ded: {meta: {id: 0, slot: 1}, replace: [27308969, a2c25060], dh: 416301045d131b11:7u}
+      48969ded: {meta: {id: 0, type: L, slot: 1}, replace: [27308969, a2c25060], dh: 416301045d131b11:7u}
       054e21cf: {meta: {id: 1, type: D, slot: 0}, replace: [d23090a3, 2decd61b], derive: {LOD: [5298d206]}, dh: aaad533445a8389b:7s}
       1af2edfe: {meta: {id: 1, type: L, slot: 1}, replace: [33d29aa1, 73dc0ecf], dh: 15e5c08068aa3801:7u}
       399a5cff: {meta: {id: 2, type: D, slot: 0}, replace: [ac26dd3b, dda29ba9], derive: {LOD: [be6db02c]}, dh: 33a6a88833b2d084:7s}
@@ -1931,14 +1972,14 @@ characters:
       a2c35ec8: {meta: {id: 0, type: L, slot: 1}, replace: [6a56519c, 92474c68], dh: 216ea59da0e12a02:7u}
       f9b865ba: {meta: {id: 1, type: D, slot: 1}, replace: [0f14dc92, 6d76b1cc], dh: 31aab28e8aaeae8e:7s}
       10b21030: {meta: {id: 1, type: L, slot: 0}, replace: [76826cfe], dh: 61020380808080c0:1u}
-      19c2f701: {meta: {id: 2, type: N, slot: 0}, replace: [6e183bd5, 7eee35f8], dh: b5a6d0907050338e:7u}
+      19c2f701: {meta: {id: 2, type: N, slot: 0}, replace: [6e183bd5, 7eee35f8], dh: a54ad05070d1138e:7u}
       16d375c2: {meta: {id: 2, type: L, slot: 1}, replace: [39e87ecf], dh: 000000828684c44a:1u}
       b69d1e56: {meta: {id: 2, type: D, slot: 2}, replace: [794917a4, bedffbf4], dh: b272881296969742:7s}
       a4185470: {meta: {id: 2}, replace: [3f6dc5cc, 27c4d37a], dh: 88d0901212141412:1s}
-      cf2b0256: {meta: {id: 3, type: N, slot: 0}, replace: [800ac367, 97ef5c1a], dh: 241550b15553abcb:7u}
+      cf2b0256: {meta: {id: 3, type: N, slot: 0}, replace: [800ac367, 97ef5c1a], dh: c785d8b1d5d2caaf:7u}
       1ee00a3d: {meta: {id: 3, type: D, slot: 1}, replace: [1d2ca7a8, 18fb0f57], dh: ccf54c9556528c4c:7s}
       0f47abac: {meta: {id: 3}, replace: [b658ce48], dh: 0101662420100828:1s}
-      75b0fb0f: {meta: {id: 4, type: N, slot: 0}, replace: [b8690bc1, 62949a6c], dh: ab3211aa8a2a2a6a:7u}
+      75b0fb0f: {meta: {id: 4, type: N, slot: 0}, replace: [b8690bc1, 62949a6c], dh: f25469aa2a2aaa6a:7u}
       dc4d9cb8: {meta: {id: 4, type: D, slot: 1}, replace: [39144df1, 413c2f2e], dh: 6fefed8989c9a851:7s}
       6a1a0d71: {meta: {id: 4}, replace: [5b5dd49a], dh: 0605055616466253:1s}
       45918f99: {meta: {id: 5, type: N, slot: 0}, replace: [b775a156, 5e6a779f], dh: accebb8bb42a4b5a:7u}
@@ -2105,7 +2146,7 @@ characters:
       - {old: [5634b8f2], new: 5634b8f2}
     textures:
       7a0c5383: {meta: {id: 0, type: D, slot: 0}, replace: [4977b68f], dh: 5695296bad23e0ab:7s}
-      d9030f2a: {meta: {id: 0, slot: 1}, replace: [feabd438], dh: c581212140c042db:7u}
+      d9030f2a: {meta: {id: 0, type: L, slot: 1}, replace: [feabd438], dh: c581212140c042db:7u}
       4bbcc436: {meta: {id: 1, type: D, slot: 0}, replace: [18184205], dh: 5a567eae9e66a955:7s}
       0e1ae03a: {meta: {id: 1, type: L, slot: 1}, replace: [e576ca47], dh: 49632da58d040058:7u}
       7d9b88d7: {meta: {id: 2, type: L, slot: 0}, replace: [f07b6c56], dh: 2202220000800000:1u}
@@ -2274,7 +2315,7 @@ characters:
     textures:
       a67a0753: {meta: {id: 0, slot: 0}, dh: 162843d47db97344:1u}
       c7953bd5: {meta: {id: 0, type: D, slot: 1}, replace: [6aac203f, 04192868], derive: {LOD: [1acaa5f2, 7c90550b]}, dh: ceadbd5a4a7bf4a9:7s}
-      74ccba7a: {meta: {id: 0, slot: 5}, replace: [dcae957e, 68a6b802], dh: ac7de5a7ddbad65c:7u}
+      74ccba7a: {meta: {id: 0, type: L, slot: 5}, replace: [dcae957e, 68a6b802], dh: ac7de5a7ddbad65c:7u}
       b1cc2f76: {meta: {id: 1, slot: 0}, dh: 04041a2821a01491:1u}
       ac2f90d5: {meta: {id: 1, type: D, slot: 1}, replace: [be8666c3, a01c9b96], derive: {LOD: [71700ef2, 12da25dc]}, dh: 434e27152d746938:7s}
       2962a6b5: {meta: {id: 1, slot: 2}, dh: 7604321c6e9db9f9:b8}
@@ -2381,7 +2422,7 @@ characters:
       e7e26f39: {meta: {id: 0, slot: 0}, dh: 55544d244a3262cc:3u}
       e8349ade: {meta: {id: 0, type: D, slot: 1}, replace: [b4855e43, 7de9f13a], derive: {LOD: [a0b66f1d, 038fedbf]}, dh: 288839655351e5e4:7s}
       df21f08e: {meta: {id: 0, slot: 2}, dh: 34d5b57599da9bc9:b8}
-      53fc8e59: {meta: {id: 0, slot: 5}, replace: [f16d5dae, a1c0d97c], dh: 0ab8a96471794b50:7u}
+      53fc8e59: {meta: {id: 0, type: L, slot: 5}, replace: [f16d5dae, a1c0d97c], dh: 0ab8a96471794b50:7u}
       '39067860': {meta: {id: 1, type: L, slot: 0}, dh: 80404c0000000000:3u}
       534053f3: {meta: {id: 1, type: D, slot: 1}, replace: [9ac598b5], derive: {LOD: [89a47019]}, dh: 3396cce8e8f0f4c0:7s}
       1f4125a7: {meta: {id: 1}, dh: 4440540000000000:1s}
@@ -2463,7 +2504,7 @@ characters:
       - {old: [b101dcf3], new: b101dcf3}
     textures:
       af3ba241: {meta: {id: 0, type: D, slot: 0}, replace: [f8d5c991, 31a5f36a], derive: {LOD: [258a57b6, 811967db]}, dh: 91297cb45195727d:7s}
-      0442ed26: {meta: {id: 0, slot: 1}, replace: [63c807fe, d153e37f], dh: 509e1a1602a901d9:7u}
+      0442ed26: {meta: {id: 0, type: L, slot: 1}, replace: [63c807fe, d153e37f], dh: 509e1a1602a901d9:7u}
       10980f87: {meta: {id: 1, type: D, slot: 0}, replace: [11171f1c, 9522bbc7], derive: {LOD: [cc48813b, 95ec8dc2]}, dh: 6ae86921374f0f46:7s}
       77a480f9: {meta: {id: 1, type: L, slot: 1}, replace: [9febd992, a0cf932f], dh: 382139b512030153:7u}
       bf16c0c7: {meta: {id: 2, slot: 0}, dh: 0002220000000000:1u}
@@ -2493,7 +2534,7 @@ characters:
       4d029a37: {meta: {id: [3, 7], type: N, slot: 0}, replace: [b9136153, b7997090, 644cff74, ef411dda], dh: 575b54cc524a2289:7u}
       58821a69: {meta: {id: [3, 7], type: D, slot: 1}, replace: [d2f2fe3e, 2cb33efd, 0fad6019, 1de8f735], dh: 675a59c952d2baaa:7s}
       98a5d5fa: {meta: {id: 3}, dh: b25b98c87a9ada2a:3s}
-      bd55adad: {meta: {id: 4, type: N, slot: 0}, replace: [03284c19, f510cf89, de77d23e, 44b15706], dh: 66c4c0c5c32aaa26:7u}
+      dc71b24d: {meta: {id: 4, type: N, slot: 0}, replace: [bd55adad, 03284c19, f510cf89, de77d23e, 44b15706], dh: 6495a58caaaaaad0:7u}
       18c9c8d6: {meta: {id: 4, type: L, slot: 1}, replace: [2b933cc9], dh: 02424a42434a4500:1u}
       ff359cf9: {meta: {id: 4, type: D, slot: 2}, replace: [4b0e4779, 33b7a4d5, 9651d95e, cb108cde], dh: 65677464f35ae4e4:7s}
       7beb75dc: {meta: {id: 4}, dh: e5677464e3dae4e5:3s}
@@ -2696,7 +2737,7 @@ characters:
       - {old: [ed536543], new: ed536543}
     textures:
       8937be16: {meta: {id: 0, type: D, slot: 0}, replace: [19190a12, d966cc04], derive: {LOD: [bdfd2c86]}, dh: 435117ea6acf1569:7s}
-      2d7889b7: {meta: {id: 0, slot: 1}, replace: [65f5a746, 59f0cae9], dh: 0b2aacb249050504:7u}
+      2d7889b7: {meta: {id: 0, type: L, slot: 1}, replace: [65f5a746, 59f0cae9], dh: 0b2aacb249050504:7u}
       aad2cafe: {meta: {id: 0}, replace: [aa467d8c, 794bf372, b1c64296], derive: {LOD: [e7a163a8]}, dh: 4b5317eaf0db15e9:1s}
       9f46c992: {meta: {id: 1, type: D, slot: 0}, replace: [312a23b3, 1ccddcaf], derive: {LOD: [017cdc6a]}, dh: 7469cd9d498e10a0:7s}
       d71529c2: {meta: {id: 1, type: L, slot: 1}, replace: [d3334af2, 30766750], dh: 04a74cabab429600:7u}
@@ -2884,13 +2925,16 @@ characters:
       9c4d3033: {meta: {id: 2, type: D, slot: 1}, replace: [de4463e0, 69ce5914], derive: {LOD: [4112ae14, f4a0cf8c, 031bfdc7, 5c656b51]}, dh: b217aaf0f0b2cc41:7s}
       2f953c59: {meta: {id: 3, type: N, slot: 0}, replace: [eba80d04, 66ec53c0, 612a235b, d1c1a195], derive: {LOD: [f2caa27e, a90c6c49, 0c9e3fb2, 3fc7f6ff, 36f79323, 83fca446]}, dh: 644a565e566a3292:7u}
       3d742ace: {meta: {id: 3, type: L, slot: 1}, replace: [2bf706b8], dh: 0000000100000010:1u}
-      fd05a178: {meta: {id: 3, type: D, slot: 2}, replace: [5fe6e3f5, c91bc37a], derive: {LOD: [205a3f5f, a5dc2016, 66b7dbc4, 82b97dd2], injured: [81693b04]}, dh: 5a2e292f5eca5b5b:7s}
+      fd05a178: {meta: {id: 3, type: D, slot: 2, state: normal}, replace: [5fe6e3f5, c91bc37a], derive: {LOD: [205a3f5f, a5dc2016, 66b7dbc4, 82b97dd2], injured: [716ea538]}, dh: 5a2e292f5eca5b5b:7s}
+      716ea538: {meta: {id: 3, type: D, slot: 2, state: injured}, replace: [81693b04], dh: 5aae292f5eca5b5b:7s}
       ebb57b91: {meta: {id: 4, type: N, slot: 0}, replace: [17d03603, ce1aa29a], derive: {LOD: [36eae5b6, a8c51161]}, dh: 544969685252536a:7u}
       d2b98bac: {meta: {id: 4, type: L, slot: 1}, replace: [7a411663], dh: 0000000000000002:1u}
-      f2338b4a: {meta: {id: 4, type: D, slot: 2}, replace: [ac687edd, 988c2332], derive: {LOD: [2f6c156d, 5cae28db]}, dh: 89b3999596954f95:7s}
+      f2338b4a: {meta: {id: 4, type: D, slot: 2, state: normal}, replace: [ac687edd, 988c2332], derive: {LOD: [2f6c156d, 5cae28db], injured: [c5964bac]}, dh: 89b3999596954f95:7s}
+      c5964bac: {meta: {id: 4, type: D, slot: 2, state: injured}, replace: [3cc705ad], dh: 89b3999596954fb5:7s}
       8edc6680: {meta: {id: 4, slot: 4, mc: 0.85}, replace: [2ba75c9c, a6006726], dh: 000000000000ffff:7s}
       2a2afdf7: {meta: {id: 5, type: N, slot: 0}, replace: [eec46ff3, c676996a, 18a76e47, 61de7097], derive: {LOD: [f77563d0, cd53ca75, bc81eeb0, e31f53c6, 339bf1d4, d30b835d]}, dh: 9b9a28ac5359926a:7u}
-      15113ce7: {meta: {id: 5, type: D, slot: 1}, replace: [67316edd, bfaa82b4], derive: {LOD: [c84ea2c0, 514aa362, 43d63015, ba6ef0fa], injured: [ab3eb291]}, dh: 8c494d2d6569c25c:7s}
+      15113ce7: {meta: {id: 5, type: D, slot: 1, state: normal}, replace: [67316edd, bfaa82b4], derive: {LOD: [c84ea2c0, 514aa362, 43d63015, ba6ef0fa], injured: [795872ed]}, dh: 8c494d2d6569c25c:7s}
+      795872ed: {meta: {id: 5, type: D, slot: 1, state: injured}, replace: [ab3eb291], dh: 8c494d2d6569e25c:7s}
       5a073662: {meta: {id: 6, type: D, slot: 2}, replace: [726c6138, 73c4cc50], derive: {LOD: [8758a845, dcf34ef8, 57a27afe, af33ff1f]}, dh: 1671f54ce1703000:7s}
       15507304: {replace: [6118a560]}
   Zani_Liberupper:
@@ -2914,7 +2958,8 @@ characters:
       9c4d3033: {meta: {id: 0, type: D, slot: 1}, replace: [de4463e0, 69ce5914], derive: {LOD: [4112ae14, f4a0cf8c, 031bfdc7, 5c656b51]}, dh: b217aaf0f0b2cc41:7s}
       ebb57b91: {meta: {id: 1, type: N, slot: 0}, replace: [17d03603, ce1aa29a], derive: {LOD: [36eae5b6, a8c51161]}, dh: 544969685252536a:7u}
       d2b98bac: {meta: {id: 1, type: L, slot: 1}, replace: [7a411663], dh: 0000000000000002:1u}
-      f2338b4a: {meta: {id: 1, type: D, slot: 2}, replace: [ac687edd, 988c2332], derive: {LOD: [2f6c156d, 5cae28db]}, dh: 89b3999596954f95:7s}
+      f2338b4a: {meta: {id: 1, type: D, slot: 2, state: normal}, replace: [ac687edd, 988c2332], derive: {LOD: [2f6c156d, 5cae28db], injured: [c5964bac]}, dh: 89b3999596954f95:7s}
+      c5964bac: {meta: {id: 1, type: D, slot: 2, state: injured}, replace: [3cc705ad], dh: 89b3999596954fb5:7s}
       8edc6680: {meta: {id: 1, slot: 4, mc: 0.85}, replace: [2ba75c9c, a6006726], dh: 000000000000ffff:7s}
       7576372b: {meta: {id: 2, type: D, slot: [2, 3], mc: 0.81}, replace: [5a073662, 726c6138, 73c4cc50], derive: {LOD: [8758a845, dcf34ef8, 57a27afe, af33ff1f]}, dh: [1671e170fc782800:7s, 1671f54ce1703000:7s]}
   Zani_Shield:
@@ -2936,9 +2981,11 @@ characters:
       6a36128b: {meta: {id: 1, slot: 1}, replace: [85371f27, 6b885af9], dh: a4a454155b735220:7u}
       2f953c59: {meta: {id: 2, type: N, slot: 0}, replace: [eba80d04, 66ec53c0, 612a235b, d1c1a195], derive: {LOD: [f2caa27e, a90c6c49, 0c9e3fb2, 3fc7f6ff, 36f79323, 83fca446]}, dh: 644a565e566a3292:7u}
       3d742ace: {meta: {id: 2, type: L, slot: 1}, replace: [2bf706b8], dh: 0000000100000010:1u}
-      fd05a178: {meta: {id: 2, type: D, slot: 2}, replace: [5fe6e3f5, c91bc37a], derive: {LOD: [205a3f5f, a5dc2016, 66b7dbc4, 82b97dd2], injured: [81693b04]}, dh: 5a2e292f5eca5b5b:7s}
+      fd05a178: {meta: {id: 2, type: D, slot: 2, state: normal}, replace: [5fe6e3f5, c91bc37a], derive: {LOD: [205a3f5f, a5dc2016, 66b7dbc4, 82b97dd2], injured: [716ea538]}, dh: 5a2e292f5eca5b5b:7s}
+      716ea538: {meta: {id: 2, type: D, slot: 2, state: injured}, replace: [81693b04], dh: 5aae292f5eca5b5b:7s}
       2a2afdf7: {meta: {id: 3, type: N, slot: 0}, replace: [eec46ff3, c676996a, 18a76e47, 61de7097], derive: {LOD: [f77563d0, cd53ca75, bc81eeb0, e31f53c6, 339bf1d4, d30b835d]}, dh: 9b9a28ac5359926a:7u}
-      15113ce7: {meta: {id: 3, type: D, slot: 1}, replace: [67316edd, bfaa82b4], derive: {LOD: [c84ea2c0, 514aa362, 43d63015, ba6ef0fa], injured: [ab3eb291]}, dh: 8c494d2d6569c25c:7s}
+      15113ce7: {meta: {id: 3, type: D, slot: 1, state: normal}, replace: [67316edd, bfaa82b4], derive: {LOD: [c84ea2c0, 514aa362, 43d63015, ba6ef0fa], injured: [795872ed]}, dh: 8c494d2d6569c25c:7s}
+      795872ed: {meta: {id: 3, type: D, slot: 1, state: injured}, replace: [ab3eb291], dh: 8c494d2d6569e25c:7s}
   ZaniSkin1_Interface:
     main_hashes:
       - {old: [2737b653], new: 2737b653}
