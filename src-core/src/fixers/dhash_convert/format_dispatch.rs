@@ -969,36 +969,50 @@ pub(super) fn stage_format_dispatch(
             }
 
             let mut bindings = Vec::new();
-            let mut seen_bindings: HashSet<(String, String, String)> = HashSet::new();
+            let mut seen_filter_keys: HashSet<(String, String)> = HashSet::new();
 
-            for item in resolved {
-                plan.owned_slots.insert((*cid, item.slot_id));
+            let mut push_binding = |item: &ChainMatchCandidate<'_>,
+                                    entry: DHashEntry,
+                                    fmt_upper: String,
+                                    dh_low: String,
+                                    plan: &mut StagedFormatDispatchPlan| {
+                if fmt_upper == "R8_UNORM"
+                    && !is_resource_compatible_with_r8(&item.res_low, analysis, &res_binds_non_r8)
+                {
+                    return;
+                }
+                if !seen_filter_keys.insert((fmt_upper.clone(), dh_low.clone())) {
+                    return;
+                }
                 let anchor_section = analysis.existing_sections.get(&item.res_low).cloned();
+                plan.owned_filters.insert((*cid, fmt_upper.clone(), dh_low.clone()));
+                let semantic_name = FilterRegistry::semantic_target_name(item.resolved.target, &dh_low);
+                bindings.push(StagedFormatDispatchBinding {
+                    entry,
+                    fmt_upper,
+                    dh_low,
+                    res_name: item.res_name.clone(),
+                    anchor_section,
+                    semantic_name,
+                });
+            };
+
+            // Emit all direct base bindings first so explicit per-state textures in sibling
+            // `if/elif` branches (e.g. `qunzi_L2` for `0c9de429`) always take precedence over
+            // inferred `state_variants` expanded from another branch's texture (e.g. `qunzi_L`).
+            for item in &resolved {
+                plan.owned_slots.insert((*cid, item.slot_id));
+                push_binding(
+                    item,
+                    item.resolved.entry.clone(),
+                    item.resolved.fmt_upper.clone(),
+                    item.resolved.dh_low.clone(),
+                    &mut plan,
+                );
+            }
+
+            for item in &resolved {
                 let base_dhashes: HashSet<&str> = item.resolved.target.dh.iter().map(|e| e.dhash.as_str()).collect();
-
-                let mut emit_entry = |entry: DHashEntry, fmt_upper: String, dh_low: String| {
-                    if fmt_upper == "R8_UNORM"
-                        && !is_resource_compatible_with_r8(&item.res_low, analysis, &res_binds_non_r8)
-                    {
-                        return;
-                    }
-                    if !seen_bindings.insert((fmt_upper.clone(), dh_low.clone(), item.res_low.clone())) {
-                        return;
-                    }
-                    plan.owned_filters.insert((*cid, fmt_upper.clone(), dh_low.clone()));
-                    let semantic_name = FilterRegistry::semantic_target_name(item.resolved.target, &dh_low);
-                    bindings.push(StagedFormatDispatchBinding {
-                        entry,
-                        fmt_upper,
-                        dh_low,
-                        res_name: item.res_name.clone(),
-                        anchor_section: anchor_section.clone(),
-                        semantic_name,
-                    });
-                };
-
-                emit_entry(item.resolved.entry, item.resolved.fmt_upper, item.resolved.dh_low);
-
                 let fmt_hint = analysis.resources.format_hints.get(&item.res_low).copied();
                 let srgb_hint = analysis.resources.srgb_hints.get(&item.res_low).copied();
                 for (_state_name, state_entries) in &item.resolved.target.state_variants {
@@ -1006,7 +1020,7 @@ pub(super) fn stage_format_dispatch(
                         if !base_dhashes.contains(se.dhash.as_str()) && !claimed_override_dhashes.contains(&se.dhash) {
                             let se_fmt = expand_dxgi_format_code(&se.format).trim().to_ascii_uppercase();
                             let se_dh = se.dhash.trim().to_ascii_lowercase();
-                            emit_entry(se.clone(), se_fmt, se_dh);
+                            push_binding(item, se.clone(), se_fmt, se_dh, &mut plan);
                         }
                     }
                 }
@@ -1167,7 +1181,7 @@ pub(super) fn materialize_format_dispatch(
                 );
                 let filter_low = filter_name.to_ascii_lowercase();
                 let res_low = item.res_name.to_ascii_lowercase();
-                if !emitted_filters.insert((filter_low.clone(), res_low.clone())) {
+                if !emitted_filters.insert(filter_low.clone()) {
                     continue;
                 }
                 let inv_key = (item.fmt_upper.clone(), item.dh_low.clone());

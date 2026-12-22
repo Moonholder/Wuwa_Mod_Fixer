@@ -274,8 +274,9 @@ fn collect_valid_pattern_a_target_resources(
     ini: &IniCstDocument,
     index: &CharacterDHashIndex,
     analysis: &ModAnalysis,
-) -> HashMap<String, HashSet<String>> {
+) -> (HashMap<String, HashSet<String>>, HashSet<(String, String)>) {
     let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut unconditional_owners: HashSet<(String, String)> = HashSet::new();
     for sec in ini.iter_texture_overrides() {
         let Some(h) = sec.get_value_ref("hash") else {
             continue;
@@ -286,16 +287,36 @@ fn collect_valid_pattern_a_target_resources(
         if target.is_shared || target.no_dhash {
             continue;
         }
-        let (_, resources, _, _, _) =
-            crate::domain::dhash_lifecycle::strip_this_and_presence_flags(&sec.to_control_flow());
+        let cf = sec.to_control_flow();
+        let (_, resources, _, _, _) = crate::domain::dhash_lifecycle::strip_this_and_presence_flags(&cf);
         if resources.is_empty()
             || crate::domain::dhash_lifecycle::all_resources_missing(&resources, &analysis.resources.missing_resources)
         {
             continue;
         }
+        let mut binding_cf = cf;
+        binding_cf.retain_this_bindings_only();
+        binding_cf.strip_outer_object_detected();
+        let is_uncond = !binding_cf
+            .to_lines()
+            .iter()
+            .any(|l| {
+                matches!(
+                    crate::domain::scope_tree::CfKeyword::parse(l),
+                    Some(
+                        crate::domain::scope_tree::CfKeyword::If(_)
+                            | crate::domain::scope_tree::CfKeyword::Elif(_)
+                            | crate::domain::scope_tree::CfKeyword::Else
+                    )
+                )
+            });
         let entry = map.entry(target.canonical_hash.clone()).or_default();
         for res in resources {
-            entry.insert(res.to_ascii_lowercase());
+            let res_low = res.to_ascii_lowercase();
+            entry.insert(res_low.clone());
+            if is_uncond {
+                unconditional_owners.insert((target.canonical_hash.clone(), res_low));
+            }
         }
     }
 
@@ -359,7 +380,7 @@ fn collect_valid_pattern_a_target_resources(
             }
         }
     }
-    map
+    (map, unconditional_owners)
 }
 
 fn is_secondary_slot_hijacked(
@@ -379,6 +400,65 @@ fn is_secondary_slot_hijacked(
         && pattern_a_target_resources
             .get(&target.canonical_hash)
             .is_some_and(|res_set| !res_set.contains(res_low))
+}
+
+fn filter_pattern_a_claimed_peers<'a>(
+    candidates: Vec<&'a ResolvedDHashTarget>,
+    cid: u32,
+    slot_id: u32,
+    res_low: &str,
+    analysis: &ModAnalysis,
+    pattern_a_target_resources: &HashMap<String, HashSet<String>>,
+    prefer_exact_when_all_claimed: bool,
+) -> (Vec<&'a ResolvedDHashTarget>, bool) {
+    let filtered: Vec<&'a ResolvedDHashTarget> = candidates
+        .into_iter()
+        .filter(|t| !is_secondary_slot_hijacked(t, cid, slot_id, res_low, analysis, pattern_a_target_resources))
+        .collect();
+    if filtered.len() <= 1 {
+        return (filtered, false);
+    }
+    let unclaimed_exists = filtered
+        .iter()
+        .any(|t| !pattern_a_target_resources.contains_key(&t.canonical_hash));
+    // When every remaining candidate is already claimed by Pattern A on a conditional
+    // line, keep all candidates so Pattern B defers to Pattern A unconditionally
+    // instead of trapping one target behind the branch condition.
+    if !prefer_exact_when_all_claimed && !unclaimed_exists {
+        return (filtered, false);
+    }
+    // Prefer targets explicitly claimed by Pattern A for this exact resource over
+    // unclaimed peers on the same `(cid, slot)` (e.g. `ResourceS` owned by `63e009b9`
+    // must not also match an unclaimed `0c9de429` lightmap sharing slot 2).
+    let exact_matches: Vec<&'a ResolvedDHashTarget> = filtered
+        .iter()
+        .copied()
+        .filter(|t| {
+            pattern_a_target_resources
+                .get(&t.canonical_hash)
+                .is_some_and(|res_set| res_set.contains(res_low))
+        })
+        .collect();
+    if !exact_matches.is_empty() {
+        let narrowed = exact_matches.len() < filtered.len();
+        return (exact_matches, narrowed);
+    }
+    // Otherwise exclude targets explicitly claimed by Pattern A for a different resource
+    // only when at least one unclaimed candidate remains on this `(cid, slot)`.
+    let remaining: Vec<&'a ResolvedDHashTarget> = filtered
+        .iter()
+        .copied()
+        .filter(|t| {
+            !pattern_a_target_resources
+                .get(&t.canonical_hash)
+                .is_some_and(|res_set| !res_set.contains(res_low))
+        })
+        .collect();
+    if remaining.is_empty() {
+        (filtered, false)
+    } else {
+        (remaining, false)
+    }
 }
 
 fn intersect_enclosing_slot_formats(enclosing_scopes: &[&GuardScope], slot_id: u32) -> Option<Vec<&'static str>> {
@@ -553,7 +633,8 @@ pub(super) fn stage_pattern_b(
         .into_values()
         .flatten()
         .collect();
-    let pattern_a_target_resources = collect_valid_pattern_a_target_resources(ini, index, analysis);
+    let (pattern_a_target_resources, unconditional_pattern_a_owners) =
+        collect_valid_pattern_a_target_resources(ini, index, analysis);
 
     // Pass 1: collect non-R8 semantic bindings per resource across all components (both raw `ps-tN`
     // and already-converted `ps-t[Filter*]`) so pass 2 remains strictly idempotent and a resource
@@ -582,7 +663,7 @@ pub(super) fn stage_pattern_b(
     }
 
     let mut res_binds_non_r8: HashSet<String> = HashSet::new();
-    let state_ctx = super::state_trigger::StateTriggerContext::analyze(ini, index, analysis);
+    let state_ctx = super::state_trigger::StateTriggerContext::analyze_for_pattern_b(ini, index, analysis);
     for (sec_idx, sec) in ini.sections.iter().enumerate() {
         let Some(cid) = analysis.effective_component_id(sec) else {
             continue;
@@ -645,14 +726,16 @@ pub(super) fn stage_pattern_b(
                 fmt_hint,
                 srgb_hint,
             );
-            let mut candidates: Vec<_> = collapse_state_variant_candidates(
-                select_form_b_candidates(raw_candidates, fmt_hint, srgb_hint)
-                    .into_iter()
-                    .filter(|t| {
-                        !is_secondary_slot_hijacked(t, cid, slot_id, &res_low, analysis, &pattern_a_target_resources)
-                    })
-                    .collect(),
+            let (filtered_cands, _) = filter_pattern_a_claimed_peers(
+                select_form_b_candidates(raw_candidates, fmt_hint, srgb_hint),
+                cid,
+                slot_id,
+                &res_low,
+                analysis,
+                &pattern_a_target_resources,
+                true,
             );
+            let mut candidates: Vec<_> = collapse_state_variant_candidates(filtered_cands);
             if let Some(info) = state_ctx.branch_info_for_line(&state_branches, idx) {
                 candidates = state_ctx.narrow_candidates_for_branch(candidates, &info);
             }
@@ -759,25 +842,20 @@ pub(super) fn stage_pattern_b(
                     fmt_hint,
                     srgb_hint,
                 );
-                let mut cands: Vec<_> = collapse_state_variant_candidates(
-                    select_form_b_candidates(raw, fmt_hint, srgb_hint)
-                        .into_iter()
-                        .filter(|t| {
-                            !is_secondary_slot_hijacked(
-                                t,
-                                cid,
-                                query_slot,
-                                &res_low,
-                                analysis,
-                                &pattern_a_target_resources,
-                            )
-                        })
-                        .collect(),
+                let (filtered_cands, narrowed_by_exact_match) = filter_pattern_a_claimed_peers(
+                    select_form_b_candidates(raw, fmt_hint, srgb_hint),
+                    cid,
+                    query_slot,
+                    &res_low,
+                    analysis,
+                    &pattern_a_target_resources,
+                    is_unconditional,
                 );
+                let mut cands: Vec<_> = collapse_state_variant_candidates(filtered_cands);
                 if let Some(ref info) = branch_info {
                     cands = state_ctx.narrow_candidates_for_branch(cands, info);
                 }
-                cands
+                (cands, narrowed_by_exact_match)
             };
             let has_compatible_entry = |cands: &[&crate::config::ResolvedDHashTarget]| {
                 cands.iter().any(|target| {
@@ -800,7 +878,7 @@ pub(super) fn stage_pattern_b(
             };
 
             let mut effective_slot_id = slot_id;
-            let mut candidates = resolve_for_slot(slot_id);
+            let (mut candidates, mut narrowed_by_exact_match) = resolve_for_slot(slot_id);
             let mut shared_across_branches = branch_info.as_ref().is_some_and(|info| {
                 super::state_trigger::sibling_branch_has_resource(&sec.lines, info.sibling_range, &res_low)
             });
@@ -821,10 +899,11 @@ pub(super) fn stage_pattern_b(
                         {
                             continue;
                         }
-                        let sib_cands = resolve_for_slot(sib_slot);
+                        let (sib_cands, sib_narrowed) = resolve_for_slot(sib_slot);
                         if has_compatible_entry(&sib_cands) {
                             effective_slot_id = sib_slot;
                             candidates = sib_cands;
+                            narrowed_by_exact_match = sib_narrowed;
                             shared_across_branches = true;
                             break;
                         }
@@ -836,6 +915,19 @@ pub(super) fn stage_pattern_b(
             // bindings cannot be disambiguated without guessing branch-to-form semantics, so stay native.
             if candidates.is_empty() || (!is_unconditional && !shared_across_branches && candidates.len() > 1) {
                 preserved_direct_slots.insert((cid, effective_slot_id));
+                continue;
+            }
+            // When a conditional single-branch line binds an unconditionally Pattern-A-owned
+            // resource (either disambiguated via exact-match ownership against an unclaimed peer,
+            // or inside a resolved state-trigger branch whose sibling omits it like VF3.6 with
+            // `; ps-t13 = ResourceS`), defer to Pattern A so the resource stays active in every
+            // branch and the shadowed line is pruned.
+            if !is_unconditional
+                && !shared_across_branches
+                && (narrowed_by_exact_match || branch_info.is_some())
+                && candidates.len() == 1
+                && unconditional_pattern_a_owners.contains(&(candidates[0].canonical_hash.clone(), res_low.clone()))
+            {
                 continue;
             }
 

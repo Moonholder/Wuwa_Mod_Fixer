@@ -1909,7 +1909,10 @@ filename = Textures/Custom.dds
     assert!(!out.contains("ps-t3 = ResourceTexture10"));
     assert!(!out.contains("ps-t3 = ResourceTexture2"));
     assert!(out.contains("ps-t3 = ResourceCustomNoPatternA"));
-    assert!(out.contains("if $body == 1\n        ps-t[FilterTexture7] = ref ResourceTexture7\n    endif"));
+    assert!(
+        out.contains("if $body == 1\n        ps-t[FilterTexture7] = ref ResourceTexture7\n    endif"),
+        "{out}"
+    );
 
     // Trigger prunes obsolete ps-t1..ps-t8 checks cleanly.
     for slot in ["ps-t1", "ps-t2", "ps-t3", "ps-t7", "ps-t8"] {
@@ -4656,4 +4659,548 @@ filename = Textures/ult.dds
     let report = InvariantVerifier::verify(&doc);
     assert!(report.is_clean(), "{}", report.format_summary());
     assert!(!convert_document(&mut doc, &cfg, &HashMap::new(), &HashSet::new()));
+}
+
+#[test]
+fn countdown_state_latch_prefers_pattern_a_owners_and_recovers_sibling_slots() {
+    let dir = std::env::temp_dir().join("wmf_test_countdown_state_latch");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, fmt) in [
+        ("B.dds", 99),
+        ("N.dds", 98),
+        ("P.dds", 77),
+        ("P_A.dds", 77),
+        ("S.dds", 61),
+        ("EF.dds", 77),
+    ] {
+        write_test_dx10_dds(&dir.join("Textures").join(name), fmt);
+    }
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "63e009b9".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "M".to_string(),
+                slot: Some(vec![0, 2, 5]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("221521d421a83a0c:r8").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "164df2d5".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "N".to_string(),
+                slot: Some(vec![0, 3, 8]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("8e959ad5456bdaae:7u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "bf997bb0".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "L".to_string(),
+                slot: Some(vec![1]),
+                state: Some("normal".to_string()),
+                ..Default::default()
+            }),
+            derive: HashMap::from([("Charged".to_string(), vec!["0c9de429".to_string()])]),
+            dh: vec![DHashEntry::parse("2235378c2bac7532:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "7a96109f".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3, 5],
+                slot: Some(vec![1, 6]),
+                state: Some("charged".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("75cbaa87575515cc:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "0c9de429".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "L".to_string(),
+                slot: Some(vec![2, 7]),
+                state: Some("charged".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("2237378c2bbc7434:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "239cabd0".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3, 4, 9]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("9ad19ad232aaaab4:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $check_val = 1
+global $key_38 = 0
+
+[Present]
+post $check_val = $check_val - 1
+
+[TextureOverrideComponent3]
+hash = 46159a16
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    if $check_val < 0
+        ps-t3 = ResourceB
+        if $key_38 == 0
+            ps-t1 = ResourceP
+        endif
+        if $key_38 == 1
+            ps-t1 = ResourceP_A
+        endif
+        ps-t0 = ResourceN
+        ps-t2 = ResourceS
+    else
+        ps-t9 = ResourceB
+        ps-t8 = ResourceN
+        ps-t13 = ResourceS
+        ps-t12 = ResourceP
+    endif
+    drawindexed = 100, 0, 0
+endif
+
+[TextureOverrideTextureS]
+hash = 63e009b9
+if $object_detected
+    this = ResourceS
+endif
+
+[TextureOverrideTextureEF]
+hash = 7a96109f
+$check_val = 2
+if $object_detected
+    this = ResourceEF
+endif
+
+[ResourceEF2]
+
+[TextureOverrideTextureEF2]
+hash = b77330ff
+if $object_detected
+    $check_val = 3
+    this = ResourceEF2
+endif
+
+[ResourceB]
+filename = Textures/B.dds
+[ResourceN]
+filename = Textures/N.dds
+[ResourceP]
+filename = Textures/P.dds
+[ResourceP_A]
+filename = Textures/P_A.dds
+[ResourceS]
+filename = Textures/S.dds
+[ResourceEF]
+filename = Textures/EF.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(!out.contains("[TextureOverrideTextureS]"), "{out}");
+    assert!(!out.contains("[TextureOverrideTextureEF]"), "{out}");
+    assert!(out.contains("[TextureOverrideTextureEF2]"), "{out}");
+    assert!(
+        out.contains("if @ResourceEF != 0 && (@ps-t1 == @ResourceEF || @ps-t6 == @ResourceEF)"),
+        "{out}"
+    );
+    assert!(out.contains("$check_val = 2"), "{out}");
+
+    // Stale enhanced-E raw slot bindings are recovered onto sibling slots; ResourceS stays R8 (not 0c9de429).
+    assert!(!out.contains("ps-t12 = ResourceP"), "{out}");
+    assert!(!out.contains("ps-t13 = ResourceS"), "{out}");
+    assert!(!out.contains("ps-t[Filter_C3_L_2237378c] = ref ResourceS"), "{out}");
+    assert!(!out.contains("ps-t[Filter_C3_L_2235378c] = ref ResourceS"), "{out}");
+    assert_eq!(out.matches("= ref ResourceS").count(), 1, "{out}");
+    assert_eq!(out.matches("= ref ResourceB").count(), 1, "{out}");
+    assert_eq!(out.matches("= ref ResourceN").count(), 1, "{out}");
+
+    // Both colliding lightmap filters carry symmetric 0.95 confidence.
+    assert_eq!(out.matches("match_confidence = 0.95").count(), 2, "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn countdown_latch_tolerates_undeclared_echo_and_preserves_unconditional_pattern_a_owner() {
+    let dir = std::env::temp_dir().join("wmf_test_countdown_undeclared_echo");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, fmt) in [
+        ("B.dds", 99),
+        ("N.dds", 98),
+        ("P.dds", 77),
+        ("S.dds", 61),
+        ("EF.dds", 77),
+    ] {
+        write_test_dx10_dds(&dir.join("Textures").join(name), fmt);
+    }
+
+    let mut textures = HashMap::new();
+    for (h, id, typ, slots, state, dh, derive) in [
+        ("63e009b9", vec![3], "M", vec![0, 2, 5], None, "221521d421a83a0c:r8", HashMap::new()),
+        ("164df2d5", vec![3], "N", vec![0, 3, 8], None, "8e959ad5456bdaae:7u", HashMap::new()),
+        (
+            "bf997bb0",
+            vec![3],
+            "L",
+            vec![1],
+            Some("normal"),
+            "2235378c2bac7532:3u",
+            HashMap::from([("Charged".to_string(), vec!["0c9de429".to_string()])]),
+        ),
+        ("7a96109f", vec![3, 5], "", vec![1, 6], Some("charged"), "75cbaa87575515cc:3u", HashMap::new()),
+        ("0c9de429", vec![3], "L", vec![2, 7], Some("charged"), "2237378c2bbc7434:3u", HashMap::new()),
+        ("239cabd0", vec![3], "D", vec![3, 4, 9], None, "9ad19ad232aaaab4:7s", HashMap::new()),
+    ] {
+        textures.insert(
+            h.to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id,
+                    type_: typ.to_string(),
+                    slot: Some(slots),
+                    state: state.map(str::to_string),
+                    ..Default::default()
+                }),
+                derive,
+                dh: vec![DHashEntry::parse(dh).unwrap()],
+                ..Default::default()
+            },
+        );
+    }
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    // Mirrors VF3.6: no `[ResourceEF2]` header at all, and `; ps-t13 = ResourceS` / `; ps-t12 = ResourceP`
+    // are commented out in `else`. `$check_val` must still migrate to a pointer probe and `FilterS` must
+    // stay active unconditionally via Pattern A instead of being trapped inside `if $check_val < 0`.
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $check_val = 1
+
+[Present]
+post $check_val = $check_val - 1
+
+[TextureOverrideComponent3]
+hash = 46159a16
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    if $check_val < 0
+        ps-t3 = ResourceB
+        ps-t1 = ResourceP
+        ps-t0 = ResourceN
+        ps-t2 = ResourceS
+    else
+        ps-t9 = ResourceB
+        ps-t8 = ResourceN
+        ; ps-t13 = ResourceS
+        ; ps-t12 = ResourceP
+    endif
+    drawindexed = 100, 0, 0
+endif
+
+[TextureOverrideTextureS]
+hash = 63e009b9
+if $object_detected
+    this = ResourceS
+endif
+
+[TextureOverrideTextureEF]
+hash = 7a96109f
+$check_val = 2
+if $object_detected
+    this = ResourceEF
+endif
+
+[TextureOverrideTextureEF2]
+hash = b77330ff
+if $object_detected
+    $check_val = 3
+    this = ResourceEF2
+endif
+
+[ResourceB]
+filename = Textures/B.dds
+[ResourceN]
+filename = Textures/N.dds
+[ResourceP]
+filename = Textures/P.dds
+[ResourceS]
+filename = Textures/S.dds
+[ResourceEF]
+filename = Textures/EF.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(!out.contains("[TextureOverrideTextureEF]"), "{out}");
+    assert!(out.contains("[TextureOverrideTextureEF2]"), "{out}");
+    assert!(
+        out.contains("if @ResourceEF != 0 && (@ps-t1 == @ResourceEF || @ps-t6 == @ResourceEF)"),
+        "{out}"
+    );
+    // `FilterS` must sit outside `if $check_val < 0 ... endif` so enhanced E keeps `ResourceS`.
+    let if_pos = out.find("if $check_val < 0").expect(&out);
+    let endif_rel = out[if_pos..].find("endif").expect(&out);
+    let endif_pos = if_pos + endif_rel;
+    let filter_s_pos = out.find("ps-t[FilterS] = ref ResourceS").expect(&out);
+    assert!(
+        filter_s_pos < if_pos || filter_s_pos > endif_pos,
+        "FilterS trapped inside conditional branch:\n{out}"
+    );
+    assert_eq!(out.matches("= ref ResourceS").count(), 1, "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_post_reset_flag_trigger_migrates_to_dhash_pointer_probe() {
+    let dir = std::env::temp_dir().join(format!("wmf_direct_post_reset_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/n_ult.dds"), 98);
+    write_test_dx10_dds(&dir.join("Textures/n_norm.dds"), 98);
+    write_test_dx10_dds(&dir.join("Textures/ef_ult.dds"), 98);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "11e01fe8".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "N".to_string(),
+                slot: Some(vec![0]),
+                state: Some("ult".to_string()),
+                ..Default::default()
+            }),
+            replace: vec!["750c7901".to_string()],
+            derive: HashMap::from([("LOD".to_string(), vec!["5012612e".to_string(), "ccbf81cf".to_string()])]),
+            dh: vec![DHashEntry::parse("6c53d6a51315f5c7:7u").unwrap()],
+        },
+    );
+    textures.insert(
+        "af2d362b".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "N".to_string(),
+                slot: Some(vec![0]),
+                state: Some("normal".to_string()),
+                ..Default::default()
+            }),
+            replace: vec!["bf052424".to_string()],
+            derive: HashMap::new(),
+            dh: vec![DHashEntry::parse("6c65c9e69684a58d:7u").unwrap()],
+        },
+    );
+    textures.insert(
+        "44f6cee1".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                slot: Some(vec![7]),
+                ..Default::default()
+            }),
+            replace: vec!["97f11e2e".to_string()],
+            derive: HashMap::new(),
+            dh: vec![DHashEntry::parse("0000200000000000:7s").unwrap()],
+        },
+    );
+    let cfg = CharacterConfig {
+        main_hashes: vec![wuwa_mod_core::config::Replacement {
+            old: vec!["91cff509".to_string()],
+            new: "91cff509".to_string(),
+        }],
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[Constants]
+global $object_detected = 0
+global $mod_enabled = 0
+global $active = 0
+global $body = 0
+
+[Present]
+post $body = 0
+post $active = 0
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t7
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent3]
+$active = 1
+hash = 91cff509
+match_first_index = 75486
+match_index_count = 115707
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    if $body == 1
+        ps-t7 = ResourceTexture7
+    endif
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[ResourceTexture4]
+filename = Textures/n_ult.dds
+
+[TextureOverrideTexture4]
+$body = 1
+hash = 11e01fe8
+match_priority = 0
+if $object_detected
+    this = ResourceTexture4
+endif
+
+[ResourceTexture8]
+filename = Textures/n_norm.dds
+
+[TextureOverrideTexture8]
+hash = af2d362b
+match_priority = 0
+if $object_detected
+    this = ResourceTexture8
+endif
+
+[ResourceTexture7]
+filename = Textures/ef_ult.dds
+
+[TextureOverrideTexture7]
+hash = 44f6cee1
+match_priority = 0
+if $object_detected
+    this = ResourceTexture7
+endif
+
+[TextureOverrideTexture4_LOD]
+hash = 5012612e
+match_priority = 0
+$body = 1
+if $object_detected
+    this = ResourceTexture4
+endif
+
+[TextureOverrideTexture4_LOD_0]
+hash = ccbf81cf
+match_priority = 0
+$body = 1
+if $object_detected
+    this = ResourceTexture4
+endif
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(!out.contains("[TextureOverrideTexture4]"), "{out}");
+    assert!(!out.contains("[TextureOverrideTexture4_LOD]"), "{out}");
+    assert!(!out.contains("[TextureOverrideTexture4_LOD_0]"), "{out}");
+    assert!(!out.contains("if @ResourceTexture8"), "unrelated active flag must not probe: {out}");
+    let probe_pos = out
+        .find("if @ResourceTexture4 != 0 && @ps-t0 == @ResourceTexture4")
+        .expect(&out);
+    let body_if_pos = out.find("if $body == 1").expect(&out);
+    assert!(probe_pos < body_if_pos, "probe must set $body before Component3 checks it:\n{out}");
+    assert!(out[probe_pos..body_if_pos].contains("$body = 1"), "{out}");
+    assert!(out.contains("ps-t[FilterTexture7] = ref ResourceTexture7"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }

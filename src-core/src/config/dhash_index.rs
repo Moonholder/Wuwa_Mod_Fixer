@@ -224,12 +224,22 @@ impl CharacterDHashIndex {
         entry: &DHashEntry,
         excluded_canonical_hashes: &HashSet<&str>,
     ) -> Option<u16> {
+        self.compute_peer_collision_bps_inner(owner, entry, excluded_canonical_hashes, false)
+    }
+
+    fn compute_peer_collision_bps_inner(
+        &self,
+        owner: &ResolvedDHashTarget,
+        entry: &DHashEntry,
+        excluded_canonical_hashes: &HashSet<&str>,
+        include_owner: bool,
+    ) -> Option<u16> {
         let bits = u64::from_str_radix(&entry.dhash, 16).ok()?;
         let fmt = expand_dxgi_format_code(&entry.format).to_ascii_uppercase();
         let mut min_dist: Option<u32> = None;
 
         for peer in &self.targets {
-            if peer.canonical_hash == owner.canonical_hash
+            if (!include_owner && peer.canonical_hash == owner.canonical_hash)
                 || excluded_canonical_hashes.contains(peer.canonical_hash.as_str())
             {
                 continue;
@@ -311,7 +321,7 @@ impl CharacterDHashIndex {
                     .iter()
                     .map(|(_, list)| {
                         list.iter()
-                            .map(|e| self.compute_peer_collision_bps(owner, e, &no_exclusions))
+                            .map(|e| self.compute_peer_collision_bps_inner(owner, e, &no_exclusions, true))
                             .collect()
                     })
                     .collect();
@@ -530,5 +540,50 @@ mod tests {
         assert_eq!(a.dh[0].confidence_bps, Some(9600));
         // `bbbb0000` only collides with C5 sibling `cccc0000` (dist=6 -> sim=0.90625 -> 0.93) and shared `dddd0000` (dist=2 -> 0.98), NOT C0.
         assert_eq!(b.dh[0].confidence_bps, Some(9800));
+    }
+
+    #[test]
+    fn state_variant_collision_confidence_includes_parent_dh() {
+        let mut cfg = CharacterConfig::default();
+        cfg.textures.insert(
+            "bf997bb0".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![3],
+                    type_: "L".to_string(),
+                    slot: Some(vec![1]),
+                    state: Some("normal".to_string()),
+                    ..Default::default()
+                }),
+                derive: HashMap::from([("Charged".to_string(), vec!["0c9de429".to_string()])]),
+                dh: vec![DHashEntry::parse("2235378c2bac7532:3u").unwrap()],
+                ..Default::default()
+            },
+        );
+        cfg.textures.insert(
+            "0c9de429".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![3],
+                    type_: "L".to_string(),
+                    slot: Some(vec![2, 7]),
+                    state: Some("charged".to_string()),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("2237378c2bbc7434:3u").unwrap()],
+                ..Default::default()
+            },
+        );
+
+        let idx = CharacterDHashIndex::build(&cfg, &HashMap::new());
+        let parent = idx.resolve_by_hash("bf997bb0").unwrap();
+        assert_eq!(parent.dh[0].confidence_bps, Some(9500));
+        let charged_entries = parent
+            .state_variants
+            .iter()
+            .find(|(label, _)| label.eq_ignore_ascii_case("Charged"))
+            .map(|(_, list)| list)
+            .unwrap();
+        assert_eq!(charged_entries[0].confidence_bps, Some(9500));
     }
 }

@@ -642,3 +642,142 @@ filename = Textures/d.dds
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn format_dispatch_prefers_explicit_branch_texture_over_state_variant() {
+    let dir = std::env::temp_dir().join("wmf_test_format_dispatch_state_variant_dedup");
+    let _ = std::fs::remove_dir_all(&dir);
+    let tex_dir = dir.join("Textures");
+    write_test_dx10_dds(&tex_dir.join("l_norm.dds"), 77);
+    write_test_dx10_dds(&tex_dir.join("l_charged.dds"), 77);
+    write_test_dx10_dds(&tex_dir.join("ef.dds"), 77);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "bf997bb0".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "L".to_string(),
+                slot: Some(vec![1]),
+                state: Some("normal".to_string()),
+                ..Default::default()
+            }),
+            derive: HashMap::from([("Charged".to_string(), vec!["0c9de429".to_string()])]),
+            dh: vec![DHashEntry::parse("2235378c2bac7532:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "7a96109f".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                slot: Some(vec![1, 6]),
+                state: Some("charged".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("75cbaa87575515cc:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "0c9de429".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "L".to_string(),
+                slot: Some(vec![2, 7]),
+                state: Some("charged".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("2237378c2bbc7434:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    // Test both branch orders: explicit `ResourceL2` must always own `0c9de429` without duplicating
+    // `ps-t[Filter_C3_L_2237378c]` via `bf997bb0`'s expanded Charged `state_variant`.
+    for charged_first in [true, false] {
+        let chain = if charged_first {
+            "    if ps-t6 == 83.666751 && ps-t7 == 83.666751\n\
+        ps-t6 = ref ResourceEF\n\
+        ps-t7 = ref ResourceL2\n\
+    elif ps-t1 == 83.666751 && ps-t2 == 83.666751\n\
+        ps-t1 = ref ResourceEF\n\
+        ps-t2 = ref ResourceL2\n\
+    elif ps-t1 == 83.666751\n\
+        ps-t1 = ref ResourceL\n\
+    endif"
+        } else {
+            "    if ps-t1 == 83.666751\n\
+        ps-t1 = ref ResourceL\n\
+    elif ps-t1 == 83.666751 && ps-t2 == 83.666751\n\
+        ps-t1 = ref ResourceEF\n\
+        ps-t2 = ref ResourceL2\n\
+    elif ps-t6 == 83.666751 && ps-t7 == 83.666751\n\
+        ps-t6 = ref ResourceEF\n\
+        ps-t7 = ref ResourceL2\n\
+    endif"
+        };
+        let ini = format!(
+            "[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t1
+CheckTextureOverride = ps-t2
+CheckTextureOverride = ps-t6
+CheckTextureOverride = ps-t7
+
+[TextureOverrideComponent3]
+hash = 46159a16
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+{chain}
+    drawindexed = 100, 0, 0
+endif
+
+[TextureOverrideTagBC3]
+match_format = BC3_UNORM
+filter_index = 83.666751
+
+[ResourceL]
+filename = Textures/l_norm.dds
+[ResourceL2]
+filename = Textures/l_charged.dds
+[ResourceEF]
+filename = Textures/ef.dds
+"
+        );
+        let mut doc = IniCstDocument::parse(&ini);
+        assert!(convert_document_with_dir(
+            &mut doc,
+            &cfg,
+            &HashMap::new(),
+            &HashSet::new(),
+            Some(&dir),
+        ));
+        let out = doc.to_string();
+        assert_eq!(out.matches("ps-t[FilterL2] =").count(), 1, "{out}");
+        assert!(out.contains("ps-t[FilterL2] = ref ResourceL2"), "{out}");
+        assert!(out.contains("match_dhash = 2237378c2bbc7434"), "{out}");
+        assert_eq!(out.matches("ps-t[FilterL] =").count(), 1, "{out}");
+        assert!(out.contains("ps-t[FilterL] = ref ResourceL"), "{out}");
+        assert!(out.contains("match_dhash = 2235378c2bac7532"), "{out}");
+        assert_eq!(out.matches("match_confidence = 0.95").count(), 2, "{out}");
+        assert_eq!(out.matches("= ref ResourceL").count(), 2, "{out}");
+        assert!(InvariantVerifier::verify(&doc).is_clean(), "{out}");
+        assert!(!convert_document_with_dir(
+            &mut doc,
+            &cfg,
+            &HashMap::new(),
+            &HashSet::new(),
+            Some(&dir),
+        ));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

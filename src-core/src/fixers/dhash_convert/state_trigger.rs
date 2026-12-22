@@ -21,6 +21,7 @@ pub(super) const MIN_FORM_HOIST_DIST: u32 = 6;
 struct StateLatch {
     state_var: String,
     check_var: String,
+    is_countdown: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,7 @@ pub(super) struct ResolvedStateTrigger {
     pub(super) check_var: String,
     pub(super) check_var_raw: String,
     pub(super) assigned_value: i32,
+    pub(super) is_countdown: bool,
     pub(super) target_hash: String,
     pub(super) trigger_cids: Vec<u32>,
     pub(super) trigger_state_label: Option<String>,
@@ -62,20 +64,42 @@ pub(super) struct StateTriggerContext {
 
 impl StateTriggerContext {
     pub(super) fn analyze(ini: &IniCstDocument, index: &CharacterDHashIndex, analysis: &ModAnalysis) -> Self {
+        Self::analyze_internal(ini, index, analysis, false)
+    }
+
+    /// Variant used during Pattern B staging before Pattern A strips `this = <Resource>`
+    /// from combined texture-override + state-flag trigger sections.
+    pub(super) fn analyze_for_pattern_b(
+        ini: &IniCstDocument,
+        index: &CharacterDHashIndex,
+        analysis: &ModAnalysis,
+    ) -> Self {
+        Self::analyze_internal(ini, index, analysis, true)
+    }
+
+    fn analyze_internal(
+        ini: &IniCstDocument,
+        index: &CharacterDHashIndex,
+        analysis: &ModAnalysis,
+        allow_this_binding: bool,
+    ) -> Self {
         let latches = collect_present_latches(ini);
         if latches.is_empty() {
             return Self::default();
         }
-        let check_to_state: HashMap<String, String> = latches.into_iter().map(|l| (l.check_var, l.state_var)).collect();
+        let check_to_latch: HashMap<String, StateLatch> =
+            latches.into_iter().map(|l| (l.check_var.clone(), l)).collect();
 
         // Group every section that assigns `$check_var = <val>` by `check_var`.
-        // Only migrate when ALL writers of that `check_var` are pure texture-hash
-        // overrides mapping to the exact same canonical character target.
+        // Only migrate when ALL known writers of that `check_var` map to the exact same
+        // canonical character target; countdown latches also tolerate unknown-hash echo
+        // sections that bind only unbacked/missing resources (never deleting them).
         struct RawWriter {
             sec_idx: usize,
             check_var_raw: String,
             assigned_value: i32,
             hash_low: String,
+            is_known_target: bool,
         }
 
         let mut writers_by_check: HashMap<String, Vec<RawWriter>> = HashMap::new();
@@ -90,7 +114,7 @@ impl StateTriggerContext {
                 continue;
             }
             // Check whether any non-Present, non-Constants section writes a tracked `$check_var`.
-            let touched_checks = collect_written_vars_in_set(&sec.lines, &check_to_state);
+            let touched_checks = collect_written_vars_in_set(&sec.lines, &check_to_latch);
             if touched_checks.is_empty() {
                 continue;
             }
@@ -108,20 +132,36 @@ impl StateTriggerContext {
                 continue;
             }
             let check_low = touched_checks.into_iter().next().unwrap();
-            let Some((raw_var, val)) = parse_pure_flag_trigger_body(&sec.lines, &check_low) else {
-                polluted_checks.insert(check_low);
-                continue;
-            };
+            let is_countdown = check_to_latch[&check_low].is_countdown;
             let Some(hash_val) = sec.get_value_ref("hash") else {
                 polluted_checks.insert(check_low);
                 continue;
             };
             let hash_low = hash_val.trim().to_ascii_lowercase();
+            let is_known_target = index.resolve_by_hash(&hash_low).is_some();
+            let parsed = if is_known_target {
+                parse_flag_trigger_body(&sec.lines, &check_low, is_countdown, allow_this_binding, None)
+            } else if is_countdown {
+                parse_flag_trigger_body(
+                    &sec.lines,
+                    &check_low,
+                    true,
+                    false,
+                    Some((&analysis.resources.missing_resources, &analysis.resources.valid_resources)),
+                )
+            } else {
+                None
+            };
+            let Some((raw_var, val)) = parsed else {
+                polluted_checks.insert(check_low);
+                continue;
+            };
             writers_by_check.entry(check_low).or_default().push(RawWriter {
                 sec_idx,
                 check_var_raw: raw_var,
                 assigned_value: val,
                 hash_low,
+                is_known_target,
             });
         }
 
@@ -133,27 +173,31 @@ impl StateTriggerContext {
             if polluted_checks.contains(&check_low) {
                 continue;
             }
-            let Some(state_var) = check_to_state.get(&check_low).cloned() else {
+            let Some(latch) = check_to_latch.get(&check_low).cloned() else {
                 continue;
             };
             let Some(writers) = writers_by_check.get(&check_low) else {
                 continue;
             };
-            if writers.is_empty() {
+            let known_writers: Vec<&RawWriter> = writers.iter().filter(|w| w.is_known_target).collect();
+            if known_writers.is_empty() {
                 continue;
             }
-            let assigned_value = writers[0].assigned_value;
-            if writers.iter().any(|w| w.assigned_value != assigned_value) {
+            if !latch.is_countdown && known_writers.len() != writers.len() {
                 continue;
             }
-            let Some(first_target) = index.resolve_by_hash(&writers[0].hash_low) else {
+            let assigned_value = known_writers[0].assigned_value;
+            if known_writers.iter().any(|w| w.assigned_value != assigned_value) {
+                continue;
+            }
+            let Some(first_target) = index.resolve_by_hash(&known_writers[0].hash_low) else {
                 continue;
             };
             if first_target.is_shared || first_target.no_dhash || first_target.dh.is_empty() {
                 continue;
             }
             let canon_hash = first_target.canonical_hash.clone();
-            if writers.iter().any(|w| {
+            if known_writers.iter().any(|w| {
                 index.resolve_by_hash(&w.hash_low).map(|t| t.canonical_hash.as_str()) != Some(canon_hash.as_str())
             }) {
                 continue;
@@ -169,7 +213,7 @@ impl StateTriggerContext {
                             .texture_slots_by_hash
                             .get(&canon_hash)
                             .and_then(|m| m.get(cid))
-                            .is_some_and(|s| s.len() == 1)
+                            .is_some_and(|s| !s.is_empty() && (latch.is_countdown || s.len() == 1))
                 })
                 .collect();
             if trigger_cids.is_empty() {
@@ -178,12 +222,13 @@ impl StateTriggerContext {
 
             let (trigger_state_label, opposite_state_label) =
                 infer_state_labels(first_target, &trigger_cids, index, analysis);
-            let section_indices: Vec<usize> = writers.iter().map(|w| w.sec_idx).collect();
+            let section_indices: Vec<usize> = known_writers.iter().map(|w| w.sec_idx).collect();
             triggers.push(ResolvedStateTrigger {
-                state_var,
+                state_var: latch.state_var,
                 check_var: check_low,
-                check_var_raw: writers[0].check_var_raw.clone(),
+                check_var_raw: known_writers[0].check_var_raw.clone(),
                 assigned_value,
+                is_countdown: latch.is_countdown,
                 target_hash: canon_hash,
                 trigger_cids,
                 trigger_state_label,
@@ -212,7 +257,7 @@ impl StateTriggerContext {
             if let Some(rest) = low.strip_prefix("if").filter(|r| r.starts_with(char::is_whitespace)) {
                 let expr = rest.split(';').next().unwrap_or("").trim();
                 let matched = self.triggers.iter().enumerate().find_map(|(t_idx, trig)| {
-                    eval_binary_state_condition(expr, &trig.state_var, trig.assigned_value)
+                    eval_binary_state_condition(expr, &trig.state_var, trig.assigned_value, trig.is_countdown)
                         .map(|then_is_trig| (t_idx, then_is_trig))
                 });
                 stack.push((idx, None, false, matched));
@@ -396,13 +441,23 @@ pub(super) fn upgrade_state_triggers(
         if document_already_probes_check_var(ini, &trig.check_var) {
             continue;
         }
-        let Some((sec_idx, line_idx, indent, res_name, slot_id)) =
+        let Some((sec_idx, line_idx, indent, res_name, slot_ids)) =
             find_trigger_probe_anchor(ini, trig, index, analysis, &filter_meta)
         else {
             continue;
         };
+        let slot_cond = if slot_ids.len() == 1 {
+            format!("@ps-t{} == @{res_name}", slot_ids[0])
+        } else {
+            let joined = slot_ids
+                .iter()
+                .map(|s| format!("@ps-t{s} == @{res_name}"))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            format!("({joined})")
+        };
         let probe_lines = vec![
-            format!("{indent}if @{res_name} != 0 && @ps-t{slot_id} == @{res_name}"),
+            format!("{indent}if @{res_name} != 0 && {slot_cond}"),
             format!("{indent}    {} = {}", trig.check_var_raw, trig.assigned_value),
             format!("{indent}endif"),
         ];
@@ -422,13 +477,13 @@ pub(super) fn upgrade_state_triggers(
 }
 
 #[derive(Debug, Clone)]
-struct FilterSectionMeta {
-    fmt_upper: String,
-    dhash_low: String,
-    dhash_bits: u64,
+pub(super) struct FilterSectionMeta {
+    pub(super) fmt_upper: String,
+    pub(super) dhash_low: String,
+    pub(super) dhash_bits: u64,
 }
 
-fn collect_filter_meta(ini: &IniCstDocument) -> HashMap<String, FilterSectionMeta> {
+pub(super) fn collect_filter_meta(ini: &IniCstDocument) -> HashMap<String, FilterSectionMeta> {
     let mut out = HashMap::new();
     for sec in ini.iter_filters() {
         let (Some(fmt), Some(dh)) = (sec.get_value_ref("match_format"), sec.get_value_ref("match_dhash")) else {
@@ -459,7 +514,7 @@ struct ParsedFilterBinding {
     res_low: String,
 }
 
-fn parse_filter_ref_line(line: &str) -> Option<(String, String, String)> {
+pub(super) fn parse_filter_ref_line(line: &str) -> Option<(String, String, String)> {
     let (Some(k), Some(v), _) = parse_line_ref(line) else {
         return None;
     };
@@ -510,7 +565,7 @@ fn collect_branch_filter_bindings(lines: &[String], start: usize, end: usize) ->
     out
 }
 
-fn target_for_filter_on_component<'a>(
+pub(super) fn target_for_filter_on_component<'a>(
     index: &'a CharacterDHashIndex,
     cid: u32,
     meta: &FilterSectionMeta,
@@ -804,7 +859,7 @@ fn find_trigger_probe_anchor(
     index: &CharacterDHashIndex,
     analysis: &ModAnalysis,
     filter_meta: &HashMap<String, FilterSectionMeta>,
-) -> Option<(usize, usize, String, String, u32)> {
+) -> Option<(usize, usize, String, String, Vec<u32>)> {
     let target = index.resolve_by_hash(&trig.target_hash)?;
     for &cid in &trig.trigger_cids {
         let Some(slots) = analysis
@@ -814,11 +869,12 @@ fn find_trigger_probe_anchor(
         else {
             continue;
         };
-        if slots.len() != 1 {
+        if slots.is_empty() || (!trig.is_countdown && slots.len() != 1) {
             continue;
         }
-        let slot_id = slots[0];
-        let peers = index.resolve_by_component_slot(cid, slot_id);
+        let mut sorted_slots = slots.clone();
+        sorted_slots.sort_unstable();
+        sorted_slots.dedup();
 
         for (sec_idx, sec) in ini.sections.iter().enumerate() {
             if analysis.active_component_id(sec) != Some(cid) {
@@ -843,7 +899,7 @@ fn find_trigger_probe_anchor(
                     .texture_slots_by_hash
                     .get(&bound_target.canonical_hash)
                     .and_then(|m| m.get(&cid));
-                if bound_slots.is_some_and(|s| s.contains(&slot_id)) {
+                if bound_slots.is_some_and(|s| s.iter().any(|slot_id| sorted_slots.contains(slot_id))) {
                     active_bindings.push((line_idx, meta, res_raw.to_ascii_lowercase(), res_raw));
                 }
             }
@@ -858,7 +914,7 @@ fn find_trigger_probe_anchor(
                 continue;
             };
 
-            // Require every competing filter on `(cid, slot_id)` in the same component scope
+            // Require every competing filter on any trigger slot in the same component scope
             // to bind a distinct resource so `@ps-t<slot> == @<ResTrig>` cannot false-positive.
             let mut has_competing_same_res = false;
             let mut has_any_peer_binding = false;
@@ -879,14 +935,16 @@ fn find_trigger_probe_anchor(
                 continue;
             }
             if !has_any_peer_binding {
-                let too_close_to_peer = peers.iter().any(|peer| {
-                    if peer.canonical_hash == target.canonical_hash {
-                        return false;
-                    }
-                    peer.dh.iter().any(|e| {
-                        expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(&trig_meta.fmt_upper)
-                            && u64::from_str_radix(&e.dhash, 16)
-                                .is_ok_and(|pb| (pb ^ trig_meta.dhash_bits).count_ones() < MIN_FORM_HOIST_DIST)
+                let too_close_to_peer = sorted_slots.iter().any(|&slot_id| {
+                    index.resolve_by_component_slot(cid, slot_id).iter().any(|peer| {
+                        if peer.canonical_hash == target.canonical_hash {
+                            return false;
+                        }
+                        peer.dh.iter().any(|e| {
+                            expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(&trig_meta.fmt_upper)
+                                && u64::from_str_radix(&e.dhash, 16)
+                                    .is_ok_and(|pb| (pb ^ trig_meta.dhash_bits).count_ones() < MIN_FORM_HOIST_DIST)
+                        })
                     })
                 });
                 if too_close_to_peer {
@@ -895,7 +953,7 @@ fn find_trigger_probe_anchor(
             }
 
             let indent = leading_whitespace(&sec.lines[*trig_line_idx]).to_string();
-            return Some((sec_idx, *trig_line_idx, indent, trig_res_raw.clone(), slot_id));
+            return Some((sec_idx, *trig_line_idx, indent, trig_res_raw.clone(), sorted_slots));
         }
     }
     None
@@ -968,17 +1026,47 @@ fn infer_state_labels(
 fn collect_present_latches(ini: &IniCstDocument) -> Vec<StateLatch> {
     let mut latches = Vec::new();
     for sec in ini.sections.iter().filter(|s| s.name.eq_ignore_ascii_case("present")) {
-        // Look for `if $state != $check { $state = $check }` paired with `$check = 0` / `post $check = 0`.
+        // Look for `if $state != $check { $state = $check }` paired with `$check = 0` / `post $check = 0`,
+        // single-variable countdown latches like `post $check_val = $check_val - 1`, or top-level
+        // direct per-frame resets like `post $body = 0` written by pure-flag texture overrides.
         let mut reset_vars: HashSet<String> = HashSet::new();
+        let mut direct_post_resets: Vec<String> = Vec::new();
+        let mut depth = 0usize;
         for line in &sec.lines {
-            let trimmed = line.trim();
-            let stripped = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(trimmed, "post ")
-                .map(str::trim)
-                .unwrap_or(trimmed);
+            let trimmed = line.split(';').next().unwrap_or("").trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            if low.starts_with("if") && low.get(2..3).is_some_and(|c| c.starts_with(char::is_whitespace)) {
+                depth += 1;
+                continue;
+            }
+            if low == "endif" {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            let post_stripped = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(trimmed, "post ")
+                .map(str::trim);
+            let stripped = post_stripped.unwrap_or(trimmed);
             if let (Some(k), Some(v), _) = parse_line_ref(stripped) {
                 let kl = k.trim().to_ascii_lowercase();
                 if kl.starts_with('$') && v.trim() == "0" {
-                    reset_vars.insert(kl);
+                    reset_vars.insert(kl.clone());
+                    if depth == 0 && post_stripped.is_some() && !kl.contains('\\') && !direct_post_resets.contains(&kl) {
+                        direct_post_resets.push(kl);
+                    }
+                } else if kl.starts_with('$') && is_countdown_decrement_rhs(&kl, v.trim()) {
+                    if !latches
+                        .iter()
+                        .any(|l: &StateLatch| l.state_var == kl && l.check_var == kl && l.is_countdown)
+                    {
+                        latches.push(StateLatch {
+                            state_var: kl.clone(),
+                            check_var: kl,
+                            is_countdown: true,
+                        });
+                    }
                 }
             }
         }
@@ -1035,6 +1123,7 @@ fn collect_present_latches(ini: &IniCstDocument) -> Vec<StateLatch> {
                 let latch = StateLatch {
                     state_var: state_var.to_string(),
                     check_var: check_var.to_string(),
+                    is_countdown: false,
                 };
                 if !latches
                     .iter()
@@ -1047,11 +1136,30 @@ fn collect_present_latches(ini: &IniCstDocument) -> Vec<StateLatch> {
             }
             i += 1;
         }
+
+        // Register top-level `post $var = 0` resets that are not already part of a
+        // two-variable or countdown latch (e.g. direct `$body = 1` ult-form triggers).
+        for var in direct_post_resets {
+            if !latches.iter().any(|l| l.check_var == var || l.state_var == var) {
+                latches.push(StateLatch {
+                    state_var: var.clone(),
+                    check_var: var,
+                    is_countdown: false,
+                });
+            }
+        }
     }
     latches
 }
 
-fn collect_written_vars_in_set(lines: &[String], tracked: &HashMap<String, String>) -> HashSet<String> {
+fn is_countdown_decrement_rhs(var_low: &str, rhs: &str) -> bool {
+    let Some((lhs, step_str)) = rhs.split_once('-') else {
+        return false;
+    };
+    lhs.trim().eq_ignore_ascii_case(var_low) && step_str.trim().parse::<i32>().is_ok_and(|n| n > 0)
+}
+
+fn collect_written_vars_in_set(lines: &[String], tracked: &HashMap<String, StateLatch>) -> HashSet<String> {
     let mut found = HashSet::new();
     for line in lines {
         let trimmed = line.trim();
@@ -1069,7 +1177,13 @@ fn collect_written_vars_in_set(lines: &[String], tracked: &HashMap<String, Strin
     found
 }
 
-fn parse_pure_flag_trigger_body(lines: &[String], check_low: &str) -> Option<(String, i32)> {
+fn parse_flag_trigger_body(
+    lines: &[String],
+    check_low: &str,
+    is_countdown: bool,
+    allow_this_binding: bool,
+    unbacked_resource_sets: Option<(&HashSet<String>, &HashSet<String>)>,
+) -> Option<(String, i32)> {
     let mut found: Option<(String, i32)> = None;
     let mut depth = 0usize;
     for line in lines {
@@ -1107,11 +1221,33 @@ fn parse_pure_flag_trigger_body(lines: &[String], check_low: &str) -> Option<(St
         ) {
             continue;
         }
+        if k_low == "this" {
+            if allow_this_binding {
+                if crate::domain::asset_inventory::normalize_resource_ref(v).is_some() {
+                    continue;
+                }
+                return None;
+            }
+            if let Some((missing_res, valid_res)) = unbacked_resource_sets {
+                if let Some((_, res_name)) = crate::domain::asset_inventory::normalize_resource_ref(v) {
+                    let res_key = res_name.replace('/', "\\").to_ascii_lowercase();
+                    // Tolerate both declared-empty/missing resources (e.g. VF3.61 `[ResourceEF2]`)
+                    // and completely undeclared unqualified echo resources (e.g. VF3.6 `this = ResourceEF2`).
+                    if missing_res.contains(&res_key)
+                        || (!valid_res.contains(&res_key) && !res_key.contains('\\'))
+                    {
+                        continue;
+                    }
+                }
+            }
+            return None;
+        }
         if k_low != check_low {
             return None;
         }
         let val: i32 = v.trim().parse().ok()?;
-        if val != 0 && val != 1 {
+        let valid_val = if is_countdown { val > 0 } else { val == 0 || val == 1 };
+        if !valid_val {
             return None;
         }
         if found.is_some() {
@@ -1125,8 +1261,27 @@ fn parse_pure_flag_trigger_body(lines: &[String], check_low: &str) -> Option<(St
     found
 }
 
-fn eval_binary_state_condition(expr_low: &str, state_var_low: &str, assigned_val: i32) -> Option<bool> {
+fn eval_binary_state_condition(
+    expr_low: &str,
+    state_var_low: &str,
+    assigned_val: i32,
+    is_countdown: bool,
+) -> Option<bool> {
     let expr = expr_low.trim();
+    if is_countdown {
+        for (op, then_is_trig) in [("<=", false), (">=", true), ("<", false), (">", true)] {
+            if let Some((lhs, rhs)) = expr.split_once(op) {
+                let (l, r) = (lhs.trim(), rhs.trim());
+                if l == state_var_low && r == "0" {
+                    return Some(then_is_trig);
+                }
+                if r == state_var_low && l == "0" {
+                    return Some(!then_is_trig);
+                }
+                return None;
+            }
+        }
+    }
     if expr == state_var_low {
         return Some(assigned_val != 0);
     }
@@ -1168,7 +1323,7 @@ fn eval_binary_state_condition(expr_low: &str, state_var_low: &str, assigned_val
     None
 }
 
-fn leading_whitespace(line: &str) -> &str {
+pub(super) fn leading_whitespace(line: &str) -> &str {
     let len = line.len() - line.trim_start().len();
     &line[..len]
 }
