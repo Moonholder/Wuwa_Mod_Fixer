@@ -1,7 +1,7 @@
 version:
-  min_required_version: 3.8.0
-  current_version: 3.8.0
-  latest_program_version: 3.8.0
+  min_required_version: 4.0.0
+  current_version: 4.0.0
+  latest_program_version: 4.0.0
   update_url: https://github.com/Moonholder/Wuwa_Mod_Fixer/releases/latest
   support_url_cn: https://support.jix.de5.net
   support_url_intl: https://ko-fi.com/moonholder
@@ -2561,9 +2561,9 @@ characters:
       491e2b90: {meta: {id: 2, type: D, slot: 1}, derive: {LOD: [fb46d9e7]}, dh: 339633f0e0b2c8c0:7s}
       63e009b9: {meta: {id: 3, type: M, slot: [0, 2, 5]}, derive: {LOD: [6435fa36]}, dh: 221521d421a83a0c:r8}
       164df2d5: {meta: {id: 3, type: N, slot: [0, 3, 8]}, derive: {LOD: [562f278b]}, dh: 8e959ad5456bdaae:7u}
-      bf997bb0: {meta: {id: 3, type: L, slot: 1}, replace: [70503aed], derive: {LOD: [bb2c48e2]}, dh: 2235378c2bac7532:3u}
-      7a96109f: {meta: {id: [3, 5], slot: [1, 6]}, dh: 75cbaa87575515cc:3u}
-      0c9de429: {meta: {id: 3, type: L, slot: [2, 7]}, replace: [bed9ebe2], derive: {LOD: [37cf7e92]}, dh: 2237378c2bbc7434:3u}
+      bf997bb0: {meta: {id: 3, type: L, slot: 1, state: normal}, replace: [70503aed], derive: {LOD: [bb2c48e2], Charged: [0c9de429]}, dh: 2235378c2bac7532:3u}
+      7a96109f: {meta: {id: [3, 5], slot: [1, 6], state: charged}, dh: 75cbaa87575515cc:3u}
+      0c9de429: {meta: {id: 3, type: L, slot: [2, 7], state: charged}, replace: [bed9ebe2], derive: {LOD: [37cf7e92]}, dh: 2237378c2bbc7434:3u}
       239cabd0: {meta: {id: 3, type: D, slot: [3, 4, 9]}, derive: {LOD: [c7ea5729]}, dh: 9ad19ad232aaaab4:7s}
       7ead6dd3: {meta: {id: 4, type: N, slot: 0}, derive: {LOD: [04e2bc99]}, dh: 1f35dd37165f6475:7u}
       04c4c716: {meta: {id: 4, type: L, slot: 1}, replace: [2bcbbc13], derive: {LOD: [2c06167c]}, dh: aa6870b078117269:3u}
