@@ -45,24 +45,13 @@ pub(super) struct StagedPsDispatchGroup {
     pub(super) emissions: Vec<StagedPsDispatchEmission>,
 }
 
+#[derive(Default)]
 pub(super) struct StagedPsDispatchPlan {
     pub(super) by_section: HashMap<usize, Vec<StagedPsDispatchGroup>>,
     pub(super) claimed_lines: HashMap<usize, HashSet<usize>>,
     pub(super) owned_filters: HashSet<(u32, String, String)>,
     pub(super) owned_slots: HashSet<(u32, u32)>,
     pub(super) converted_resources: HashSet<String>,
-}
-
-impl Default for StagedPsDispatchPlan {
-    fn default() -> Self {
-        Self {
-            by_section: HashMap::new(),
-            claimed_lines: HashMap::new(),
-            owned_filters: HashSet::new(),
-            owned_slots: HashSet::new(),
-            converted_resources: HashSet::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

@@ -22,7 +22,6 @@ tokio       = { version = "1", features = ["rt-multi-thread", "sync", "macros"] 
 semver      = "1"
 chrono      = "0.4"
 clap        = { version = "4.5", features = ["derive"] }
-backtrace   = "0.3"
 futures     = "0.3"
 arc-swap    = "1"
 thiserror   = "2"

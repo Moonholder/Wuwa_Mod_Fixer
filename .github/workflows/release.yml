@@ -10,7 +10,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Rust Check & Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Setup Node.js (for config compile verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile config
+        run: node scripts/compile_config.js
+
+      - name: Verify config.json synchronization
+        run: git diff --exit-code config.json
+
+      - name: Verify code formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy Linter
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Test Suite
+        run: cargo test --workspace
+
   build-windows:
+    needs: verify
     runs-on: windows-latest
     permissions:
       contents: write
@@ -107,6 +143,7 @@ jobs:
             ./wuwa-mod-cli_v${{ steps.get_version.outputs.version }}_x86_64-pc-windows-msvc.zip
 
   build-linux:
+    needs: verify
     runs-on: ubuntu-22.04
     permissions:
       contents: write

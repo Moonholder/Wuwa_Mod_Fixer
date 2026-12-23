@@ -343,11 +343,11 @@ impl MaterialmapFixer {
                     }
 
                     let mut found_source: Option<(usize, ControlFlowBlock)> = None;
-                    for src_idx in 0..workspace.docs.len() {
+                    for (src_idx, src_chars) in doc_chars.iter().enumerate().take(workspace.docs.len()) {
                         if src_idx == host_idx || workspace.docs[src_idx].read_error.is_some() {
                             continue;
                         }
-                        if !doc_chars[src_idx].iter().any(|c| c == &char_name) {
+                        if !src_chars.iter().any(|c| c == &char_name) {
                             continue;
                         }
                         let src_doc = &workspace.docs[src_idx];

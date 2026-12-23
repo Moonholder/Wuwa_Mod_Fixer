@@ -346,16 +346,13 @@ impl DeriveRedirectFixer {
                             return false;
                         }
                     }
-                    if is_dead_or_superseded_pure_this(
+                    !is_dead_or_superseded_pure_this(
                         sec,
                         &missing_resources,
                         &shared_hashes,
                         &dhash_covered_hashes,
                         active_only,
-                    ) {
-                        return false;
-                    }
-                    true
+                    )
                 })
                 .map(|sec| sec.name.clone())
                 .collect();

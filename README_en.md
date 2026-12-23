@@ -29,27 +29,35 @@ Go to the [Releases page](https://github.com/Moonholder/Wuwa_Mod_Fixer/releases/
 - **`wuwa-mod-cli`**: Lightweight headless standalone CLI version without GUI dependencies, suitable for terminal users or integration into automation scripts.
 
 ### ✨ Features
-- **Automated Fixes**: Automatically detects and replaces asset hash changes.
-- **Rollback Manager**: Backups are automatically created before fixing, with a built-in manager to restore original state at any time.
-- **Cross-platform**: Supports Windows and Linux.
-- **Dual Mode**: Supports intuitive graphical interface, interactive console wizard, and direct command-line execution.
+- **dHash Filter Auto-Conversion (Default On)**: Migrates legacy texture hashes, hardcoded `ps-t` slots, and RabbitFX texture swaps into cross-patch, quality-agnostic, and LOD-invariant dHash Filter bindings (latest XXMI recommended, min v1.3.3+).
+- **Cross-File ModPackage Pipeline**: Supports sibling namespace merging, split-skeleton interface dHash propagation, state-trigger & countdown migration, ShapeKey batch updates, and skeleton vertex group (VG) remapping.
+- **WWMI Mod Editor Workbench**: Provides Code / Visual / Diff views, 3DMigoto/XXMI diagnostics, batch Quick Fix, and keybind recording.
+- **Unified Rollback Manager**: Automatically creates `.BAK` backups before fixing, with a backup file tree for restoring single or batch mod packages.
+- **Dry-Run & Static Verification**: Supports non-destructive `--dry-run` preview and read-only `--verify` structural/lifecycle invariant checks.
+- **Cross-Platform & Dual Mode**: Supports Windows and Linux across GUI, interactive console wizard, and headless CLI.
 
 ### 🚀 Command Line Arguments
 The application supports the following startup arguments (shared between desktop and standalone CLI versions):
 
 | Argument | Description |
 | :--- | :--- |
-| `--path <DIR>` | **Specify Mod folder path**. Specifying this triggers direct fix or rollback. |
+| `--path <DIR>` | **Specify Mod folder path**. Triggers direct fix, verification, or rollback. |
 | `--cli` | Explicitly enter interactive console mode (for desktop binary). |
+| `--dhash` | Explicitly ensure XXMI dHash conversion is enabled (default: on). |
+| `--no-dhash` | Disable dHash conversion and fall back to legacy hash replacement mode. |
+| `--dry-run` | Preview fixes without modifying disk files or creating `.BAK` backups. |
+| `--verify` | Read-only verification of INI structural & dHash lifecycle invariants. |
 | `--rendering-33` | Enable "Rendering 3.3 pipeline fix". |
 | `--stable-texture` | Enable "Apply Stable Texture" (mutually exclusive with `--derived-hashes`). |
 | `--derived-hashes` | Enable "Add Derived Hashes" (mutually exclusive with `--stable-texture`). |
 | `--aemeath-mech` | Enable "Fix Aemeath's mech form model error". |
 | `--aero-fix <1\|2>` | Enable "Aero FemaleRover Eye Fix". `1` = TexCoord Override, `2` = Texture Mirror Flip. |
-| `--rollback` | **Rollback the most recent fix** (only undoes the last operation; mutually exclusive with fix options). |
+| `--rollback` | **Rollback the most recent fix** (mutually exclusive with fix options). |
+| `--package <DIR>` | Rollback only a single mod package subdirectory (requires `--rollback`). |
 | `--config <FILE>` | **Specify a config file path**. Loads that `config.json` first and skips remote fetch. |
 | `--online` | Fetch latest configuration online. |
-| `--format <text\|json>` | Output format. Default is `text`, set to `json` to output line-delimited NDJSON event stream for third-party tools. |
+| `--format <text\|json>` | Output format. Default is `text`, set to `json` for line-delimited NDJSON event streaming. |
+| `--slot-overlap <MODE>` | Ambiguous overlap slot policy: `ask` (default), `shift`, `keep`, or `skip`. |
 
 **Example:**
 ```bash
@@ -58,20 +66,24 @@ The application supports the following startup arguments (shared between desktop
 # Or desktop binary:
 ./Wuwa_Mod_Fixer --cli
 
-# One-click fix for target Mod
+# One-click fix for target Mod (dHash conversion enabled by default)
 ./wuwa-mod-cli --path "D:\Mods\MyMod"
 
-# One-click fix + Rendering 3.3 pipeline fix + apply stable texture
-./wuwa-mod-cli --path "D:\Mods\MyMod" --rendering-33 --stable-texture
+# Preview fixes without modifying files or creating backups
+./wuwa-mod-cli --path "D:\Mods\MyMod" --dry-run
 
-# One-click fix + derived hashes + fetch latest config online
-./wuwa-mod-cli --path "D:\Mods\MyMod" --derived-hashes --online
+# Read-only verification of INI structure & dHash invariants
+./wuwa-mod-cli --path "D:\Mods\MyMod" --verify
+
+# Disable dHash conversion and run in legacy mode
+./wuwa-mod-cli --path "D:\Mods\MyMod" --no-dhash --derived-hashes --online
 
 # One-click fix + use a custom config file
 ./wuwa-mod-cli --path "D:\Mods\MyMod" --config "D:\Configs\config.json"
 
-# Rollback the most recent fix
+# Rollback the most recent fix (or a single package)
 ./wuwa-mod-cli --path "D:\Mods\MyMod" --rollback
+./wuwa-mod-cli --path "D:\Mods\MyMod" --rollback --package "MyPackage"
 
 # Stream JSON progress events (for third-party tools)
 ./wuwa-mod-cli --path "D:\Mods\MyMod" --format json

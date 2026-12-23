@@ -418,11 +418,11 @@ impl FixerPipeline {
         record_prof("find_potential_characters", t_pc.elapsed().as_micros() as u64);
 
         // 2a. PreProcess Sub-stage 1: HashReplaceFixer across all matched docs.
-        for doc_idx in 0..doc_count {
-            if workspace.docs[doc_idx].read_error.is_some() || doc_chars[doc_idx].is_empty() {
+        for (doc_idx, chars_ref) in doc_chars.iter().enumerate().take(doc_count) {
+            if workspace.docs[doc_idx].read_error.is_some() || chars_ref.is_empty() {
                 continue;
             }
-            let chars = doc_chars[doc_idx].clone();
+            let chars = chars_ref.clone();
             for fixer in self.preprocess_fixers.iter().filter(|f| f.name() == "HashReplaceFixer") {
                 Self::run_package_fixer_for_chars(workspace, doc_idx, &chars, configs, fixer.as_ref())?;
             }
@@ -449,22 +449,22 @@ impl FixerPipeline {
         }
 
         // 2b. PreProcess Sub-stage 2: SlotFixFixer across all matched docs.
-        for doc_idx in 0..doc_count {
-            if workspace.docs[doc_idx].read_error.is_some() || doc_chars[doc_idx].is_empty() {
+        for (doc_idx, chars_ref) in doc_chars.iter().enumerate().take(doc_count) {
+            if workspace.docs[doc_idx].read_error.is_some() || chars_ref.is_empty() {
                 continue;
             }
-            let chars = doc_chars[doc_idx].clone();
+            let chars = chars_ref.clone();
             for fixer in self.preprocess_fixers.iter().filter(|f| f.name() == "SlotFixFixer") {
                 Self::run_package_fixer_for_chars(workspace, doc_idx, &chars, configs, fixer.as_ref())?;
             }
         }
 
         // 2c. PreProcess Sub-stage 3: DHashConvertFixer (and any custom preprocess fixers) + cross-file passes.
-        for doc_idx in 0..doc_count {
-            if workspace.docs[doc_idx].read_error.is_some() || doc_chars[doc_idx].is_empty() {
+        for (doc_idx, chars_ref) in doc_chars.iter().enumerate().take(doc_count) {
+            if workspace.docs[doc_idx].read_error.is_some() || chars_ref.is_empty() {
                 continue;
             }
-            let chars = doc_chars[doc_idx].clone();
+            let chars = chars_ref.clone();
             for fixer in self
                 .preprocess_fixers
                 .iter()
@@ -482,11 +482,11 @@ impl FixerPipeline {
         }
 
         // 3. FeatureAdapt: local per-doc pass followed by cross-file Materialmap resolution.
-        for doc_idx in 0..doc_count {
-            if workspace.docs[doc_idx].read_error.is_some() || doc_chars[doc_idx].is_empty() {
+        for (doc_idx, chars_ref) in doc_chars.iter().enumerate().take(doc_count) {
+            if workspace.docs[doc_idx].read_error.is_some() || chars_ref.is_empty() {
                 continue;
             }
-            let chars = doc_chars[doc_idx].clone();
+            let chars = chars_ref.clone();
             for fixer in &self.feature_fixers {
                 Self::run_package_fixer_for_chars(workspace, doc_idx, &chars, configs, fixer.as_ref())?;
             }
@@ -498,11 +498,11 @@ impl FixerPipeline {
         }
 
         // 4. MeshGated: strictly gated by character main mesh verification per doc.
-        for doc_idx in 0..doc_count {
-            if workspace.docs[doc_idx].read_error.is_some() || doc_chars[doc_idx].is_empty() {
+        for (doc_idx, chars_ref) in doc_chars.iter().enumerate().take(doc_count) {
+            if workspace.docs[doc_idx].read_error.is_some() || chars_ref.is_empty() {
                 continue;
             }
-            let chars = doc_chars[doc_idx].clone();
+            let chars = chars_ref.clone();
             for char_name in chars {
                 let Some(config) = configs.get(&char_name) else {
                     continue;
@@ -530,8 +530,8 @@ impl FixerPipeline {
         }
 
         // 5. PostProcess: DeriveRedirect -> ResourceOverride -> transitive dHash lifecycle convergence.
-        for doc_idx in 0..doc_count {
-            if workspace.docs[doc_idx].read_error.is_some() || doc_chars[doc_idx].is_empty() {
+        for (doc_idx, chars_ref) in doc_chars.iter().enumerate().take(doc_count) {
+            if workspace.docs[doc_idx].read_error.is_some() || chars_ref.is_empty() {
                 continue;
             }
             let active_chars = if !workspace.docs[doc_idx].matched_characters.is_empty() {

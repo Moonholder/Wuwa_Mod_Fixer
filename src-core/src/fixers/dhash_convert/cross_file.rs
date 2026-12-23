@@ -844,8 +844,7 @@ pub(crate) fn convert_cross_file_commandlists_in_package(
                     let mut target_entries: Vec<DHashEntry> =
                         select_form_b_entry_matches(&target.dh, fmt_hint, srgb_hint)
                             .into_iter()
-                            .enumerate()
-                            .map(|(_, entry)| {
+                            .map(|entry| {
                                 if candidates.len() > 1 {
                                     if let Some(entry_idx) = target.dh.iter().position(|e| std::ptr::eq(e, entry)) {
                                         let mut cloned = entry.clone();
@@ -2809,8 +2808,8 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
     //    or partially textured like `Denia Interface/mod.ini` missing Ult-form flashback textures
     //    that previously came from sibling global overrides), bind matching missing sibling filters
     //    into each active-draw component according to that document's own CharacterDHashIndex.
-    for target_idx in 0..workspace.docs.len() {
-        if workspace.docs[target_idx].read_error.is_some() || doc_chars[target_idx].is_empty() {
+    for (target_idx, target_chars) in doc_chars.iter().enumerate().take(workspace.docs.len()) {
+        if workspace.docs[target_idx].read_error.is_some() || target_chars.is_empty() {
             continue;
         }
         let _target_is_textureless = !workspace.docs[target_idx].ini.sections.iter().any(|s| {

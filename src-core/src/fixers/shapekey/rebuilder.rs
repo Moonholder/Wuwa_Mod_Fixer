@@ -743,7 +743,7 @@ impl<'a> ShapeKeyRebuilder<'a> {
         let mut missing_stubs = Vec::new();
         let mut incompatible = Vec::new();
         let b0_shift = aa_ch.saturating_sub(44);
-        let shift_b0 = |c: usize| if c >= 16 && c < 127 { c + b0_shift } else { c };
+        let shift_b0 = |c: usize| if (16..127).contains(&c) { c + b0_shift } else { c };
         const MOUTH_ANCHORS: &[usize] = &[44, 45, 48, 63, 75, 103, 104, 105, 106, 131, 132];
         const SECONDARY_MORPHS: &[usize] = &[
             22, 23, 87, 88, 103, 104, 105, 106, 110, 111, 113, 114, 115, 116, 126, 131, 132, 146,

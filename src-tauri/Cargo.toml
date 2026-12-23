@@ -21,7 +21,6 @@ serde.workspace      = true
 serde_json.workspace = true
 log.workspace        = true
 anyhow.workspace     = true
-backtrace.workspace  = true
 clap.workspace       = true
 sha2 = "0.10"
 reqwest.workspace = true

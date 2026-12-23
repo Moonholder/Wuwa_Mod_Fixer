@@ -1354,6 +1354,10 @@ if $mod_enabled
 endif
 ";
     let host_ini = "\
+[Constants]
+global $object_detected = 0
+global $mod_enabled = 1
+
 [CommandListTriggerResourceOverrides]
 CheckTextureOverride = ps-t0
 CheckTextureOverride = ps-t3
@@ -1451,6 +1455,8 @@ fn test_prefixed_merged_ini_components_lifecycle_and_derive_isolation() {
 [Constants]
 global $object_detected_A = 0
 global $object_detected_B = 0
+global $mod_enabled_A = 1
+global $mod_enabled_B = 1
 global $gate_A = 0
 global $gate_B = 0
 
@@ -1536,6 +1542,11 @@ hash = b2220002
 if $object_detected_B
     this = Resource_B_Tex1
 endif
+
+[ResourceA_IB]
+[ResourceA_Bypass]
+[ResourceB_IB]
+[ResourceB_Bypass]
 ";
     std::fs::write(dir.join("mod.ini"), merged_ini).unwrap();
 
@@ -1637,6 +1648,10 @@ async fn test_cantarella_wet_and_dry_overrides_preserve_distinct_filters() {
     std::fs::write(dir.join("Textures/Wet3.dds"), &hdr).unwrap();
 
     let mod_ini = "\
+[Constants]
+global $object_detected = 0
+global $mod_enabled = 1
+
 [CommandListTriggerResourceOverrides]
 CheckTextureOverride = ps-t0
 CheckTextureOverride = ps-t1
@@ -1754,6 +1769,13 @@ fn test_sibling_conditional_blocks_under_object_detected_stay_unwrapped() {
     std::fs::write(dir.join("Textures/B.dds"), &hdr).unwrap();
 
     let mod_ini = "\
+[Constants]
+global $object_detected = 0
+global $mod_enabled = 1
+global $Toufa = 0
+global $Toufa_color = 0
+global $Siwa_color = 0
+
 [CommandListTriggerResourceOverrides]
 CheckTextureOverride = ps-t2
 
@@ -1863,6 +1885,10 @@ async fn test_lynae_b14d9c17_converts_to_dhash_filter() {
     std::fs::write(dir.join("Textures/mask_white.png"), b"\x89PNG\r\n\x1a\n").unwrap();
 
     let mod_ini = "\
+[Constants]
+global $object_detected = 0
+global $mod_enabled = 1
+
 [CommandListTriggerResourceOverrides]
 CheckTextureOverride = ps-t0
 CheckTextureOverride = ps-t8

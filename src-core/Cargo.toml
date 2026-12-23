@@ -17,7 +17,6 @@ walkdir.workspace    = true
 tokio.workspace      = true
 semver.workspace     = true
 chrono.workspace     = true
-backtrace.workspace  = true
 futures.workspace    = true
 arc-swap.workspace   = true
 reqwest.workspace    = true

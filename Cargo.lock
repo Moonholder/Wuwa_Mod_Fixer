@@ -6114,7 +6114,6 @@ version = "4.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
- "backtrace",
  "brotli",
  "chrono",
  "crc32fast",
@@ -6142,7 +6141,6 @@ version = "4.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
- "backtrace",
  "chrono",
  "clap",
  "futures",

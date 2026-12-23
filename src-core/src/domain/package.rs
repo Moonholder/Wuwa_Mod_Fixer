@@ -205,9 +205,9 @@ fn scan_file_split_skeleton_signals(
         let vl = v.trim().to_ascii_lowercase();
         if in_component && kl == "hash" && vl.len() == 8 && vl.bytes().all(|b| b.is_ascii_hexdigit()) {
             comp_hashes.insert(vl);
-        } else if in_own_resource && kl == "filename" && (vl.ends_with(".dds") || vl.ends_with(".png")) {
-            *has_tex = true;
-        } else if kl.starts_with("ps-t") && !kl.starts_with("ps-t[filtersibling_") {
+        } else if (in_own_resource && kl == "filename" && (vl.ends_with(".dds") || vl.ends_with(".png")))
+            || (kl.starts_with("ps-t") && !kl.starts_with("ps-t[filtersibling_"))
+        {
             *has_tex = true;
         } else if (kl == "checktextureoverride" && vl.starts_with("ps-t"))
             || (kl == "run" && vl.contains("triggerresourceoverrides"))

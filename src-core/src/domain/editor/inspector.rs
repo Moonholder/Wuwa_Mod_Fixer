@@ -1168,7 +1168,7 @@ fn parse_global_var_declaration(line: &str) -> Option<String> {
 fn parse_constants_fallback_var(line: &str) -> Option<String> {
     let code = strip_inline_comment(line).trim();
     let (lhs, _) = code.split_once('=')?;
-    let tokens: Vec<&str> = lhs.trim().split_whitespace().collect();
+    let tokens: Vec<&str> = lhs.split_whitespace().collect();
     if tokens.is_empty() || tokens.len() > 2 {
         return None;
     }

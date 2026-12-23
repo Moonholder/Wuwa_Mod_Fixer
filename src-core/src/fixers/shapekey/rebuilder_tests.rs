@@ -545,8 +545,8 @@ fn modern_channel_shift_inserts_channel_16_and_shifts_batch0_idempotently() {
     let payload = |ch: usize| -> [u16; 6] {
         let base = slots[ch] as usize * 12;
         let mut arr = [0u16; 6];
-        for i in 0..6 {
-            arr[i] = u16::from_le_bytes([
+        for (i, item) in arr.iter_mut().enumerate() {
+            *item = u16::from_le_bytes([
                 shifted.vertex_offset_buf[base + i * 2],
                 shifted.vertex_offset_buf[base + i * 2 + 1],
             ]);

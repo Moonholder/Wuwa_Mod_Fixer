@@ -53,7 +53,6 @@ mod tests {
                 replace: vec!["bf508060".to_string()],
                 derive: HashMap::from([("LOD".to_string(), vec!["ddf2a3ce".to_string()])]),
                 dh: vec![DHashEntry::parse("ac4ead2bcabbefa2:7s").unwrap()],
-                ..Default::default()
             },
         );
         textures.insert(

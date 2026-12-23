@@ -1399,6 +1399,48 @@ impl IniCstDocument {
     }
 }
 
+fn parse_drawindexed_pair(line: &str) -> Option<(usize, usize)> {
+    let (k, v, _) = parse_line_ref(line);
+    if k.is_some_and(|key| key.eq_ignore_ascii_case("drawindexed")) {
+        let mut parts = v?.split(',');
+        let count = parts.next()?.trim().parse::<usize>().ok()?;
+        let offset = parts.next()?.trim().parse::<usize>().ok()?;
+        return Some((count, offset));
+    }
+    None
+}
+
+fn strip_if_prefix(lower: &str) -> Option<&str> {
+    let rest = lower.strip_prefix("if")?;
+    if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+fn strip_elif_prefix(lower: &str) -> Option<&str> {
+    if let Some(rest) = lower.strip_prefix("else if") {
+        if rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim());
+        }
+    } else if let Some(rest) = lower.strip_prefix("elif") {
+        if rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn eval_swapvar_branch(cond: &str, target: &str) -> Option<bool> {
+    let (lhs, rhs) = cond.split_once("==")?;
+    if lhs.trim() == "$swapvar" {
+        Some(rhs.trim() == target)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::IniCstDocument;
@@ -1648,47 +1690,5 @@ filename = Textures/cloth.dds
         assert_eq!(doc.sections[0].name, "CustomShaderTransparencyCloth1");
         assert_eq!(doc.sections[1].name, "ResourceTexture2");
         assert_eq!(doc.to_string(), ini);
-    }
-}
-
-fn parse_drawindexed_pair(line: &str) -> Option<(usize, usize)> {
-    let (k, v, _) = parse_line_ref(line);
-    if k.is_some_and(|key| key.eq_ignore_ascii_case("drawindexed")) {
-        let mut parts = v?.split(',');
-        let count = parts.next()?.trim().parse::<usize>().ok()?;
-        let offset = parts.next()?.trim().parse::<usize>().ok()?;
-        return Some((count, offset));
-    }
-    None
-}
-
-fn strip_if_prefix(lower: &str) -> Option<&str> {
-    let rest = lower.strip_prefix("if")?;
-    if rest.starts_with(char::is_whitespace) {
-        Some(rest.trim())
-    } else {
-        None
-    }
-}
-
-fn strip_elif_prefix(lower: &str) -> Option<&str> {
-    if let Some(rest) = lower.strip_prefix("else if") {
-        if rest.starts_with(char::is_whitespace) {
-            return Some(rest.trim());
-        }
-    } else if let Some(rest) = lower.strip_prefix("elif") {
-        if rest.starts_with(char::is_whitespace) {
-            return Some(rest.trim());
-        }
-    }
-    None
-}
-
-fn eval_swapvar_branch(cond: &str, target: &str) -> Option<bool> {
-    let (lhs, rhs) = cond.split_once("==")?;
-    if lhs.trim() == "$swapvar" {
-        Some(rhs.trim() == target)
-    } else {
-        None
     }
 }

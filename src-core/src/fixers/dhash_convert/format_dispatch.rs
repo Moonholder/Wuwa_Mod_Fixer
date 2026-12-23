@@ -103,6 +103,7 @@ pub(super) struct StagedFormatDispatchChain {
     pub(super) bindings: Vec<StagedFormatDispatchBinding>,
 }
 
+#[derive(Default)]
 pub(super) struct StagedFormatDispatchPlan {
     pub(super) by_section: HashMap<usize, Vec<StagedFormatDispatchChain>>,
     pub(super) extra_drop_lines: HashMap<usize, HashSet<usize>>,
@@ -110,19 +111,6 @@ pub(super) struct StagedFormatDispatchPlan {
     pub(super) owned_filters: HashSet<(u32, String, String)>,
     pub(super) owned_slots: HashSet<(u32, u32)>,
     pub(super) sections_to_remove: HashSet<usize>,
-}
-
-impl Default for StagedFormatDispatchPlan {
-    fn default() -> Self {
-        Self {
-            by_section: HashMap::new(),
-            extra_drop_lines: HashMap::new(),
-            claimed_lines: HashMap::new(),
-            owned_filters: HashSet::new(),
-            owned_slots: HashSet::new(),
-            sections_to_remove: HashSet::new(),
-        }
-    }
 }
 
 struct ParsedSlotAssign {

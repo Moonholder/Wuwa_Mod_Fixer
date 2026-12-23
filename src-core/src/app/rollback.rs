@@ -106,7 +106,7 @@ pub fn scan_backups_by_package(dir: &Path) -> Result<Vec<PackageBackupSummary>> 
         })
         .collect();
     // Sort deepest path first so nested package roots win over ancestor roots.
-    package_roots.sort_by(|a, b| b.1.as_os_str().len().cmp(&a.1.as_os_str().len()));
+    package_roots.sort_by_key(|a| std::cmp::Reverse(a.1.as_os_str().len()));
 
     let mut by_package: HashMap<PathBuf, (PathBuf, BTreeMap<String, Vec<BackupFile>>)> = HashMap::new();
 
