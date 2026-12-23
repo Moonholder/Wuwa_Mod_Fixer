@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::infra::path::canonical_match_key;
+use crate::{config::CharacterConfig, infra::path::canonical_match_key};
 
 /// Logical mod package rooted at the shallowest directory owning at least one target `.ini`.
 /// All `.ini` files inside one `ModPackage` are executed sequentially inside a package worker
@@ -217,14 +217,85 @@ fn scan_file_split_skeleton_signals(
     }
 }
 
+fn is_disabled_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().starts_with("disabled"))
+}
+
+struct ConfigSplitMeta {
+    main_hashes: HashSet<String>,
+    dhashes: HashSet<String>,
+}
+
+fn build_config_split_meta(configs: &HashMap<String, CharacterConfig>) -> Vec<ConfigSplitMeta> {
+    configs
+        .values()
+        .map(|cfg| {
+            let mut main_hashes = HashSet::new();
+            for rep in &cfg.main_hashes {
+                for old in &rep.old {
+                    let h = old.trim().to_ascii_lowercase();
+                    if !h.is_empty() {
+                        main_hashes.insert(h);
+                    }
+                }
+                let h = rep.new.trim().to_ascii_lowercase();
+                if !h.is_empty() {
+                    main_hashes.insert(h);
+                }
+            }
+            let mut dhashes = HashSet::new();
+            for node in cfg.textures.values() {
+                for entry in &node.dh {
+                    let d = entry.dhash.trim().to_ascii_lowercase();
+                    if !d.is_empty() {
+                        dhashes.insert(d);
+                    }
+                }
+            }
+            ConfigSplitMeta { main_hashes, dhashes }
+        })
+        .filter(|m| !m.main_hashes.is_empty() && !m.dhashes.is_empty())
+        .collect()
+}
+
+fn configs_share_dhash(meta: &[ConfigSplitMeta], hashes_a: &HashSet<String>, hashes_b: &HashSet<String>) -> bool {
+    let mut dhashes_a: HashSet<&str> = HashSet::new();
+    for m in meta {
+        if !m.main_hashes.is_disjoint(hashes_a) {
+            for d in &m.dhashes {
+                dhashes_a.insert(d.as_str());
+            }
+        }
+    }
+    if dhashes_a.is_empty() {
+        return false;
+    }
+    meta.iter()
+        .filter(|m| !m.main_hashes.is_disjoint(hashes_b))
+        .any(|m| m.dhashes.iter().any(|d| dhashes_a.contains(d.as_str())))
+}
+
 /// Merges sibling packages that share the same immediate parent directory when one package
 /// explicitly references a namespace uniquely declared by a sibling package, or when a
 /// textureless split-skeleton sibling shares a parent with textured siblings targeting
 /// disjoint component hashes.
 pub fn merge_sibling_namespace_packages(packages: Vec<ModPackage>) -> Vec<ModPackage> {
+    merge_sibling_namespace_packages_with_configs(packages, None)
+}
+
+/// Same as [`merge_sibling_namespace_packages`], optionally using character `configs` to ensure
+/// heuristic split-skeleton merges only join siblings whose matched character configs share at
+/// least one texture dHash.
+pub fn merge_sibling_namespace_packages_with_configs(
+    packages: Vec<ModPackage>,
+    configs: Option<&HashMap<String, CharacterConfig>>,
+) -> Vec<ModPackage> {
     if packages.len() < 2 {
         return packages;
     }
+    let config_meta = configs.map(build_config_split_meta);
 
     let mut groups: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     for (idx, pkg) in packages.iter().enumerate() {
@@ -269,10 +340,28 @@ pub fn merge_sibling_namespace_packages(packages: Vec<ModPackage>) -> Vec<ModPac
             pkg_has_tex.push(has_tex);
             pkg_has_tex_trigger.push(has_tex_trigger);
         }
+        // If two or more enabled siblings in the same parent directory target the same component
+        // hash, this parent is a mod collection/category folder (e.g. `character/rover/`)
+        // containing competing mods for the same character, NOT a single split-skeleton mod root.
+        let mut comp_hash_freq: HashMap<&str, usize> = HashMap::new();
+        for (local_i, hashes) in pkg_comp_hashes.iter().enumerate() {
+            if is_disabled_dir(&packages[indices[local_i]].root_dir) {
+                continue;
+            }
+            for h in hashes {
+                *comp_hash_freq.entry(h.as_str()).or_insert(0) += 1;
+            }
+        }
+        let parent_is_collection = comp_hash_freq.values().any(|&cnt| cnt > 1);
+
         for (local_i, &pkg_idx) in indices.iter().enumerate() {
             for ns in &pkg_refs[local_i] {
                 if let Some(owners) = ns_owners.get(ns) {
-                    if owners.len() == 1 && owners[0] != pkg_idx {
+                    if owners.len() == 1
+                        && owners[0] != pkg_idx
+                        && is_disabled_dir(&packages[owners[0]].root_dir)
+                            == is_disabled_dir(&packages[pkg_idx].root_dir)
+                    {
                         let a = find(&mut parent_uf, owners[0]);
                         let b = find(&mut parent_uf, pkg_idx);
                         if a != b {
@@ -284,14 +373,25 @@ pub fn merge_sibling_namespace_packages(packages: Vec<ModPackage>) -> Vec<ModPac
             // Merge textureless split-skeleton siblings (e.g. `ALL/mod.ini` interface mesh with
             // zero own textures) with textured siblings under the same parent directory that target
             // disjoint component main hashes (e.g. `UP/mod.ini`, `down/mod.ini`).
-            if !pkg_has_tex[local_i] && pkg_has_tex_trigger[local_i] && !pkg_comp_hashes[local_i].is_empty() {
+            if !parent_is_collection
+                && !is_disabled_dir(&packages[pkg_idx].root_dir)
+                && !pkg_has_tex[local_i]
+                && pkg_has_tex_trigger[local_i]
+                && !pkg_comp_hashes[local_i].is_empty()
+            {
                 for (local_j, &other_idx) in indices.iter().enumerate() {
                     if local_j == local_i
+                        || is_disabled_dir(&packages[other_idx].root_dir)
                         || !pkg_has_tex[local_j]
                         || pkg_comp_hashes[local_j].is_empty()
                         || !pkg_comp_hashes[local_i].is_disjoint(&pkg_comp_hashes[local_j])
                     {
                         continue;
+                    }
+                    if let Some(meta) = config_meta.as_deref() {
+                        if !configs_share_dhash(meta, &pkg_comp_hashes[local_i], &pkg_comp_hashes[local_j]) {
+                            continue;
+                        }
                     }
                     let a = find(&mut parent_uf, other_idx);
                     let b = find(&mut parent_uf, pkg_idx);
@@ -372,5 +472,163 @@ mod tests {
         let single_pkgs = group_into_packages(single_root, &single_files);
         assert_eq!(single_pkgs.len(), 1);
         assert_eq!(single_pkgs[0].root_dir, PathBuf::from("mods/hiyuki/ModA"));
+    }
+
+    #[test]
+    fn split_skeleton_merge_ignores_category_collections_disabled_and_unrelated_characters() {
+        use crate::config::{DHashEntry, Replacement, TextureNode};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("wmf_pkg_split_guard_{nanos}"));
+
+        // Case 1: Category folder `rover/` with a DISABLED textureless mod and competing sibling mods.
+        let rover_dir = base.join("rover");
+        let disabled_mesh = rover_dir.join("DISABLED_RoverFemThiccMod2");
+        let male_a = rover_dir.join("DISABLED_MaleA");
+        let male_b = rover_dir.join("MaleB");
+        std::fs::create_dir_all(&disabled_mesh).unwrap();
+        std::fs::create_dir_all(&male_a).unwrap();
+        std::fs::create_dir_all(&male_b).unwrap();
+
+        let mesh_only_ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+[TextureOverrideComponent0]
+hash = 06fb2903
+run = CommandListTriggerResourceOverrides
+";
+        let male_tex_ini = "\
+[TextureOverrideComponent0]
+hash = 11112222
+[ResourceTex]
+filename = Textures/Body.dds
+";
+        let f1 = disabled_mesh.join("mod.ini");
+        let f2 = male_a.join("mod.ini");
+        let f3 = male_b.join("mod.ini");
+        std::fs::write(&f1, mesh_only_ini).unwrap();
+        std::fs::write(&f2, male_tex_ini).unwrap();
+        std::fs::write(&f3, male_tex_ini).unwrap();
+
+        let rover_pkgs = merge_sibling_namespace_packages(group_into_packages(&rover_dir, &[f1, f2, f3]));
+        assert_eq!(
+            rover_pkgs.len(),
+            3,
+            "category folder must not collapse into one package"
+        );
+
+        // Case 2: Small folder with 2 enabled unrelated character mods (1 textureless + 1 textured).
+        let mixed_dir = base.join("mixed");
+        let fem_mesh = mixed_dir.join("RoverMeshOnly");
+        let cam_mod = mixed_dir.join("CamellyaDress");
+        std::fs::create_dir_all(&fem_mesh).unwrap();
+        std::fs::create_dir_all(&cam_mod).unwrap();
+        let m1 = fem_mesh.join("mod.ini");
+        let m2 = cam_mod.join("mod.ini");
+        std::fs::write(&m1, mesh_only_ini).unwrap();
+        std::fs::write(&m2, male_tex_ini).unwrap();
+
+        let configs = HashMap::from([
+            (
+                "RoverFemale".to_string(),
+                CharacterConfig {
+                    main_hashes: vec![Replacement {
+                        old: vec!["06fb2903".to_string()],
+                        new: "06fb2903".to_string(),
+                    }],
+                    textures: HashMap::from([(
+                        "aaaa1111".to_string(),
+                        TextureNode {
+                            dh: vec![DHashEntry::parse("1111111111111111:7s").unwrap()],
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Camellya".to_string(),
+                CharacterConfig {
+                    main_hashes: vec![Replacement {
+                        old: vec!["11112222".to_string()],
+                        new: "11112222".to_string(),
+                    }],
+                    textures: HashMap::from([(
+                        "bbbb2222".to_string(),
+                        TextureNode {
+                            dh: vec![DHashEntry::parse("2222222222222222:7s").unwrap()],
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let mixed_pkgs =
+            merge_sibling_namespace_packages_with_configs(group_into_packages(&mixed_dir, &[m1, m2]), Some(&configs));
+        assert_eq!(
+            mixed_pkgs.len(),
+            2,
+            "unrelated characters sharing no dHash must not merge"
+        );
+
+        // Case 3: Genuine split-skeleton mod (ALL + UP) whose matched configs share a dHash.
+        let zani_dir = base.join("ZaniMod");
+        let all_dir = zani_dir.join("ALL");
+        let up_dir = zani_dir.join("UP");
+        std::fs::create_dir_all(&all_dir).unwrap();
+        std::fs::create_dir_all(&up_dir).unwrap();
+        let z1 = all_dir.join("mod.ini");
+        let z2 = up_dir.join("mod.ini");
+        std::fs::write(&z1, mesh_only_ini).unwrap();
+        std::fs::write(&z2, male_tex_ini).unwrap();
+
+        let shared_configs = HashMap::from([
+            (
+                "Zani_Interface".to_string(),
+                CharacterConfig {
+                    main_hashes: vec![Replacement {
+                        old: vec!["06fb2903".to_string()],
+                        new: "06fb2903".to_string(),
+                    }],
+                    textures: HashMap::from([(
+                        "cccc3333".to_string(),
+                        TextureNode {
+                            dh: vec![DHashEntry::parse("abcdef0123456789:7s").unwrap()],
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Zani_Upper".to_string(),
+                CharacterConfig {
+                    main_hashes: vec![Replacement {
+                        old: vec!["11112222".to_string()],
+                        new: "11112222".to_string(),
+                    }],
+                    textures: HashMap::from([(
+                        "dddd4444".to_string(),
+                        TextureNode {
+                            dh: vec![DHashEntry::parse("abcdef0123456789:7s").unwrap()],
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let zani_pkgs = merge_sibling_namespace_packages_with_configs(
+            group_into_packages(&zani_dir, &[z1, z2]),
+            Some(&shared_configs),
+        );
+        assert_eq!(zani_pkgs.len(), 1, "genuine split-skeleton mod must merge");
+        assert_eq!(zani_pkgs[0].root_dir, zani_dir);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

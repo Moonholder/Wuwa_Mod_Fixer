@@ -22,7 +22,7 @@ use crate::{
     domain::{
         asset_store::StagedAssetKind,
         options::FixerOptions,
-        package::{group_into_packages, merge_sibling_namespace_packages},
+        package::{group_into_packages, merge_sibling_namespace_packages_with_configs},
         package_workspace::PackageWorkspace,
         pipeline::FixerPipeline,
         symbol_graph::SymbolGraph,
@@ -192,7 +192,8 @@ impl ModFixer {
         let started = std::sync::atomic::AtomicUsize::new(0);
         let emit_lock = std::sync::Mutex::new(0usize);
 
-        let packages = merge_sibling_namespace_packages(group_into_packages(dir, &target_files));
+        let packages =
+            merge_sibling_namespace_packages_with_configs(group_into_packages(dir, &target_files), Some(&self.configs));
 
         // Execute packages in parallel; within each package, all INIs share one PackageWorkspace
         // (single parse, live SymbolGraph, shared AssetStore, and atomic package commit).

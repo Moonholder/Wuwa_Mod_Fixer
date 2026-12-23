@@ -2674,6 +2674,7 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
     //    tracking whether each binding's enclosing `if/elif/else` chain is active under the
     //    sibling document's `[Constants]` initial values (e.g. color/outfit toggles like `$tex`).
     let mut catalog: HashMap<(String, String), Vec<SiblingDHashSource>> = HashMap::new();
+    let mut doc_comp_hashes: Vec<HashSet<String>> = vec![HashSet::new(); workspace.docs.len()];
     for (src_doc_idx, doc) in workspace.docs.iter().enumerate() {
         if doc.read_error.is_some() {
             continue;
@@ -2683,6 +2684,12 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
         for sec in &doc.ini.sections {
             if sec.component_id().is_none() {
                 continue;
+            }
+            if let Some(h) = sec.get_value_ref("hash") {
+                let hl = h.trim().to_ascii_lowercase();
+                if !hl.is_empty() {
+                    doc_comp_hashes[src_doc_idx].insert(hl);
+                }
             }
             // Stack entries: (branch_active, any_branch_taken_so_far, parent_active).
             // Boilerplate runtime guards (`$mod_enabled`, `ResourceMergedSkeleton !== null`) are
@@ -2957,8 +2964,15 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                 let Some(sources) = catalog.get(&(fmt_u.clone(), dh_l.clone())) else {
                     continue;
                 };
-                let external: Vec<&SiblingDHashSource> =
-                    sources.iter().filter(|s| s.src_doc_idx != target_idx).collect();
+                let external: Vec<&SiblingDHashSource> = sources
+                    .iter()
+                    .filter(|s| {
+                        s.src_doc_idx != target_idx
+                            && comp_hash_low
+                                .as_ref()
+                                .is_none_or(|h| !doc_comp_hashes[s.src_doc_idx].contains(h))
+                    })
+                    .collect();
                 if external.is_empty() {
                     continue;
                 }
