@@ -32,9 +32,9 @@
   },
   "options": {
     "dhash_convert": "dHash 시스템 자동 변환",
-    "dhash_convert_badge": "XXMI-DLL v1.4.6",
+    "dhash_convert_badge": "최신 XXMI",
     "dhash_convert_desc": "구버전 8자리 텍스처 해시, 고정 ps-t 슬롯 및 기존 RabbitFX 텍스처 교체를 시각적 dHash 기반 Filter 바인딩으로 일괄 마이그레이션하여 패치, 화질 및 LOD 변화에 대응합니다.",
-    "dhash_convert_warn": "XXMI-DLL v1.4.6(최소 v1.3.3+) 및 최신 WWMI 패키지를 권장합니다. 구버전 로더 사용 시에만 비활성화하세요.",
+    "dhash_convert_warn": "최신 XXMI(최소 v1.3.3+) 및 WWMI 패키지와 함께 사용하는 것을 권장합니다. 구버전 로더 사용 시에만 비활성화하세요.",
     "derived_hashes": "파생 해시 추가",
     "derived_hashes_desc": "dHash 비활성화 시 구버전 호환용: 일부 유지보수 대상 캐릭터의 파생 상태 해시를 보완합니다.",
     "stable_texture": "안정 텍스처 적용",

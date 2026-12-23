@@ -67,8 +67,8 @@ pub fn run_direct_fix(args: &CliArgs) {
         println!(
             "  {}: {}",
             tr(
-                "dHash 体系转换 (需 XXMI-DLL v1.4.6 / v1.3.3+)",
-                "dHash Conversion (XXMI-DLL v1.4.6 / v1.3.3+)"
+                "dHash 体系转换 (推荐最新版 XXMI，最低 v1.3.3+)",
+                "dHash Conversion (Latest XXMI, min v1.3.3+)"
             ),
             if args.to_fixer_options().enable_dhash_convert {
                 "✓"

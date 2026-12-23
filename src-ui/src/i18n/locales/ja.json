@@ -32,9 +32,9 @@
   },
   "options": {
     "dhash_convert": "dHash システム変換",
-    "dhash_convert_badge": "XXMI-DLL v1.4.6",
+    "dhash_convert_badge": "最新 XXMI",
     "dhash_convert_desc": "従来の8文字テクスチャHash、固定 ps-t スロット、旧来の RabbitFX テクスチャ置換を視覚 dHash ベースの Filter バインディングへ一括移行し、バージョン・画質・LOD に左右されない動作を実現します。",
-    "dhash_convert_warn": "XXMI-DLL v1.4.6（最低 v1.3.3+）および最新の WWMI Package を推奨します。旧ローダー使用時のみ無効にしてください。",
+    "dhash_convert_warn": "最新の XXMI（最低 v1.3.3+）および WWMI Package との併用を推奨します。旧ローダー使用時のみ無効にしてください。",
     "derived_hashes": "派生ハッシュを追加",
     "derived_hashes_desc": "dHash 無効時の従来モード用フォールバック：一部メンテナンス対象キャラの派生状態ハッシュを補完します。",
     "stable_texture": "安定テクスチャを適用",

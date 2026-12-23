@@ -32,11 +32,11 @@ pub struct CliArgs {
     #[arg(long, value_name = "FILE")]
     pub config: Option<String>,
 
-    /// Disable automatic conversion to XXMI v1.3.3+ dHash Filter bindings
+    /// Disable automatic conversion to XXMI dHash Filter bindings
     #[arg(long)]
     pub no_dhash: bool,
 
-    /// Explicitly ensure XXMI v1.3.3+ dHash conversion is enabled (default: on)
+    /// Explicitly ensure XXMI dHash conversion is enabled (default: on)
     #[arg(long)]
     pub dhash: bool,
 

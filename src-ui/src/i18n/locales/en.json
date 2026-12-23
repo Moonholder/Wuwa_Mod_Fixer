@@ -32,9 +32,9 @@
   },
   "options": {
     "dhash_convert": "dHash System Conversion",
-    "dhash_convert_badge": "XXMI-DLL v1.4.6",
+    "dhash_convert_badge": "Latest XXMI",
     "dhash_convert_desc": "Migrates legacy 8-char texture hashes, hardcoded ps-t slots, and RabbitFX texture swaps into visual dHash Filter bindings resilient across patches, quality tiers, and LODs.",
-    "dhash_convert_warn": "Recommended with XXMI-DLL v1.4.6 (min v1.3.3+) and latest WWMI Package; turn off only if using an older loader.",
+    "dhash_convert_warn": "Recommended with the latest XXMI (min v1.3.3+) and WWMI Package; turn off only if using an older loader.",
     "derived_hashes": "Add Derived Hashes",
     "derived_hashes_desc": "Legacy fallback when dHash conversion is off: adds derived state hashes for selected maintained characters.",
     "stable_texture": "Apply Stable Texture",

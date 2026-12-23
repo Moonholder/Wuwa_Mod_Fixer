@@ -35,10 +35,12 @@ lang:
       修复更新: 请将 XXMI 更新至最新版本（推荐 XXMI-DLL v1.4.6+ 与最新 WWMI Package）
       * 默认开启 dHash 新版体系转换：自动迁移旧版 Hash、硬编码 ps-t 槽位及旧版 RabbitFX 纹理替换，跨版本/画质/LOD 自动适配
       * 修复主角/皮肤及其表情
+      * 修复琳奈皮肤（LynaeSkin1）版本更新后的模型失效与骨骼错位
     en: |+
       Fix Update: Please update XXMI to the latest version (XXMI-DLL v1.4.6+ & latest WWMI Package recommended).
       * dHash conversion enabled by default: migrates legacy hashes, hardcoded ps-t slots, and RabbitFX texture swaps into cross-patch, quality-agnostic, and LOD-invariant Filters
       * Fixed Rover / skins and their facial expressions
+      * Fixed Lynae's skin (LynaeSkin1) mod breakage and skeleton vertex group shifts
 
   intro_note:
     zh: |+

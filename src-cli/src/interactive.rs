@@ -133,8 +133,8 @@ fn run_fix_or_preview_flow(settings: &mut UserSettings, dry_run: bool) {
     print_fix_options_help();
 
     let opt_dhash = tr(
-        "dHash 新版体系转换 (默认开启 / 推荐 XXMI-DLL v1.4.6)",
-        "dHash System Conversion (Default On / recommends XXMI-DLL v1.4.6)",
+        "dHash 新版体系转换 (默认开启 / 推荐最新版 XXMI，最低 v1.3.3+)",
+        "dHash System Conversion (Default On / recommends latest XXMI, min v1.3.3+)",
     )
     .to_string();
     let opt_tex = tr(
@@ -255,8 +255,8 @@ fn print_fix_options_help() {
     println!(
         "  \x1b[1m{}\x1b[0m",
         tr(
-            "dHash 新版体系转换 (默认开启 / 推荐 XXMI-DLL v1.4.6，最低 v1.3.3+)",
-            "dHash System Conversion (Default On / recommends XXMI-DLL v1.4.6, min v1.3.3+)"
+            "dHash 新版体系转换 (默认开启 / 推荐最新版 XXMI，最低 v1.3.3+)",
+            "dHash System Conversion (Default On / recommends latest XXMI, min v1.3.3+)"
         )
     );
     println!(

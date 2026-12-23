@@ -1138,37 +1138,50 @@ fn extract_dollar_vars(text: &str) -> Vec<String> {
 
 fn parse_global_var_declaration(line: &str) -> Option<String> {
     let code = strip_inline_comment(line).trim();
-    let mut rest = code;
-    let mut saw_global = false;
-    let mut saw_persist = false;
-    // 3DMigoto allows `global` and `persist` modifiers in either order (`global persist $x` or `persist global $x`).
-    loop {
-        if !saw_global {
-            if let Some(after) = strip_ascii_prefix_ignore_case(rest, "global") {
-                if after.starts_with(char::is_whitespace) {
-                    saw_global = true;
-                    rest = after.trim_start();
-                    continue;
-                }
-            }
-        }
-        if !saw_persist {
-            if let Some(after) = strip_ascii_prefix_ignore_case(rest, "persist") {
-                if after.starts_with(char::is_whitespace) {
-                    saw_persist = true;
-                    rest = after.trim_start();
-                    continue;
-                }
-            }
-        }
-        break;
-    }
-    if !saw_global {
+    let lhs = code.split_once('=').map_or(code, |(left, _)| left).trim();
+    let tokens: Vec<&str> = lhs.split_whitespace().collect();
+    if tokens.len() < 2 {
         return None;
     }
-    let after_dollar = rest.strip_prefix('$')?;
-    let (name, _) = extract_var_name_after_dollar(after_dollar)?;
-    if name.contains('\\') {
+    let last = *tokens.last()?;
+    let after_dollar = last.strip_prefix('$')?;
+    // Leading modifiers must contain `global` (tolerates modifier order or typos like `global persis $up = 0`).
+    let modifiers = &tokens[..tokens.len() - 1];
+    if !modifiers.iter().any(|t| t.eq_ignore_ascii_case("global")) {
+        return None;
+    }
+    if modifiers
+        .iter()
+        .any(|t| t.starts_with('$') || t.eq_ignore_ascii_case("if") || t.eq_ignore_ascii_case("elif"))
+    {
+        return None;
+    }
+    let (name, len) = extract_var_name_after_dollar(after_dollar)?;
+    if len != after_dollar.len() || name.contains('\\') {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+/// Extracts a `$var` assigned in `[Constants]` without a `global` keyword (e.g. `persist $x = 0` or `$x = 0`)
+/// so that missing-`global` lines warn once in `[Constants]` instead of cascading into `undeclared_variable` errors.
+fn parse_constants_fallback_var(line: &str) -> Option<String> {
+    let code = strip_inline_comment(line).trim();
+    let (lhs, _) = code.split_once('=')?;
+    let tokens: Vec<&str> = lhs.trim().split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 2 {
+        return None;
+    }
+    let last = *tokens.last()?;
+    let after_dollar = last.strip_prefix('$')?;
+    if tokens.len() == 2 && tokens[0].eq_ignore_ascii_case("local") {
+        return None;
+    }
+    if tokens.len() == 2 && (tokens[0].eq_ignore_ascii_case("if") || tokens[0].eq_ignore_ascii_case("elif")) {
+        return None;
+    }
+    let (name, len) = extract_var_name_after_dollar(after_dollar)?;
+    if len != after_dollar.len() || name.contains('\\') {
         return None;
     }
     Some(name.to_ascii_lowercase())
@@ -1199,6 +1212,7 @@ pub enum NamespaceScope {
 #[derive(Debug, Default)]
 pub struct NamespaceBucket {
     pub global_vars: HashSet<String>,
+    pub constants_fallback_vars: HashSet<String>,
     pub global_var_defs: HashMap<String, Vec<(PathBuf, usize)>>,
     pub sections: HashMap<String, Vec<(PathBuf, usize, String)>>,
 }
@@ -1429,6 +1443,8 @@ pub fn build_package_semantic_index(
                                 .entry(var_name)
                                 .or_default()
                                 .push((path.clone(), line_no));
+                        } else if let Some(var_name) = parse_constants_fallback_var(raw_line) {
+                            bucket.constants_fallback_vars.insert(var_name);
                         }
                     }
                 }
@@ -1896,7 +1912,9 @@ pub fn collect_syntax_and_semantic_diagnostics(
                     if key_lhs_var.as_deref() == Some(var_low.as_str()) {
                         continue;
                     }
-                    let in_global = current_bucket.is_some_and(|b| b.global_vars.contains(&var_low));
+                    let in_global = current_bucket.is_some_and(|b| {
+                        b.global_vars.contains(&var_low) || b.constants_fallback_vars.contains(&var_low)
+                    });
                     if !in_global && !local_vars.contains(&var_low) && seen_on_line.insert(var_low) {
                         diagnostics.push(Diagnostic {
                             severity: DiagnosticSeverity::Error,

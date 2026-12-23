@@ -1931,6 +1931,221 @@ filename = Textures/Diffuse0.dds
 }
 
 #[test]
+fn rabbitfx_null_clears_and_single_owner_chained_helper_convert_cleanly() {
+    let dir = std::env::temp_dir().join("wmf_test_rfx_null_clear_chained_helper");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_dx10_dds(&dir.join("Textures/EyeA.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/EyeB.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/Glow.dds"), 99);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "89905b77".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![6],
+                type_: "D".to_string(),
+                slot: Some(vec![2]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("0c3270b6b2713000:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        main_hashes: vec![wuwa_mod_core::config::Replacement {
+            old: vec!["efd45ce3".to_string()],
+            new: "efd45ce3".to_string(),
+        }],
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[TextureOverrideComponent6]
+hash = efd45ce3
+match_first_index = 262077
+match_index_count = 2040
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListEyeEmission
+    run = CommandListBindEyeTSR
+    drawindexed = 2040, 935040, 0
+endif
+
+[CommandListEyeEmission]
+Resource\\RabbitFX\\GlowMap = ref ResourceGlow
+Resource\\RabbitFX\\FXMap = null
+run = CommandList\\RabbitFX\\Run
+
+[CommandListBindEyeTSR]
+if $eye_style == 0
+    Resource\\RabbitFX\\Diffuse = ref ResourceEyeA
+else
+    Resource\\RabbitFX\\Diffuse = ref ResourceEyeB
+endif
+run = CommandListBindDiffuseTSR
+
+[CommandListBindDiffuseTSR]
+Resource\\RabbitFX\\Lightmap = null
+Resource\\RabbitFX\\Normalmap = null
+Resource\\RabbitFX\\Materialmap = null
+Resource\\RabbitFX\\Cutoutmap = null
+Resource\\RabbitFX\\Specialmap = null
+run = CommandList\\RabbitFX\\SetTextures
+
+[ResourceEyeA]
+filename = Textures/EyeA.dds
+
+[ResourceEyeB]
+filename = Textures/EyeB.dds
+
+[ResourceGlow]
+filename = Textures/Glow.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(out.contains("match_dhash = 0c3270b6b2713000"), "{out}");
+    assert!(out.contains("ps-t[Filter_C6_D_0c3270b6] = ref ResourceEyeA"), "{out}");
+    assert!(out.contains("ps-t[Filter_C6_D_0c3270b6] = ref ResourceEyeB"), "{out}");
+    assert!(!out.contains("CommandList\\RabbitFX\\SetTextures"), "{out}");
+    assert!(!out.contains("Resource\\RabbitFX\\Cutoutmap = null"), "{out}");
+    assert!(!out.contains("Resource\\RabbitFX\\Specialmap = null"), "{out}");
+    assert!(!out.contains("run = CommandListBindDiffuseTSR"), "{out}");
+    // Non-TSR Run + GlowMap + FXMap = null must stay untouched.
+    assert!(out.contains("Resource\\RabbitFX\\GlowMap = ref ResourceGlow"), "{out}");
+    assert!(out.contains("Resource\\RabbitFX\\FXMap = null"), "{out}");
+    assert!(out.contains("run = CommandList\\RabbitFX\\Run"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "unexpected violations: {}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rabbitfx_preserves_null_clears_with_cutout_and_skips_shared_or_customshader_helpers() {
+    let dir = std::env::temp_dir().join("wmf_test_rfx_strict_helper_boundaries");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_test_dx10_dds(&dir.join("Textures/Diff3.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/Cutout.dds"), 99);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "b5a883f0".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("168f4e33275f36b3:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        main_hashes: vec![wuwa_mod_core::config::Replacement {
+            old: vec!["efd45ce3".to_string()],
+            new: "efd45ce3".to_string(),
+        }],
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[TextureOverrideComponent3]
+hash = efd45ce3
+match_first_index = 0
+match_index_count = 300
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    Resource\\RabbitFX\\Diffuse = ref ResourceDiff3
+    Resource\\RabbitFX\\Lightmap = null
+    Resource\\RabbitFX\\Cutoutmap = ref ResourceCutout
+    run = CommandList\\RabbitFX\\SetTextures
+    run = CommandListSharedWithCustomShader
+    drawindexed = 300, 0, 0
+endif
+
+[CustomShaderAlpha]
+blend = ADD BLEND_FACTOR INV_BLEND_FACTOR
+run = CommandListSharedWithCustomShader
+drawindexed = 100, 0, 0
+
+[CommandListSharedWithCustomShader]
+Resource\\RabbitFX\\Diffuse = ref ResourceDiff3
+Resource\\RabbitFX\\Lightmap = null
+run = CommandList\\RabbitFX\\SetTextures
+
+[ResourceDiff3]
+filename = Textures/Diff3.dds
+
+[ResourceCutout]
+filename = Textures/Cutout.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    // Component 3 converted Diffuse, but because Cutoutmap is non-null it MUST keep Lightmap = null and SetTextures.
+    let c3_end = out.find("[CustomShaderAlpha]").unwrap();
+    let c3_body = &out[..c3_end];
+    assert!(c3_body.contains("ps-t[FilterDiff3] = ref ResourceDiff3"), "{c3_body}");
+    assert!(c3_body.contains("Resource\\RabbitFX\\Lightmap = null"), "{c3_body}");
+    assert!(
+        c3_body.contains("Resource\\RabbitFX\\Cutoutmap = ref ResourceCutout"),
+        "{c3_body}"
+    );
+    assert!(
+        c3_body.contains("run = CommandList\\RabbitFX\\SetTextures"),
+        "{c3_body}"
+    );
+
+    // Helper also called by CustomShaderAlpha MUST stay untouched.
+    let helper_start = out.find("[CommandListSharedWithCustomShader]").unwrap();
+    let helper_end = out.find("[ResourceDiff3]").unwrap();
+    let helper_body = &out[helper_start..helper_end];
+    assert!(
+        helper_body.contains("Resource\\RabbitFX\\Diffuse = ref ResourceDiff3"),
+        "{helper_body}"
+    );
+    assert!(
+        helper_body.contains("Resource\\RabbitFX\\Lightmap = null"),
+        "{helper_body}"
+    );
+    assert!(
+        helper_body.contains("run = CommandList\\RabbitFX\\SetTextures"),
+        "{helper_body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn alpha_suffixed_component_section_like_component1damage_converts_and_gets_lifecycle() {
     let dir = std::env::temp_dir().join("wmf_test_component1damage_suffix");
     let _ = std::fs::remove_dir_all(&dir);

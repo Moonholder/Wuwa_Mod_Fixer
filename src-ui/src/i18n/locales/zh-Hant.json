@@ -32,9 +32,9 @@
   },
   "options": {
     "dhash_convert": "dHash 新版體系轉換",
-    "dhash_convert_badge": "XXMI-DLL v1.4.6",
+    "dhash_convert_badge": "最新版 XXMI",
     "dhash_convert_desc": "自動將舊版 8 位貼圖 Hash、硬編碼 ps-t 槽位與舊版 RabbitFX 紋理替換遷移至基於視覺指紋 (dHash) 的 Filter 匹配體系，跨版本/畫質/LOD 免維護。",
-    "dhash_convert_warn": "推薦搭配 XXMI-DLL v1.4.6（最低 v1.3.3+）與最新版 WWMI Package 使用；僅在使用舊版載入器時關閉此開關。",
+    "dhash_convert_warn": "推薦搭配最新版 XXMI（最低 v1.3.3+）與 WWMI Package 使用；僅在使用舊版載入器時關閉此開關。",
     "derived_hashes": "補全貼圖狀態",
     "derived_hashes_desc": "傳統非 dHash 模式備援選項：為部分重點維護角色補全衍生狀態 Hash（開啟 dHash 後已由視覺匹配與狀態變體自動涵蓋，無需此開關）。",
     "stable_texture": "套用穩定紋理",
