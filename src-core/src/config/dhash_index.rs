@@ -376,6 +376,14 @@ impl CharacterDHashIndex {
         self.targets.get(*idx)
     }
 
+    /// Returns all non-shared, dHash-enabled targets belonging to `comp_id`.
+    pub fn targets_for_component(&self, comp_id: u32) -> Vec<&ResolvedDHashTarget> {
+        self.targets
+            .iter()
+            .filter(|t| !t.is_shared && !t.no_dhash && !t.dh.is_empty() && t.component_ids.contains(&comp_id))
+            .collect()
+    }
+
     /// Returns the configured `DHashEntry` list for `hash` (canonical, replace, or shared).
     pub fn dh_for_hash(&self, hash: &str) -> Option<&[DHashEntry]> {
         self.resolve_by_hash(hash).map(|t| t.dh.as_slice())

@@ -1178,3 +1178,225 @@ filename = Basic/White.dds
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn split_skeleton_textureless_interface_inherits_sibling_dhash_filters() {
+    let dir = temp_dir("split_skeleton_textureless_interface");
+    let all_dir = dir.join("ALL");
+    let up_dir = dir.join("UP");
+    let down_dir = dir.join("down");
+    std::fs::create_dir_all(&all_dir).unwrap();
+    std::fs::create_dir_all(up_dir.join("Textures")).unwrap();
+    std::fs::create_dir_all(down_dir.join("Textures")).unwrap();
+    write_dx10_dds_header(&up_dir.join("Textures/HairD.dds"), 99);
+    write_dx10_dds_header(&down_dir.join("Textures/BodyD.dds"), 99);
+    write_dx10_dds_header(&down_dir.join("Textures/BodyD_Alt.dds"), 99);
+
+    let all_ini = "\
+[Constants]
+global $mod_enabled = 1
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t1
+CheckTextureOverride = ps-t2
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 3d7098cb
+match_first_index = 0
+match_index_count = 13902
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 13902, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideComponent4]
+hash = 3d7098cb
+match_first_index = 91935
+match_index_count = 29532
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 29532, 91935, 0
+    run = CommandListCleanupSharedResources
+endif
+";
+    let up_ini = "\
+[Constants]
+global $mod_enabled = 1
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 616f86d7
+match_first_index = 0
+match_index_count = 13902
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 13902, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[ResourceTexture0]
+filename = Textures/HairD.dds
+
+[TextureOverrideTexture0]
+hash = 71f1a895
+this = ResourceTexture0
+";
+    let down_ini = "\
+[Constants]
+global $mod_enabled = 1
+global persist $LG = 0
+global persist $tex = 1
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t2
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent1]
+hash = c99c5635
+match_first_index = 11400
+match_index_count = 29532
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 29532, 11400, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[ResourceTexture16]
+filename = Textures/BodyD.dds
+
+[ResourceTexture16Alt]
+filename = Textures/BodyD_Alt.dds
+
+[TextureOverrideTexture16]
+hash = 988c2332
+if $tex == 0 && $LG == 0
+    this = ResourceTexture16
+elif $tex == 1 || $LG == 1
+    this = ResourceTexture16Alt
+endif
+";
+    std::fs::write(all_dir.join("mod.ini"), all_ini).unwrap();
+    std::fs::write(up_dir.join("mod.ini"), up_ini).unwrap();
+    std::fs::write(down_dir.join("mod.ini"), down_ini).unwrap();
+
+    let zani_iface = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["3d7098cb".to_string()],
+            new: "3d7098cb".to_string(),
+        }],
+        textures: HashMap::from([
+            (
+                "7d64bf19".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![0],
+                        type_: "D".to_string(),
+                        slot: Some(vec![0]),
+                        ..Default::default()
+                    }),
+                    replace: vec!["71f1a895".to_string()],
+                    dh: vec![DHashEntry::parse("312ce1d5cd44683a:7s").unwrap()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "f2338b4a".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![4],
+                        type_: "D".to_string(),
+                        slot: Some(vec![2]),
+                        ..Default::default()
+                    }),
+                    replace: vec!["988c2332".to_string()],
+                    dh: vec![DHashEntry::parse("89b3999596954f95:7s").unwrap()],
+                    ..Default::default()
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    let zani_upper = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["616f86d7".to_string()],
+            new: "616f86d7".to_string(),
+        }],
+        textures: HashMap::from([(
+            "7d64bf19".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![0],
+                    type_: "D".to_string(),
+                    slot: Some(vec![0]),
+                    ..Default::default()
+                }),
+                replace: vec!["71f1a895".to_string()],
+                dh: vec![DHashEntry::parse("312ce1d5cd44683a:7s").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let zani_lower = CharacterConfig {
+        main_hashes: vec![Replacement {
+            old: vec!["c99c5635".to_string()],
+            new: "c99c5635".to_string(),
+        }],
+        textures: HashMap::from([(
+            "f2338b4a".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![1],
+                    type_: "D".to_string(),
+                    slot: Some(vec![2]),
+                    ..Default::default()
+                }),
+                replace: vec!["988c2332".to_string()],
+                dh: vec![DHashEntry::parse("89b3999596954f95:7s").unwrap()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let service = FixApplicationService::new(HashMap::from([
+        ("Zani_Interface".to_string(), zani_iface),
+        ("Zani_Upper".to_string(), zani_upper),
+        ("Zani_Lower".to_string(), zani_lower),
+    ]));
+    let req = FixRequest::new(&dir, FixerOptions::default().with_dhash_convert(true));
+    let report1 = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(report1.summary.failure_count, 0);
+
+    let all_out = std::fs::read_to_string(all_dir.join("mod.ini")).unwrap();
+    assert!(all_out.contains("match_dhash = 312ce1d5cd44683a"), "{all_out}");
+    assert!(all_out.contains("match_dhash = 89b3999596954f95"), "{all_out}");
+    assert!(all_out.contains("../UP/Textures/HairD.dds"), "{all_out}");
+    assert!(all_out.contains("../down/Textures/BodyD_Alt.dds"), "{all_out}");
+    assert!(all_out.contains("run = SnapshotInitialTextures"), "{all_out}");
+    assert!(all_out.contains("run = RestoreInitialTextures"), "{all_out}");
+    verify_dir_clean(&service, &dir);
+
+    // Strictly idempotent on pass 2.
+    let report2 = service.execute(&req, Arc::new(NullEventSink), Arc::new(AtomicBool::new(false)));
+    assert_eq!(report2.summary.failure_count, 0);
+    assert_eq!(report2.summary.success_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
