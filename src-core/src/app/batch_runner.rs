@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -12,6 +12,21 @@ use std::{
 use log::{debug, error, info};
 use rayon::prelude::*;
 use walkdir::WalkDir;
+
+/// Dedicated Rayon pool for batch mod fixing:
+/// - 8 MiB worker stack prevents Windows `STATUS_STACK_OVERFLOW` on deep INI/CST passes.
+/// - Caps concurrency at 8 workers to prevent simultaneous 4K/8K DDS decoding OOM spikes.
+static BATCH_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(8 * 1024 * 1024)
+        .thread_name(|idx| format!("wmf-batch-{idx}"))
+        .build()
+        .ok()
+});
 
 use super::reports::{
     AssetChange, AssetChangeKind, Diagnostic, DiagnosticSeverity, FixReport, ModPackageReport, ModPackageStatus,
@@ -195,213 +210,220 @@ impl ModFixer {
         let packages =
             merge_sibling_namespace_packages_with_configs(group_into_packages(dir, &target_files), Some(&self.configs));
 
-        // Execute packages in parallel; within each package, all INIs share one PackageWorkspace
-        // (single parse, live SymbolGraph, shared AssetStore, and atomic package commit).
-        let mut package_reports: Vec<ModPackageReport> = packages
-            .into_par_iter()
-            .filter_map(|pkg| {
-                if self.cancel_flag.load(Ordering::Relaxed) {
-                    return None;
-                }
+        // Execute packages in parallel inside the dedicated 8 MiB-stack bounded pool; within each
+        // package, all INIs share one PackageWorkspace (single parse, live SymbolGraph, shared
+        // AssetStore, and atomic package commit).
+        let run_packages = || {
+            packages
+                .into_par_iter()
+                .filter_map(|pkg| {
+                    if self.cancel_flag.load(Ordering::Relaxed) {
+                        return None;
+                    }
 
-                for path in &pkg.ini_files {
-                    let start_idx = started.fetch_add(1, Ordering::Relaxed) + 1;
-                    let start_percent = if total > 0 {
-                        (start_idx as f64 / total as f64 * 1000.0).round() / 10.0
-                    } else {
-                        100.0
-                    };
-                    self.event_sink.emit(PipelineEvent::FileStart {
-                        path: path.display().to_string(),
-                        current: start_idx,
-                        total,
-                        percent: start_percent,
-                    });
-                }
-
-                let mut workspace = PackageWorkspace::load(
-                    &pkg,
-                    self.options,
-                    Some(session_time.clone()),
-                    &slot_session,
-                    Arc::clone(&self.shared_textures),
-                    Arc::clone(&self.dhash_indices),
-                );
-
-                let package_exec_err = self
-                    .pipeline
-                    .execute_package(
-                        &mut workspace,
-                        &self.configs,
-                        &self.hash_to_characters,
-                        self.options.enable_texture_override,
-                    )
-                    .and_then(|()| workspace.commit().map(|_| ()))
-                    .err()
-                    .map(|e| e.to_string());
-
-                let mut matched_chars = Vec::new();
-                let mut applied_fixers = Vec::new();
-                let mut modified_inis = Vec::new();
-                let mut skipped_inis = Vec::new();
-                let mut failed_inis = Vec::new();
-                let mut asset_changes: Vec<AssetChange> = Vec::new();
-                let mut diagnostics = Vec::new();
-
-                for (asset_path, kind) in workspace.assets.staged_writes() {
-                    if !asset_changes.iter().any(|c| c.path == asset_path) {
-                        asset_changes.push(AssetChange {
-                            path: asset_path,
-                            kind: match kind {
-                                StagedAssetKind::ModifyExisting => AssetChangeKind::Modified,
-                                StagedAssetKind::CreateNew => AssetChangeKind::Created,
-                            },
+                    for path in &pkg.ini_files {
+                        let start_idx = started.fetch_add(1, Ordering::Relaxed) + 1;
+                        let start_percent = if total > 0 {
+                            (start_idx as f64 / total as f64 * 1000.0).round() / 10.0
+                        } else {
+                            100.0
+                        };
+                        self.event_sink.emit(PipelineEvent::FileStart {
+                            path: path.display().to_string(),
+                            current: start_idx,
+                            total,
+                            percent: start_percent,
                         });
                     }
-                }
 
-                // Acquire sequenced emit lock to ensure strictly monotonic progress across threads.
-                let mut guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
-                for doc in &workspace.docs {
-                    let done_idx = *guard + 1;
-                    *guard = done_idx;
-                    let done_percent = if total > 0 {
-                        (done_idx as f64 / total as f64 * 1000.0).round() / 10.0
-                    } else {
-                        100.0
-                    };
+                    let mut workspace = PackageWorkspace::load(
+                        &pkg,
+                        self.options,
+                        Some(session_time.clone()),
+                        &slot_session,
+                        Arc::clone(&self.shared_textures),
+                        Arc::clone(&self.dhash_indices),
+                    );
 
-                    if let Some(err_msg) = doc.read_error.as_ref().or(package_exec_err.as_ref()) {
-                        error!(
-                            "{}",
-                            t!(
-                                process_file_error,
-                                file_path = doc.path.display(),
-                                exception = err_msg.clone()
-                            )
-                        );
-                        errors.fetch_add(1, Ordering::Relaxed);
-                        failed_inis.push(doc.path.clone());
-                        diagnostics.push(Diagnostic {
-                            severity: DiagnosticSeverity::Error,
-                            code: "process_file_error".to_string(),
-                            message: err_msg.clone(),
-                            path: Some(doc.path.clone()),
-                            section: None,
-                            line: None,
-                            end_line: None,
-                        });
-                        self.event_sink.emit(PipelineEvent::FileError {
-                            path: doc.path.display().to_string(),
-                            error: err_msg.clone(),
-                            error_key: Some("pipeline.process_file_error".to_string()),
-                            current: done_idx,
-                            total,
-                            percent: done_percent,
-                        });
-                    } else {
-                        for ch in &doc.matched_characters {
-                            if !matched_chars.contains(ch) {
-                                matched_chars.push(ch.clone());
-                            }
-                        }
-                        for fixer_name in &doc.applied_fixers {
-                            if !applied_fixers.contains(fixer_name) {
-                                applied_fixers.push(fixer_name.clone());
-                            }
-                        }
-                        if let Some(ref inv_report) = doc.invariant_report {
-                            let rendered = if doc.ini_modified {
-                                Some(doc.ini.to_string())
-                            } else {
-                                None
-                            };
-                            let raw = rendered.as_deref().unwrap_or(doc.original_content.as_str());
-                            diagnostics.extend(diagnostics_from_invariant_report_with_content(
-                                &doc.path,
-                                inv_report,
-                                Some(raw),
-                            ));
-                        }
+                    let package_exec_err = self
+                        .pipeline
+                        .execute_package(
+                            &mut workspace,
+                            &self.configs,
+                            &self.hash_to_characters,
+                            self.options.enable_texture_override,
+                        )
+                        .and_then(|()| workspace.commit().map(|_| ()))
+                        .err()
+                        .map(|e| e.to_string());
 
-                        if doc.ini_modified || doc.asset_modified {
-                            info!("{}", t!(process_file_done, file_path = doc.path.display()));
-                            success.fetch_add(1, Ordering::Relaxed);
-                            modified_inis.push(doc.path.clone());
-                            let char_str = if doc.matched_characters.is_empty() {
-                                None
-                            } else {
-                                Some(doc.matched_characters.join(", "))
-                            };
-                            self.event_sink.emit(PipelineEvent::FileSuccess {
+                    let mut matched_chars = Vec::new();
+                    let mut applied_fixers = Vec::new();
+                    let mut modified_inis = Vec::new();
+                    let mut skipped_inis = Vec::new();
+                    let mut failed_inis = Vec::new();
+                    let mut asset_changes: Vec<AssetChange> = Vec::new();
+                    let mut diagnostics = Vec::new();
+
+                    for (asset_path, kind) in workspace.assets.staged_writes() {
+                        if !asset_changes.iter().any(|c| c.path == asset_path) {
+                            asset_changes.push(AssetChange {
+                                path: asset_path,
+                                kind: match kind {
+                                    StagedAssetKind::ModifyExisting => AssetChangeKind::Modified,
+                                    StagedAssetKind::CreateNew => AssetChangeKind::Created,
+                                },
+                            });
+                        }
+                    }
+
+                    // Acquire sequenced emit lock to ensure strictly monotonic progress across threads.
+                    let mut guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    for doc in &workspace.docs {
+                        let done_idx = *guard + 1;
+                        *guard = done_idx;
+                        let done_percent = if total > 0 {
+                            (done_idx as f64 / total as f64 * 1000.0).round() / 10.0
+                        } else {
+                            100.0
+                        };
+
+                        if let Some(err_msg) = doc.read_error.as_ref().or(package_exec_err.as_ref()) {
+                            error!(
+                                "{}",
+                                t!(
+                                    process_file_error,
+                                    file_path = doc.path.display(),
+                                    exception = err_msg.clone()
+                                )
+                            );
+                            errors.fetch_add(1, Ordering::Relaxed);
+                            failed_inis.push(doc.path.clone());
+                            diagnostics.push(Diagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                code: "process_file_error".to_string(),
+                                message: err_msg.clone(),
+                                path: Some(doc.path.clone()),
+                                section: None,
+                                line: None,
+                                end_line: None,
+                            });
+                            self.event_sink.emit(PipelineEvent::FileError {
                                 path: doc.path.display().to_string(),
-                                character: char_str,
+                                error: err_msg.clone(),
+                                error_key: Some("pipeline.process_file_error".to_string()),
                                 current: done_idx,
                                 total,
                                 percent: done_percent,
                             });
                         } else {
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                            skipped_inis.push(doc.path.clone());
-                            self.event_sink.emit(PipelineEvent::FileSkipped {
-                                path: doc.path.display().to_string(),
-                                reason: crate::localization::get_text_with_fallback(
-                                    "pipeline.file_skipped_no_match",
-                                    &crate::localization::config::get_lang(),
-                                    "无需修复或未匹配到目标角色",
-                                ),
-                                reason_key: Some("pipeline.file_skipped_no_match".to_string()),
-                                current: done_idx,
-                                total,
-                                percent: done_percent,
-                            });
+                            for ch in &doc.matched_characters {
+                                if !matched_chars.contains(ch) {
+                                    matched_chars.push(ch.clone());
+                                }
+                            }
+                            for fixer_name in &doc.applied_fixers {
+                                if !applied_fixers.contains(fixer_name) {
+                                    applied_fixers.push(fixer_name.clone());
+                                }
+                            }
+                            if let Some(ref inv_report) = doc.invariant_report {
+                                let rendered = if doc.ini_modified {
+                                    Some(doc.ini.to_string())
+                                } else {
+                                    None
+                                };
+                                let raw = rendered.as_deref().unwrap_or(doc.original_content.as_str());
+                                diagnostics.extend(diagnostics_from_invariant_report_with_content(
+                                    &doc.path,
+                                    inv_report,
+                                    Some(raw),
+                                ));
+                            }
+
+                            if doc.ini_modified || doc.asset_modified {
+                                info!("{}", t!(process_file_done, file_path = doc.path.display()));
+                                success.fetch_add(1, Ordering::Relaxed);
+                                modified_inis.push(doc.path.clone());
+                                let char_str = if doc.matched_characters.is_empty() {
+                                    None
+                                } else {
+                                    Some(doc.matched_characters.join(", "))
+                                };
+                                self.event_sink.emit(PipelineEvent::FileSuccess {
+                                    path: doc.path.display().to_string(),
+                                    character: char_str,
+                                    current: done_idx,
+                                    total,
+                                    percent: done_percent,
+                                });
+                            } else {
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                skipped_inis.push(doc.path.clone());
+                                self.event_sink.emit(PipelineEvent::FileSkipped {
+                                    path: doc.path.display().to_string(),
+                                    reason: crate::localization::get_text_with_fallback(
+                                        "pipeline.file_skipped_no_match",
+                                        &crate::localization::config::get_lang(),
+                                        "无需修复或未匹配到目标角色",
+                                    ),
+                                    reason_key: Some("pipeline.file_skipped_no_match".to_string()),
+                                    current: done_idx,
+                                    total,
+                                    percent: done_percent,
+                                });
+                            }
                         }
+
+                        self.event_sink.emit(PipelineEvent::Progress {
+                            current: done_idx,
+                            total,
+                            percent: done_percent,
+                            status_text: None,
+                        });
                     }
+                    drop(guard);
 
-                    self.event_sink.emit(PipelineEvent::Progress {
-                        current: done_idx,
-                        total,
-                        percent: done_percent,
-                        status_text: None,
-                    });
-                }
-                drop(guard);
-
-                let status = if !failed_inis.is_empty() {
-                    if modified_inis.is_empty() && skipped_inis.is_empty() {
-                        ModPackageStatus::Failed
+                    let status = if !failed_inis.is_empty() {
+                        if modified_inis.is_empty() && skipped_inis.is_empty() {
+                            ModPackageStatus::Failed
+                        } else {
+                            ModPackageStatus::PartialError
+                        }
+                    } else if self.options.dry_run {
+                        if !modified_inis.is_empty() || !asset_changes.is_empty() {
+                            ModPackageStatus::PreviewModified
+                        } else {
+                            ModPackageStatus::PreviewClean
+                        }
+                    } else if !modified_inis.is_empty() || !asset_changes.is_empty() {
+                        ModPackageStatus::Fixed
                     } else {
-                        ModPackageStatus::PartialError
-                    }
-                } else if self.options.dry_run {
-                    if !modified_inis.is_empty() || !asset_changes.is_empty() {
-                        ModPackageStatus::PreviewModified
-                    } else {
-                        ModPackageStatus::PreviewClean
-                    }
-                } else if !modified_inis.is_empty() || !asset_changes.is_empty() {
-                    ModPackageStatus::Fixed
-                } else {
-                    ModPackageStatus::Skipped
-                };
+                        ModPackageStatus::Skipped
+                    };
 
-                let display_name = Self::format_package_display_name(dir, &pkg.root_dir);
-                matched_chars.sort_unstable();
+                    let display_name = Self::format_package_display_name(dir, &pkg.root_dir);
+                    matched_chars.sort_unstable();
 
-                Some(ModPackageReport {
-                    root_dir: pkg.root_dir,
-                    display_name,
-                    status,
-                    matched_characters: matched_chars,
-                    applied_fixers,
-                    modified_inis,
-                    skipped_inis,
-                    failed_inis,
-                    asset_changes,
-                    diagnostics,
+                    Some(ModPackageReport {
+                        root_dir: pkg.root_dir,
+                        display_name,
+                        status,
+                        matched_characters: matched_chars,
+                        applied_fixers,
+                        modified_inis,
+                        skipped_inis,
+                        failed_inis,
+                        asset_changes,
+                        diagnostics,
+                    })
                 })
-            })
-            .collect();
+                .collect::<Vec<ModPackageReport>>()
+        };
+        let mut package_reports: Vec<ModPackageReport> = match BATCH_POOL.as_ref() {
+            Some(pool) => pool.install(run_packages),
+            None => run_packages(),
+        };
 
         package_reports.sort_by(|a, b| a.root_dir.cmp(&b.root_dir));
 

@@ -23,6 +23,28 @@ unsafe extern "system" {
     fn SetUnhandledExceptionFilter(
         h: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
     ) -> Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>;
+    fn GetCurrentThreadId() -> u32;
+    fn GetModuleHandleExW(dw_flags: u32, lp_module_name: *const u16, ph_module: *mut *mut std::ffi::c_void) -> i32;
+    fn GetModuleFileNameW(h_module: *mut std::ffi::c_void, lp_filename: *mut u16, n_size: u32) -> u32;
+}
+
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+#[repr(C)]
+struct ExceptionRecord {
+    exception_code: u32,
+    exception_flags: u32,
+    exception_record: *const ExceptionRecord,
+    exception_address: *const std::ffi::c_void,
+    number_parameters: u32,
+    exception_information: [usize; 15],
+}
+
+#[repr(C)]
+struct ExceptionPointers {
+    exception_record: *const ExceptionRecord,
+    context_record: *const std::ffi::c_void,
 }
 
 unsafe extern "C" {
@@ -133,6 +155,92 @@ pub fn install_seh_handler(crash_callback: unsafe extern "system" fn(*mut std::f
     unsafe {
         SetUnhandledExceptionFilter(Some(crash_callback));
     }
+}
+
+fn seh_code_name(code: u32) -> &'static str {
+    match code {
+        0xC000_0005 => "EXCEPTION_ACCESS_VIOLATION",
+        0xC000_00FD => "EXCEPTION_STACK_OVERFLOW",
+        0xC000_001D => "EXCEPTION_ILLEGAL_INSTRUCTION",
+        0xC000_0094 => "EXCEPTION_INT_DIVIDE_BY_ZERO",
+        0xC000_0006 => "EXCEPTION_IN_PAGE_ERROR",
+        0xC000_0025 => "EXCEPTION_NONCONTINUABLE_EXCEPTION",
+        0xC000_0409 => "STATUS_STACK_BUFFER_OVERRUN",
+        0xE06D_7363 => "MSVC_CPP_EXCEPTION",
+        0x8000_0003 => "EXCEPTION_BREAKPOINT",
+        _ => "UNKNOWN_SEH_EXCEPTION",
+    }
+}
+
+pub fn format_seh_exception(exception_info: *mut std::ffi::c_void) -> (u32, String) {
+    let tid = unsafe { GetCurrentThreadId() };
+    if exception_info.is_null() {
+        return (0, format!("NATIVE CRASH (SEH)\nThreadId: {tid}\nExceptionInfo: null"));
+    }
+
+    let ptrs = unsafe { &*(exception_info as *const ExceptionPointers) };
+    if ptrs.exception_record.is_null() {
+        return (0, format!("NATIVE CRASH (SEH)\nThreadId: {tid}\nExceptionRecord: null"));
+    }
+
+    let rec = unsafe { &*ptrs.exception_record };
+    let code = rec.exception_code;
+    let addr = rec.exception_address as usize;
+    let code_name = seh_code_name(code);
+
+    let mut module_desc = String::from("<unknown>");
+    if !rec.exception_address.is_null() {
+        let mut hmod: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                rec.exception_address as *const u16,
+                &mut hmod,
+            )
+        };
+        if ok != 0 && !hmod.is_null() {
+            let mut buf = [0u16; 512];
+            let len = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            let base = hmod as usize;
+            let rva = addr.saturating_sub(base);
+            if len > 0 && len <= buf.len() {
+                let path_str = String::from_utf16_lossy(&buf[..len]);
+                let short_name = std::path::Path::new(&path_str)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&path_str);
+                module_desc = format!("{short_name}+0x{rva:X} (base=0x{base:X}, path={path_str})");
+            } else {
+                module_desc = format!("base=0x{base:X}+0x{rva:X}");
+            }
+        }
+    }
+
+    let mut out = format!(
+        "NATIVE CRASH (SEH)\nExceptionCode: 0x{code:08X} ({code_name})\nExceptionFlags: 0x{:08X}\nExceptionAddress: 0x{addr:016X}\nModule: {module_desc}\nThreadId: {tid}",
+        rec.exception_flags
+    );
+
+    if (code == 0xC000_0005 || code == 0xC000_0006) && rec.number_parameters >= 2 {
+        let access_op = match rec.exception_information[0] {
+            0 => "READ",
+            1 => "WRITE",
+            8 => "DEP_EXECUTE",
+            other => {
+                out.push_str(&format!(
+                    "\nAccessOp: 0x{other:X}\nFaultAddress: 0x{:016X}",
+                    rec.exception_information[1]
+                ));
+                return (code, out);
+            }
+        };
+        out.push_str(&format!(
+            "\nAccessViolation: {access_op} at 0x{:016X}",
+            rec.exception_information[1]
+        ));
+    }
+
+    (code, out)
 }
 
 pub fn is_webview2_installed() -> bool {

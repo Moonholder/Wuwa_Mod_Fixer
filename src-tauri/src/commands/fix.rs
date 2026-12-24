@@ -28,6 +28,7 @@ struct TauriEventSink {
     total: Arc<AtomicUsize>,
     last_emit: std::sync::Mutex<std::time::Instant>,
     last_filestart: std::sync::Mutex<std::time::Instant>,
+    last_file_done: std::sync::Mutex<std::time::Instant>,
 }
 
 impl core::EventSink for TauriEventSink {
@@ -55,7 +56,13 @@ impl core::EventSink for TauriEventSink {
                     let _ = self.app.emit("fix:pipeline_event", &event);
                 }
             }
-            core::PipelineEvent::FileStart { current, total, .. } => {
+            core::PipelineEvent::FileStart {
+                ref path,
+                current,
+                total,
+                ..
+            } => {
+                crate::lifecycle::set_last_active_file(Some(path.clone()));
                 let mut should_emit = current == total || current <= 1;
                 if !should_emit {
                     if let Ok(mut last) = self.last_filestart.try_lock() {
@@ -69,7 +76,22 @@ impl core::EventSink for TauriEventSink {
                     let _ = self.app.emit("fix:pipeline_event", &event);
                 }
             }
-            // Critical lifecycle and completion events are always dispatched immediately.
+            core::PipelineEvent::FileSuccess { current, total, .. }
+            | core::PipelineEvent::FileSkipped { current, total, .. } => {
+                let mut should_emit = current == total || current <= 1;
+                if !should_emit {
+                    if let Ok(mut last) = self.last_file_done.try_lock() {
+                        if last.elapsed() > std::time::Duration::from_millis(50) {
+                            *last = std::time::Instant::now();
+                            should_emit = true;
+                        }
+                    }
+                }
+                if should_emit {
+                    let _ = self.app.emit("fix:pipeline_event", &event);
+                }
+            }
+            // Critical lifecycle, error, and completion events are always dispatched immediately.
             _ => {
                 let _ = self.app.emit("fix:pipeline_event", &event);
             }
@@ -92,6 +114,7 @@ impl Drop for FixTaskCleanupGuard {
             *guard = None;
         }
         crate::GUI_LOG_TX.store(None);
+        crate::lifecycle::set_last_active_file(None);
     }
 }
 
@@ -184,6 +207,7 @@ async fn execute_fix_request(
             total: Arc::new(AtomicUsize::new(0)),
             last_emit: std::sync::Mutex::new(std::time::Instant::now()),
             last_filestart: std::sync::Mutex::new(std::time::Instant::now()),
+            last_file_done: std::sync::Mutex::new(std::time::Instant::now()),
         });
 
         let service = core::FixApplicationService::from_global_config();
@@ -201,7 +225,6 @@ async fn execute_fix_request(
 
     match blocking_result {
         Ok(report) => {
-            let _ = app.emit("fix:report", &report);
             let _ = app.emit("fix:done", ());
             Ok(report)
         }

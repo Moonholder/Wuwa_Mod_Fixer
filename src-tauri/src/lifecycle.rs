@@ -1,10 +1,17 @@
 // src-tauri/src/lifecycle.rs
 
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf, sync::Arc};
 
+use arc_swap::ArcSwapOption;
 use wuwa_mod_core as core;
 
 use crate::platform;
+
+static LAST_ACTIVE_FILE: ArcSwapOption<String> = ArcSwapOption::const_empty();
+
+pub fn set_last_active_file(path: Option<String>) {
+    LAST_ACTIVE_FILE.store(path.map(Arc::new));
+}
 
 pub fn get_gui_flag_path() -> PathBuf {
     core::settings::settings_path().with_file_name("gui_launching.flag")
@@ -13,27 +20,46 @@ pub fn get_gui_flag_path() -> PathBuf {
 pub fn write_crash_log(msg: &str) {
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
     let content = format!(
-        "=== Wuwa Mod Fixer Crash ===\nTime: {ts}\nVersion: {}\n===\n{msg}\n",
+        "=== Wuwa Mod Fixer Crash ===\nTime: {ts}\nVersion: {}\n===\n{msg}\n\n",
         env!("CARGO_PKG_VERSION")
     );
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let _ = std::fs::write(dir.join("crash_log.txt"), &content);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("crash_log.txt"))
+            {
+                let _ = file.write_all(content.as_bytes());
+                let _ = file.flush();
+            }
         }
     }
 }
 
 pub fn init_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        let msg = info.to_string();
+        let mut msg = format!("PANIC: {info}");
+        if let Some(path) = LAST_ACTIVE_FILE.load_full() {
+            msg.push_str(&format!("\nLastActiveFile: {path}"));
+        }
         log::error!("{msg}");
-        write_crash_log(&format!("PANIC: {msg}"));
+        write_crash_log(&msg);
     }));
 }
 
-unsafe extern "system" fn seh_crash_handler(_: *mut std::ffi::c_void) -> i32 {
-    write_crash_log("NATIVE CRASH (SEH)");
-    platform::show_fatal_dialog("Wuwa Mod Fixer", "Native crash. See crash_log.txt");
+unsafe extern "system" fn seh_crash_handler(exception_info: *mut std::ffi::c_void) -> i32 {
+    let (code, mut details) = platform::format_seh_exception(exception_info);
+    if let Some(path) = LAST_ACTIVE_FILE.load_full() {
+        details.push_str(&format!("\nLastActiveFile: {path}"));
+    }
+    write_crash_log(&details);
+    let dialog_msg = if code != 0 {
+        format!("Native crash (0x{code:08X}). See crash_log.txt")
+    } else {
+        "Native crash. See crash_log.txt".to_string()
+    };
+    platform::show_fatal_dialog("Wuwa Mod Fixer", &dialog_msg);
     0
 }
 

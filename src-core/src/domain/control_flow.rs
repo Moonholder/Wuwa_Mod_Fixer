@@ -32,6 +32,10 @@ pub struct ControlFlowBlock {
     pub statements: Vec<Statement>,
 }
 
+/// Maximum nesting depth allowed when recursively parsing `if` control-flow blocks.
+/// Prevents stack overflow on malformed/auto-generated INI files with hundreds of unclosed `if`s.
+pub const MAX_CONTROL_FLOW_DEPTH: usize = 64;
+
 impl ControlFlowBlock {
     /// Parses structured control flow statements from raw section lines.
     pub fn parse(lines: &[String]) -> Self {
@@ -72,6 +76,11 @@ impl ControlFlowBlock {
             }
 
             if first_word_lower == "if" {
+                if depth >= MAX_CONTROL_FLOW_DEPTH {
+                    stmts.push(Statement::Raw { raw: line.clone() });
+                    *idx += 1;
+                    continue;
+                }
                 let indent: String = line
                     .chars()
                     .take_while(|c| c.is_whitespace() && *c != '\r' && *c != '\n')
@@ -939,5 +948,20 @@ mod tests {
                 "    endif",
             ]
         );
+    }
+
+    #[test]
+    fn test_deep_unclosed_if_does_not_overflow_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut lines: Vec<String> = (0..2000).map(|i| format!("if $v{i} == 1")).collect();
+                lines.push("this = ResourceTex".to_string());
+                let block = ControlFlowBlock::parse(&lines);
+                let rendered = block.to_lines();
+                assert!(!rendered.is_empty());
+            })
+            .expect("spawn test thread");
+        handle.join().expect("deep unclosed if should not overflow stack");
     }
 }

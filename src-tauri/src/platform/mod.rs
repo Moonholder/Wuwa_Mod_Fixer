@@ -35,6 +35,11 @@ pub fn alloc_console_and_redirect() {}
 pub fn install_seh_handler(_: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32) {}
 
 #[cfg(not(target_os = "windows"))]
+pub fn format_seh_exception(_: *mut std::ffi::c_void) -> (u32, String) {
+    (0, "NATIVE CRASH (SEH)".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn is_webview2_installed() -> bool {
     true
 }
