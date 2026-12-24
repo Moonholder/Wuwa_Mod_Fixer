@@ -3006,7 +3006,7 @@ characters:
       2a2afdf7: {meta: {id: 5, type: N, slot: 0}, replace: [eec46ff3, c676996a, 18a76e47, 61de7097], derive: {LOD: [f77563d0, cd53ca75, bc81eeb0, e31f53c6, 339bf1d4, d30b835d]}, dh: 9b9a28ac5359926a:7u}
       15113ce7: {meta: {id: 5, type: D, slot: 1, state: normal}, replace: [67316edd, bfaa82b4], derive: {LOD: [c84ea2c0, 514aa362, 43d63015, ba6ef0fa], injured: [795872ed]}, dh: 8c494d2d6569c25c:7s}
       795872ed: {meta: {id: 5, type: D, slot: 1, state: injured}, replace: [ab3eb291], dh: 8c494d2d6569e25c:7s}
-      5a073662: {meta: {id: 6, type: D, slot: 2}, replace: [726c6138, 73c4cc50], derive: {LOD: [8758a845, dcf34ef8, 57a27afe, af33ff1f]}, dh: 1671f54ce1703000:7s}
+      7576372b: {meta: {id: 6, type: D, slot: 2, mc: 0.81}, replace: [5a073662, 726c6138, 73c4cc50], derive: {LOD: [8758a845, dcf34ef8, 57a27afe, af33ff1f]}, dh: [1671e170fc782800:7s, 1671f54ce1703000:7s]}
       15507304: {replace: [6118a560]}
   Zani_Liberupper:
     main_hashes:
