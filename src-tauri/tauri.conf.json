@@ -1,6 +1,6 @@
 {
   "productName": "Wuwa_Mod_Fixer",
-  "version": "4.0.1",
+  "version": "4.0.2",
   "identifier": "com.moonholder.wuwa-mod-fixer",
   "build": {
     "frontendDist": "../src-ui/dist",
