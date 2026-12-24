@@ -300,5 +300,10 @@
     "fix_all_btn": "修复全部",
     "hover_builtin_var": "3DMigoto 内置运行时变量",
     "hover_var_keys": "关联热键"
+  },
+  "errors": {
+    "io_permission_denied": "请检查该文件或目录是否勾选了“只读”属性、是否正被游戏/XXMI/编辑器占用、或被安全软件拦截；必要时请以管理员身份运行。",
+    "io_file_in_use": "文件正被其他程序占用，请先关闭游戏、XXMI Launcher 或正在打开该文件的编辑器后重试。",
+    "io_not_found": "目标文件或目录不存在（可能已被移动或删除），请刷新列表后重试。"
   }
 }

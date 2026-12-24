@@ -1,12 +1,43 @@
 use std::{
     collections::HashSet,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 use log::{debug, info};
 
 use crate::{errors::FixerError, t};
+
+/// Returns a concise, localized troubleshooting hint for common filesystem I/O errors.
+pub fn io_error_advice(err: &std::io::Error) -> Option<String> {
+    match (err.kind(), err.raw_os_error()) {
+        (ErrorKind::PermissionDenied, _) | (_, Some(5)) => {
+            Some(crate::localization::config::get_text_for_current_lang(
+                "io.advice_permission_denied",
+                "Check the Read-Only attribute, whether the file is locked by the game/XXMI/editor, or blocked by antivirus; run as Administrator if needed.",
+            ))
+        }
+        (_, Some(32 | 33)) => Some(crate::localization::config::get_text_for_current_lang(
+            "io.advice_file_in_use",
+            "File is in use by another process. Close the game, XXMI Launcher, or any editor holding it and retry.",
+        )),
+        (ErrorKind::NotFound, _) | (_, Some(2 | 3)) => Some(crate::localization::config::get_text_for_current_lang(
+            "io.advice_not_found",
+            "Target file or directory was not found (it may have been moved or deleted). Refresh and retry.",
+        )),
+        _ => None,
+    }
+}
+
+/// Formats a filesystem I/O error with the exact operation, target path, OS error, and advice.
+pub fn format_io_error(action: &str, path: &Path, err: &std::io::Error) -> String {
+    if let Some(advice) = io_error_advice(err) {
+        format!("{action} `{}`: {err} — {advice}", path.display())
+    } else {
+        format!("{action} `{}`: {err}", path.display())
+    }
+}
 
 pub fn check_write_permission(path: &Path) -> Result<(), FixerError> {
     let temp_file_name = format!(".tmp_permission_check_{}", std::process::id());
@@ -35,7 +66,8 @@ pub fn create_backup_with_time(path: &Path, datetime: &str) -> Result<PathBuf, F
         if let Some(name) = file_name.to_str() {
             let backup_name = format!("{}_{}.BAK", name, datetime);
             let backup_path = path.with_file_name(backup_name);
-            fs::copy(path, &backup_path)?;
+            fs::copy(path, &backup_path)
+                .map_err(|e| FixerError::PathIo(format_io_error("Failed to create backup", &backup_path, &e)))?;
             info!("{}", t!(backup_created, backup_path = backup_path.display()));
             return Ok(backup_path);
         }
@@ -95,7 +127,9 @@ pub fn create_session_backup_with_time(path: &Path, datetime: &str) -> Result<Pa
                 );
                 return Ok(backup_path);
             }
-            fs::copy(path, &backup_path)?;
+            fs::copy(path, &backup_path).map_err(|e| {
+                FixerError::PathIo(format_io_error("Failed to create session backup", &backup_path, &e))
+            })?;
             info!("{}", t!(backup_created, backup_path = backup_path.display()));
             return Ok(backup_path);
         }
@@ -125,7 +159,8 @@ pub fn create_new_file_backup_with_time(
         if let Some(name) = file_name.to_str() {
             let backup_name = format!("{}_{}.BAK", name, datetime);
             let backup_path = path.with_file_name(backup_name);
-            fs::File::create(&backup_path)?;
+            fs::File::create(&backup_path)
+                .map_err(|e| FixerError::PathIo(format_io_error("Failed to create backup marker", &backup_path, &e)))?;
             info!("Create new file backup: {}", backup_path.display());
             backed_up.insert(canonical);
             return Ok(());
@@ -144,7 +179,8 @@ pub fn create_new_file_backup(path: &Path, backed_up: &mut HashSet<PathBuf>) -> 
 pub fn ensure_subdir(base_dir: &Path, sub_dir: &str) -> Result<PathBuf, FixerError> {
     let dir_path = base_dir.join(sub_dir);
     if !dir_path.exists() {
-        fs::create_dir_all(&dir_path)?;
+        fs::create_dir_all(&dir_path)
+            .map_err(|e| FixerError::PathIo(format_io_error("Failed to create directory", &dir_path, &e)))?;
     }
     Ok(dir_path)
 }

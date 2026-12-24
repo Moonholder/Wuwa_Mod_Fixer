@@ -4,8 +4,8 @@
 
 use std::{collections::HashMap, sync::LazyLock};
 
-static BUILTIN_TRANSLATIONS: LazyLock<HashMap<&'static str, HashMap<&'static str, &'static str>>> =
-    LazyLock::new(|| {
+static BUILTIN_TRANSLATIONS: LazyLock<HashMap<&'static str, HashMap<&'static str, &'static str>>> = LazyLock::new(
+    || {
         let mut m: HashMap<&'static str, HashMap<&'static str, &'static str>> = HashMap::new();
 
         macro_rules! insert_item {
@@ -132,8 +132,59 @@ static BUILTIN_TRANSLATIONS: LazyLock<HashMap<&'static str, HashMap<&'static str
             "修復セクションの再構築に失敗しました"
         );
 
+        // Filesystem / IO error troubleshooting hints
+        {
+            let mut sub = HashMap::new();
+            sub.insert("zh", "请检查该文件或目录是否勾选了“只读”属性、是否正被游戏/XXMI/编辑器占用、或被安全软件拦截；必要时请以管理员身份运行。");
+            sub.insert("zh-hant", "請檢查該檔案或目錄是否勾選了「唯讀」屬性、是否正被遊戲/XXMI/編輯器佔用、或被防毒軟體攔截；必要時請以系統管理員身分執行。");
+            sub.insert("en", "Check the Read-Only attribute, whether the file is locked by the game/XXMI/editor, or blocked by antivirus; run as Administrator if needed.");
+            sub.insert("ja", "読み取り専用属性、ゲーム/XXMI/エディタによるファイルロック、セキュリティソフトのブロックを確認してください。必要に応じて管理者権限で実行してください。");
+            sub.insert("ko", "읽기 전용 속성, 게임/XXMI/편집기의 파일 잠금 또는 백신 차단을 확인하고, 필요하면 관리자 권한으로 실행하세요.");
+            sub.insert("ua", "Перевірте атрибут «Лише читання», блокування файлу грою/XXMI/редактором або антивірусом; за потреби запустіть від імені адміністратора.");
+            m.insert("io.advice_permission_denied", sub);
+        }
+        {
+            let mut sub = HashMap::new();
+            sub.insert(
+                "zh",
+                "文件正被其他程序占用，请先关闭游戏、XXMI Launcher 或正在打开该文件的编辑器后重试。",
+            );
+            sub.insert(
+                "zh-hant",
+                "檔案正被其他程式佔用，請先關閉遊戲、XXMI Launcher 或正在開啟該檔案的編輯器後重試。",
+            );
+            sub.insert(
+                "en",
+                "File is in use by another process. Close the game, XXMI Launcher, or any editor holding it and retry.",
+            );
+            sub.insert("ja", "ファイルは他のプロセスで使用中です。ゲーム、XXMI Launcher、またはファイルを開いているエディタを閉じてから再試行してください。");
+            sub.insert("ko", "파일이 다른 프로세스에서 사용 중입니다. 게임, XXMI Launcher 또는 해당 파일을 연 편집기를 닫은 후 다시 시도하세요.");
+            sub.insert(
+                "ua",
+                "Файл використовується іншим процесом. Закрийте гру, XXMI Launcher або редактор і повторіть спробу.",
+            );
+            m.insert("io.advice_file_in_use", sub);
+        }
+        {
+            let mut sub = HashMap::new();
+            sub.insert("zh", "目标文件或目录不存在（可能已被移动或删除），请刷新列表后重试。");
+            sub.insert(
+                "zh-hant",
+                "目標檔案或目錄不存在（可能已被移動或刪除），請重新整理清單後重試。",
+            );
+            sub.insert(
+                "en",
+                "Target file or directory was not found (it may have been moved or deleted). Refresh and retry.",
+            );
+            sub.insert("ja", "対象のファイルまたはディレクトリが見つかりません（移動または削除された可能性があります）。更新して再試行してください。");
+            sub.insert("ko", "대상 파일 또는 디렉터리를 찾을 수 없습니다(이동되었거나 삭제되었을 수 있음). 새로 고침 후 다시 시도하세요.");
+            sub.insert("ua", "Цільовий файл або теку не знайдено (можливо, їх переміщено або видалено). Оновіть список і повторіть спробу.");
+            m.insert("io.advice_not_found", sub);
+        }
+
         m
-    });
+    },
+);
 
 pub fn get_builtin_translation(key: &str, lang: &str) -> Option<&'static str> {
     let item = BUILTIN_TRANSLATIONS.get(key)?;
@@ -145,6 +196,10 @@ pub fn get_builtin_translation(key: &str, lang: &str) -> Option<&'static str> {
         "zh"
     } else if norm.starts_with("ja") {
         "ja"
+    } else if norm.starts_with("ko") {
+        "ko"
+    } else if norm.starts_with("ua") || norm.starts_with("uk") {
+        "ua"
     } else {
         "en"
     };

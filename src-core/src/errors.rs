@@ -7,14 +7,17 @@ pub enum FixerError {
     #[error("Failed to read file: {0}")]
     IoError(#[from] std::io::Error),
 
-    #[error("Permission check failed: could not create temp file at {path}")]
+    #[error("{0}")]
+    PathIo(String),
+
+    #[error("Permission check failed: could not create temp file at {path}: {error}")]
     PermissionCreateFailed {
         path: PathBuf,
         #[source]
         error: std::io::Error,
     },
 
-    #[error("Permission check failed: could not remove temp file at {path}")]
+    #[error("Permission check failed: could not remove temp file at {path}: {error}")]
     PermissionRemoveFailed {
         path: PathBuf,
         #[source]

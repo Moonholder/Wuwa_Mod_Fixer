@@ -7,7 +7,7 @@ use wuwa_mod_core as core;
 #[tauri::command]
 pub async fn pick_folder(app: AppHandle, default_path: Option<String>) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dialog = app.dialog().file();
     if let Some(ref p) = default_path {
         if !p.is_empty() {
@@ -17,7 +17,7 @@ pub async fn pick_folder(app: AppHandle, default_path: Option<String>) -> Option
     dialog.pick_folder(move |f| {
         let _ = tx.send(f);
     });
-    rx.recv().ok().flatten().map(|p| p.to_string())
+    rx.await.ok().flatten().map(|p| p.to_string())
 }
 
 #[tauri::command]
@@ -76,7 +76,13 @@ pub async fn export_logs(
         .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Desktop").join(&filename)))
         .unwrap_or_else(|| PathBuf::from(&filename));
 
-    std::fs::write(&path, &content).map_err(|e| AppError::Io(e.to_string()))?;
+    std::fs::write(&path, &content).map_err(|e| {
+        AppError::Io(wuwa_mod_core::infra::fs::format_io_error(
+            "Failed to write exported log",
+            &path,
+            &e,
+        ))
+    })?;
 
     // Open the folder automatically
     if let Some(dir) = path.parent() {

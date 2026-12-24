@@ -297,5 +297,10 @@
     "fix_all_btn": "全部修復",
     "hover_builtin_var": "3DMigoto 內建執行期變數",
     "hover_var_keys": "關聯熱鍵"
+  },
+  "errors": {
+    "io_permission_denied": "請檢查該檔案或目錄是否勾選了「唯讀」屬性、是否正被遊戲/XXMI/編輯器佔用、或被防毒軟體攔截；必要時請以系統管理員身分執行。",
+    "io_file_in_use": "檔案正被其他程式佔用，請先關閉遊戲、XXMI Launcher 或正在開啟該檔案的編輯器後重試。",
+    "io_not_found": "目標檔案或目錄不存在（可能已被移動或刪除），請重新整理清單後重試。"
   }
 }

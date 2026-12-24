@@ -297,5 +297,10 @@
     "fix_all_btn": "모두 수정",
     "hover_builtin_var": "3DMigoto 내장 런타임 변수",
     "hover_var_keys": "연결된 키"
+  },
+  "errors": {
+    "io_permission_denied": "읽기 전용 속성, 게임/XXMI/편집기의 파일 잠금 또는 백신 차단을 확인하고, 필요하면 관리자 권한으로 실행하세요.",
+    "io_file_in_use": "파일이 다른 프로세스에서 사용 중입니다. 게임, XXMI Launcher 또는 해당 파일을 연 편집기를 닫은 후 다시 시도하세요.",
+    "io_not_found": "대상 파일 또는 디렉터리를 찾을 수 없습니다(이동되었거나 삭제되었을 수 있음). 새로 고침 후 다시 시도하세요."
   }
 }

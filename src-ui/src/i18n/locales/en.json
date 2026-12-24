@@ -300,5 +300,10 @@
     "fix_all_btn": "Fix All",
     "hover_builtin_var": "Built-in 3DMigoto runtime variable",
     "hover_var_keys": "Toggled by"
+  },
+  "errors": {
+    "io_permission_denied": "Check the Read-Only attribute, whether the file is locked by the game/XXMI/editor, or blocked by antivirus; run as Administrator if needed.",
+    "io_file_in_use": "File is in use by another process. Close the game, XXMI Launcher, or any editor holding it and retry.",
+    "io_not_found": "Target file or directory was not found (it may have been moved or deleted). Refresh and retry."
   }
 }
