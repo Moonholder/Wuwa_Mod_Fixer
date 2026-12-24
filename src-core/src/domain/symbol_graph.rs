@@ -204,7 +204,7 @@ fn extract_namespace(doc: &IniCstDocument) -> Option<String> {
 }
 
 fn is_same_mod_package(a: &Path, b: &Path) -> bool {
-    a == b || a.starts_with(b) || b.starts_with(a)
+    a == b || a.starts_with(b) || b.starts_with(a) || a.parent().is_some_and(|p| b.parent() == Some(p))
 }
 
 fn common_component_depth(a: &Path, b: &Path) -> usize {

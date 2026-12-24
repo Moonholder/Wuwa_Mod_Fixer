@@ -28,11 +28,21 @@ pub fn group_into_packages(scan_root: &Path, ini_paths: &[PathBuf]) -> Vec<ModPa
         return Vec::new();
     }
 
-    let scan_key = norm_dir_key(scan_root);
+    let mut key_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut cached_key = |p: &Path| -> PathBuf {
+        if let Some(k) = key_cache.get(p) {
+            return k.clone();
+        }
+        let k = norm_dir_key(p);
+        key_cache.insert(p.to_path_buf(), k.clone());
+        k
+    };
+
+    let scan_key = cached_key(scan_root);
     let mut dirs_with_ini: HashSet<PathBuf> = HashSet::new();
     for p in ini_paths {
         if let Some(parent) = p.parent() {
-            dirs_with_ini.insert(norm_dir_key(parent));
+            dirs_with_ini.insert(cached_key(parent));
         }
     }
 
@@ -42,7 +52,7 @@ pub fn group_into_packages(scan_root: &Path, ini_paths: &[PathBuf]) -> Vec<ModPa
         let Some(orig_parent) = ini_path.parent() else {
             continue;
         };
-        let parent_key = norm_dir_key(orig_parent);
+        let parent_key = cached_key(orig_parent);
         let mut best_root = orig_parent.to_path_buf();
         let mut best_key = parent_key.clone();
 
@@ -52,7 +62,7 @@ pub fn group_into_packages(scan_root: &Path, ini_paths: &[PathBuf]) -> Vec<ModPa
             let Some(next_orig) = cur_orig.parent() else {
                 break;
             };
-            let next_key = norm_dir_key(next_orig);
+            let next_key = cached_key(next_orig);
             if !next_key.starts_with(&scan_key) {
                 break;
             }
@@ -70,41 +80,25 @@ pub fn group_into_packages(scan_root: &Path, ini_paths: &[PathBuf]) -> Vec<ModPa
 
     grouped
         .into_values()
-        .map(|(root_dir, mut ini_files)| {
-            let root_key = norm_dir_key(&root_dir);
-            ini_files.sort_by(|a, b| {
-                let a_depth = a
-                    .parent()
-                    .map(|p| {
-                        norm_dir_key(p)
-                            .components()
-                            .count()
-                            .saturating_sub(root_key.components().count())
-                    })
-                    .unwrap_or(0);
-                let b_depth = b
-                    .parent()
-                    .map(|p| {
-                        norm_dir_key(p)
-                            .components()
-                            .count()
-                            .saturating_sub(root_key.components().count())
-                    })
-                    .unwrap_or(0);
-                let a_is_mod = a
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("mod.ini"));
-                let b_is_mod = b
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("mod.ini"));
-                (a_depth, !a_is_mod, a.to_string_lossy().to_ascii_lowercase()).cmp(&(
-                    b_depth,
-                    !b_is_mod,
-                    b.to_string_lossy().to_ascii_lowercase(),
-                ))
-            });
+        .map(|(root_dir, ini_files)| {
+            let root_depth = cached_key(&root_dir).components().count();
+            let mut keyed: Vec<(usize, bool, String, PathBuf)> = ini_files
+                .into_iter()
+                .map(|p| {
+                    let depth = p
+                        .parent()
+                        .map(|parent| cached_key(parent).components().count().saturating_sub(root_depth))
+                        .unwrap_or(0);
+                    let is_mod = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("mod.ini"));
+                    let lower = p.to_string_lossy().to_ascii_lowercase();
+                    (depth, !is_mod, lower, p)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            let mut ini_files: Vec<PathBuf> = keyed.into_iter().map(|(_, _, _, p)| p).collect();
             ini_files.dedup();
             ModPackage { root_dir, ini_files }
         })
@@ -168,6 +162,15 @@ fn scan_file_namespaces(path: &Path, declared: &mut HashSet<String>, referenced:
     }
 }
 
+fn is_model_texture_slot_key(kl: &str) -> bool {
+    if let Some(inner) = kl.strip_prefix("ps-t[").and_then(|s| s.strip_suffix(']')) {
+        let inner = inner.trim();
+        return !inner.is_empty() && !inner.starts_with("filtersibling_");
+    }
+    kl.strip_prefix("ps-t")
+        .is_some_and(|slot| slot.parse::<u32>().is_ok_and(|n| n <= 15))
+}
+
 fn scan_file_split_skeleton_signals(
     path: &Path,
     comp_hashes: &mut HashSet<String>,
@@ -178,7 +181,9 @@ fn scan_file_split_skeleton_signals(
         return;
     };
     let mut in_component = false;
-    let mut in_own_resource = false;
+    let mut in_commandlist = false;
+    let mut in_non_comp_tex_override = false;
+    let mut in_own_filter = false;
     for raw_line in content.lines() {
         let code = raw_line.split(';').next().unwrap_or("").trim();
         if code.is_empty() {
@@ -188,11 +193,19 @@ fn scan_file_split_skeleton_signals(
             let hdr = &code[1..code.len() - 1];
             let low = hdr.to_ascii_lowercase();
             in_component = low.starts_with("textureoverride") && low.contains("component");
-            in_own_resource = low.starts_with("resource") && !low.starts_with("resourcesiblingtexture");
-            if (low.starts_with("filter") && !low.starts_with("filtersibling_"))
-                || low
-                    .strip_prefix("textureoverride")
-                    .is_some_and(|rest| rest.contains("texture"))
+            in_commandlist = low.starts_with("commandlist") && !low.starts_with("commandlistsiblingdhash_");
+            in_own_filter = low.starts_with("filter") && !low.starts_with("filtersibling_");
+            in_non_comp_tex_override = low.strip_prefix("textureoverride").is_some_and(|rest| {
+                !rest.contains("component")
+                    && !rest.starts_with("_ib")
+                    && !rest.starts_with("ib")
+                    && !rest.starts_with("_vb")
+                    && !rest.starts_with("vb")
+                    && !rest.contains("shapekey")
+            });
+            if low
+                .strip_prefix("textureoverride")
+                .is_some_and(|rest| rest.contains("texture"))
             {
                 *has_tex = true;
             }
@@ -205,8 +218,9 @@ fn scan_file_split_skeleton_signals(
         let vl = v.trim().to_ascii_lowercase();
         if in_component && kl == "hash" && vl.len() == 8 && vl.bytes().all(|b| b.is_ascii_hexdigit()) {
             comp_hashes.insert(vl);
-        } else if (in_own_resource && kl == "filename" && (vl.ends_with(".dds") || vl.ends_with(".png")))
-            || (kl.starts_with("ps-t") && !kl.starts_with("ps-t[filtersibling_"))
+        } else if (in_own_filter && kl == "match_dhash" && !vl.is_empty())
+            || (in_non_comp_tex_override && kl == "this" && !vl.is_empty())
+            || ((in_component || in_commandlist) && is_model_texture_slot_key(&kl))
         {
             *has_tex = true;
         } else if (kl == "checktextureoverride" && vl.starts_with("ps-t"))
@@ -503,6 +517,9 @@ run = CommandListTriggerResourceOverrides
         let male_tex_ini = "\
 [TextureOverrideComponent0]
 hash = 11112222
+[TextureOverrideTexture0]
+hash = aaaa1111
+this = ResourceTex
 [ResourceTex]
 filename = Textures/Body.dds
 ";
@@ -628,6 +645,41 @@ filename = Textures/Body.dds
         );
         assert_eq!(zani_pkgs.len(), 1, "genuine split-skeleton mod must merge");
         assert_eq!(zani_pkgs[0].root_dir, zani_dir);
+
+        // Case 4: Textureless sibling with orphaned `[Resource*]` (.dds/.png) and `[Present]` `ps-t100`
+        // overlay (like Denia `Body_C/mod.ini`) must NOT trigger `has_tex = true` and must merge.
+        let denia_dir = base.join("DeniaMod");
+        let body_c = denia_dir.join("Body_C");
+        let body_1 = denia_dir.join("Body_1");
+        std::fs::create_dir_all(&body_c).unwrap();
+        std::fs::create_dir_all(&body_1).unwrap();
+        let body_c_ini = "\
+[Present]
+ps-t100 = ResourceHelpOverlay
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+[TextureOverrideComponent0]
+hash = 06fb2903
+run = CommandListTriggerResourceOverrides
+[ResourceHelpOverlay]
+filename = Textures/help.png
+[ResourceOrphanDeadDds]
+filename = Textures/dead.dds
+";
+        let dc = body_c.join("mod.ini");
+        let d1 = body_1.join("mod.ini");
+        std::fs::write(&dc, body_c_ini).unwrap();
+        std::fs::write(&d1, male_tex_ini).unwrap();
+        let denia_pkgs = merge_sibling_namespace_packages_with_configs(
+            group_into_packages(&denia_dir, &[dc, d1]),
+            Some(&shared_configs),
+        );
+        assert_eq!(
+            denia_pkgs.len(),
+            1,
+            "textureless sibling with dead Resource declarations and Present ps-t100 must merge"
+        );
+        assert_eq!(denia_pkgs[0].root_dir, denia_dir);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1385,10 +1385,15 @@ endif
     assert_eq!(report1.summary.failure_count, 0);
 
     let all_out = std::fs::read_to_string(all_dir.join("mod.ini")).unwrap();
+    let down_out = std::fs::read_to_string(down_dir.join("mod.ini")).unwrap();
+    // Mode A (static): UP/HairD.dds is propagated directly to ALL/mod.ini without touching UP/mod.ini.
     assert!(all_out.contains("match_dhash = 312ce1d5cd44683a"), "{all_out}");
-    assert!(all_out.contains("match_dhash = 89b3999596954f95"), "{all_out}");
     assert!(all_out.contains("../UP/Textures/HairD.dds"), "{all_out}");
-    assert!(all_out.contains("../down/Textures/BodyD_Alt.dds"), "{all_out}");
+    // Mode B (dynamic `$tex` toggle): down/mod.ini exports `[CommandListSiblingDHash_89b39995]`
+    // and ALL/mod.ini invokes it via cross-namespace `run = CommandList\...`, preserving live toggles.
+    assert!(all_out.contains("\\SiblingDHash_89b39995"), "{all_out}");
+    assert!(down_out.contains("[CommandListSiblingDHash_89b39995]"), "{down_out}");
+    assert!(down_out.contains("namespace = SiblingDHash\\down_"), "{down_out}");
     assert!(all_out.contains("run = SnapshotInitialTextures"), "{all_out}");
     assert!(all_out.contains("run = RestoreInitialTextures"), "{all_out}");
     verify_dir_clean(&service, &dir);

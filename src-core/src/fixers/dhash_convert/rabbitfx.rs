@@ -292,6 +292,10 @@ fn build_relocated_control_flow_block(
             }
 
             if first == "if" {
+                if depth >= crate::domain::control_flow::MAX_CONTROL_FLOW_DEPTH {
+                    *idx += 1;
+                    continue;
+                }
                 let indent: String = line
                     .chars()
                     .take_while(|c| c.is_whitespace() && *c != '\r' && *c != '\n')

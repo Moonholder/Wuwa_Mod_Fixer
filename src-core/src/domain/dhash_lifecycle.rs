@@ -656,6 +656,9 @@ pub fn sync_lifecycle_commands_for_owned_prefix(
         for &cid in all_components {
             let cross_file_filter = component_reaches_filter_in_prefix(symbol_graph, file_idx, prefix, cid);
             ini.for_each_component_in_prefix_mut(prefix, cid, |mut comp_view| {
+                if is_pure_format_tag_section(comp_view.section) {
+                    return;
+                }
                 let sec_low = comp_view.section.name.to_ascii_lowercase();
                 if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
                     return;
@@ -683,6 +686,9 @@ pub fn sync_lifecycle_commands_for_owned_prefix(
             let Some(comp_view) = ini.as_component_in_prefix_mut(prefix, cid) else {
                 return true;
             };
+            if is_pure_format_tag_section(comp_view.section) {
+                return true;
+            }
             let sec_low = comp_view.section.name.to_ascii_lowercase();
             if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
                 return true;
@@ -708,18 +714,31 @@ pub fn sync_lifecycle_commands_for_owned_prefix(
         for &cid in all_components {
             let cross_file_filter = component_reaches_filter_in_prefix(symbol_graph, file_idx, prefix, cid);
             ini.for_each_component_in_prefix_mut(prefix, cid, |mut comp_view| {
-                let sec_low = comp_view.section.name.to_ascii_lowercase();
-                if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
+                if is_pure_format_tag_section(comp_view.section) {
                     return;
                 }
-                if comp_view.remove_run_target("SnapshotInitialTextures") {
+                let sec_low = comp_view.section.name.to_ascii_lowercase();
+                let calls_trigger = doc_has_trigger && comp_view.has_run_target(&trigger_name);
+                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target(&cleanup_name);
+                if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
+                    if calls_cleanup && !calls_trigger && comp_view.ensure_unmanaged_dhash_lifecycle(true, false) {
+                        modified = true;
+                    }
+                    return;
+                }
+                if calls_trigger && comp_view.remove_run_target("SnapshotInitialTextures") {
                     modified = true;
                 }
                 let has_filters =
                     comp_view.has_any_filter_binding() || local_filter_sections.contains(&sec_low) || cross_file_filter;
-                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target(&cleanup_name);
-                if has_filters && !calls_cleanup && comp_view.ensure_unmanaged_dhash_lifecycle(false, true) {
-                    modified = true;
+                if has_filters || calls_cleanup {
+                    let needs_snapshot = !calls_trigger;
+                    let needs_restore = has_filters && !calls_cleanup;
+                    if (needs_snapshot || needs_restore)
+                        && comp_view.ensure_unmanaged_dhash_lifecycle(needs_snapshot, needs_restore)
+                    {
+                        modified = true;
+                    }
                 }
             });
         }
@@ -734,13 +753,19 @@ pub fn sync_lifecycle_commands_for_owned_prefix(
         for &cid in all_components {
             let cross_file_filter = component_reaches_filter_in_prefix(symbol_graph, file_idx, prefix, cid);
             ini.for_each_component_in_prefix_mut(prefix, cid, |mut comp_view| {
+                if is_pure_format_tag_section(comp_view.section) {
+                    return;
+                }
                 let sec_low = comp_view.section.name.to_ascii_lowercase();
+                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target(&cleanup_name);
                 if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
+                    if calls_cleanup && comp_view.ensure_unmanaged_dhash_lifecycle(true, false) {
+                        modified = true;
+                    }
                     return;
                 }
                 let has_filters =
                     comp_view.has_any_filter_binding() || local_filter_sections.contains(&sec_low) || cross_file_filter;
-                let calls_cleanup = doc_has_cleanup && comp_view.has_run_target(&cleanup_name);
                 if (has_filters || calls_cleanup)
                     && comp_view.ensure_unmanaged_dhash_lifecycle(true, has_filters && !calls_cleanup)
                 {
@@ -1331,5 +1356,62 @@ match_dhash = aabbccdd11223344
             "unexpected violations: {:?}",
             report_drawless.violations
         );
+    }
+
+    #[test]
+    fn sync_lifecycle_skips_pure_format_tag_component_sections() {
+        let mut ini = IniCstDocument::parse(
+            "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 12345678
+handling = skip
+run = CommandListTriggerResourceOverrides
+run = CommandListOverrideSharedResources
+ps-t[FilterA] = ref ResourceA
+drawindexed = 500, 0, 0
+run = CommandListCleanupSharedResources
+
+[TextureOverrideComponent0BC7_TYPELESS]
+match_first_index = 0
+match_index_count = 31245
+match_priority = 100
+match_format = BC7_TYPELESS
+filter_index = 83.666755
+
+[FilterA]
+match_format = BC7_UNORM_SRGB
+match_dhash = aabbccdd11223344
+",
+        );
+        let cfg = CharacterConfig::default();
+        let indices = HashMap::new();
+        assert!(finalize_pipeline_dhash_lifecycle(
+            &mut ini,
+            &[("Hiyuki", &cfg)],
+            &indices,
+            &HashSet::new(),
+            None,
+            None,
+        ));
+        let tag_sec = ini
+            .get_section("TextureOverrideComponent0BC7_TYPELESS")
+            .expect("format tag section must remain");
+        assert!(
+            !tag_sec
+                .lines
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("restoreinitialtextures")
+                    || l.to_ascii_lowercase().contains("snapshotinitialtextures")),
+            "pure format-tag section must not receive lifecycle commands: {:?}",
+            tag_sec.lines
+        );
+        let report = crate::domain::invariant_verifier::InvariantVerifier::verify(&ini);
+        assert!(report.is_clean(), "unexpected violations: {:?}", report.violations);
     }
 }

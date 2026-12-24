@@ -2519,18 +2519,24 @@ fn collect_constants_initial_values(doc: &IniCstDocument) -> HashMap<String, f64
     out
 }
 
-fn eval_simple_ini_atom(expr: &str, vars: &HashMap<String, f64>) -> Option<bool> {
+const MAX_INI_COND_DEPTH: usize = 64;
+
+fn eval_simple_ini_atom(expr: &str, vars: &HashMap<String, f64>, depth: usize) -> Option<bool> {
+    if depth >= MAX_INI_COND_DEPTH {
+        return None;
+    }
     let mut s = expr.trim();
+    let original_len = s.len();
     while s.starts_with('(') && s.ends_with(')') {
         let inner = &s[1..s.len() - 1];
-        let mut depth = 0i32;
+        let mut paren_depth = 0i32;
         let mut wraps_all = true;
         for ch in inner.chars() {
             match ch {
-                '(' => depth += 1,
+                '(' => paren_depth += 1,
                 ')' => {
-                    depth -= 1;
-                    if depth < 0 {
+                    paren_depth -= 1;
+                    if paren_depth < 0 {
                         wraps_all = false;
                         break;
                     }
@@ -2538,7 +2544,7 @@ fn eval_simple_ini_atom(expr: &str, vars: &HashMap<String, f64>) -> Option<bool>
                 _ => {}
             }
         }
-        if wraps_all && depth == 0 {
+        if wraps_all && paren_depth == 0 {
             s = inner.trim();
         } else {
             break;
@@ -2547,8 +2553,20 @@ fn eval_simple_ini_atom(expr: &str, vars: &HashMap<String, f64>) -> Option<bool>
     if s.is_empty() {
         return None;
     }
+    if let Some(rest) = s.strip_prefix('!') {
+        let rest = rest.trim_start();
+        if !rest.starts_with('=') && !rest.is_empty() {
+            return eval_simple_ini_cond_inner(rest, vars, depth + 1).map(|v| !v);
+        }
+    }
     if s.contains("||") || s.contains("&&") {
-        return eval_simple_ini_cond(s, vars);
+        // Only recurse if stripping outer parentheses strictly shrank `s`; otherwise
+        // `eval_simple_ini_cond_inner` would hand the exact same slice right back here
+        // (e.g. unbalanced parens like `($a && $b` or `($a && $b) == 1`) and overflow the stack.
+        if s.len() < original_len {
+            return eval_simple_ini_cond_inner(s, vars, depth + 1);
+        }
+        return None;
     }
     let resolve_val = |tok: &str| -> Option<f64> {
         let t = tok.trim();
@@ -2586,7 +2604,11 @@ fn split_top_level_op<'a>(expr: &'a str, op: &str) -> Vec<&'a str> {
     while i < bytes.len() {
         match bytes[i] {
             b'(' => depth += 1,
-            b')' => depth -= 1,
+            b')' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
             _ if depth == 0 && bytes[i..].starts_with(op_bytes) => {
                 parts.push(&expr[start..i]);
                 i += op_bytes.len();
@@ -2602,6 +2624,13 @@ fn split_top_level_op<'a>(expr: &'a str, op: &str) -> Vec<&'a str> {
 }
 
 fn eval_simple_ini_cond(expr: &str, vars: &HashMap<String, f64>) -> Option<bool> {
+    eval_simple_ini_cond_inner(expr, vars, 0)
+}
+
+fn eval_simple_ini_cond_inner(expr: &str, vars: &HashMap<String, f64>, depth: usize) -> Option<bool> {
+    if depth >= MAX_INI_COND_DEPTH {
+        return None;
+    }
     let s = expr.trim();
     if s.is_empty() {
         return None;
@@ -2611,7 +2640,7 @@ fn eval_simple_ini_cond(expr: &str, vars: &HashMap<String, f64>) -> Option<bool>
         let mut any_true = false;
         let mut all_known = true;
         for part in or_parts {
-            match eval_simple_ini_cond(part, vars) {
+            match eval_simple_ini_cond_inner(part, vars, depth + 1) {
                 Some(true) => any_true = true,
                 Some(false) => {}
                 None => all_known = false,
@@ -2630,7 +2659,7 @@ fn eval_simple_ini_cond(expr: &str, vars: &HashMap<String, f64>) -> Option<bool>
         let mut any_false = false;
         let mut all_known = true;
         for part in and_parts {
-            match eval_simple_ini_cond(part, vars) {
+            match eval_simple_ini_cond_inner(part, vars, depth + 1) {
                 Some(false) => any_false = true,
                 Some(true) => {}
                 None => all_known = false,
@@ -2644,13 +2673,299 @@ fn eval_simple_ini_cond(expr: &str, vars: &HashMap<String, f64>) -> Option<bool>
             None
         };
     }
-    eval_simple_ini_atom(s, vars)
+    eval_simple_ini_atom(s, vars, depth + 1)
 }
 
 /// Propagates sibling-package dHash texture filters (e.g. `UP/mod.ini`, `down/mod.ini` for
 /// `Zani_Upper` / `Zani_Lower`) into textureless split-skeleton documents in the same package
 /// (e.g. `ALL/mod.ini` for `Zani_Interface`) whose active-draw components previously relied on
 /// the siblings' global `[TextureOverrideTexture*]` hash overrides.
+fn strip_elif_condition(code: &str) -> Option<&str> {
+    if let Some(rest) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(code, "elif")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
+        return Some(rest);
+    }
+    if let Some(after_else) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(code, "else")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
+        let trimmed = after_else.trim_start();
+        if let Some(rest) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(trimmed, "if")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn parse_sibling_dhash_run_target(line: &str) -> Option<&str> {
+    let (Some(k), Some(v), _) = parse_line_ref(line) else {
+        return None;
+    };
+    if !k.trim().eq_ignore_ascii_case("run") {
+        return None;
+    }
+    let target = v.trim();
+    let low = target.replace('/', "\\").to_ascii_lowercase();
+    if low.starts_with("commandlist\\")
+        && low
+            .rsplit('\\')
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("siblingdhash_"))
+    {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn extract_doc_namespace_raw(doc: &IniCstDocument) -> Option<String> {
+    for line in &doc.pre_lines {
+        let (Some(k), Some(v), _) = parse_line_ref(line) else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("namespace") {
+            let ns = v.trim().trim_matches('"').replace('/', "\\");
+            if !ns.is_empty() {
+                return Some(ns);
+            }
+        }
+    }
+    None
+}
+
+fn build_deterministic_sibling_namespace(
+    package_root: &Path,
+    src_file: &Path,
+    comp_hashes: &HashSet<String>,
+) -> String {
+    // 64-bit FNV-1a over package root name + relative path + sorted component hashes
+    // to stay deterministic across re-runs while avoiding collisions between distinct mods.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    if let Some(root_name) = package_root.file_name().and_then(|s| s.to_str()) {
+        feed(root_name.to_ascii_lowercase().as_bytes());
+    }
+    let rel = src_file.strip_prefix(package_root).unwrap_or(src_file);
+    feed(rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase().as_bytes());
+    let mut sorted_hashes: Vec<&str> = comp_hashes.iter().map(String::as_str).collect();
+    sorted_hashes.sort_unstable();
+    for h in sorted_hashes {
+        feed(h.as_bytes());
+    }
+
+    let raw_dir = src_file
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("Mod");
+    let mut dir_tag: String = raw_dir
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    dir_tag = dir_tag.trim_matches('_').to_string();
+    if dir_tag.is_empty() {
+        dir_tag = "Mod".to_string();
+    }
+    if dir_tag.len() > 24 {
+        dir_tag.truncate(24);
+    }
+    format!("SiblingDHash\\{dir_tag}_{:012x}", hash & 0xffff_ffff_ffff)
+}
+
+fn insert_namespace_pre_line(doc: &mut IniCstDocument, ns: &str) {
+    let insert_at = doc
+        .pre_lines
+        .iter()
+        .take_while(|l| {
+            let t = l.trim();
+            t.is_empty() || t.starts_with(';')
+        })
+        .count();
+    doc.pre_lines.insert(insert_at, format!("namespace = {ns}"));
+}
+
+enum SliceStmt {
+    FilterBind {
+        line: String,
+        fmt_u: String,
+        dh_l: String,
+    },
+    IfChain {
+        branches: Vec<SliceBranch>,
+        is_boilerplate: bool,
+    },
+}
+
+struct SliceBranch {
+    header: String,
+    body: Vec<SliceStmt>,
+}
+
+fn slice_section_for_dhash(doc: &IniCstDocument, sec_idx: usize, target_fmt_u: &str, target_dh_l: &str) -> Vec<String> {
+    let Some(sec) = doc.sections.get(sec_idx) else {
+        return Vec::new();
+    };
+    let mut root: Vec<SliceStmt> = Vec::new();
+    let mut stack: Vec<(Vec<SliceBranch>, bool)> = Vec::new();
+
+    let push_stmt = |stmt: SliceStmt, root: &mut Vec<SliceStmt>, stack: &mut [(Vec<SliceBranch>, bool)]| {
+        if let Some((branches, _)) = stack.last_mut() {
+            if let Some(br) = branches.last_mut() {
+                br.body.push(stmt);
+                return;
+            }
+        }
+        root.push(stmt);
+    };
+
+    for raw_line in &sec.lines {
+        let code = raw_line.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let low = code.to_ascii_lowercase();
+        if let Some(rest) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(code, "if")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            let expr_low = rest.trim().to_ascii_lowercase();
+            let is_boilerplate = crate::domain::scope_tree::is_boilerplate_component_guard(&expr_low)
+                || expr_low.contains("resourcemergedskeleton");
+            stack.push((
+                vec![SliceBranch {
+                    header: code.to_string(),
+                    body: Vec::new(),
+                }],
+                is_boilerplate,
+            ));
+            continue;
+        }
+        if strip_elif_condition(code).is_some() {
+            if let Some((branches, is_bp)) = stack.last_mut() {
+                *is_bp = false;
+                branches.push(SliceBranch {
+                    header: code.to_string(),
+                    body: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if low == "else" {
+            if let Some((branches, is_bp)) = stack.last_mut() {
+                *is_bp = false;
+                branches.push(SliceBranch {
+                    header: "else".to_string(),
+                    body: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if low == "endif" {
+            if let Some((branches, is_boilerplate)) = stack.pop() {
+                push_stmt(
+                    SliceStmt::IfChain {
+                        branches,
+                        is_boilerplate,
+                    },
+                    &mut root,
+                    &mut stack,
+                );
+            }
+            continue;
+        }
+
+        if let Some((filter_name, f_low, res_ref)) = parse_filter_ref_line(raw_line) {
+            if f_low.starts_with("filtersibling_")
+                || res_ref.eq_ignore_ascii_case("null")
+                || res_ref.contains('\\')
+                || res_ref.contains('/')
+            {
+                continue;
+            }
+            if let Some(f_sec) = doc.get_section(&filter_name) {
+                if let (Some(fmt), Some(dh)) = (f_sec.get_value_ref("match_format"), f_sec.get_value_ref("match_dhash"))
+                {
+                    push_stmt(
+                        SliceStmt::FilterBind {
+                            line: code.to_string(),
+                            fmt_u: fmt.trim().to_ascii_uppercase(),
+                            dh_l: dh.trim().to_ascii_lowercase(),
+                        },
+                        &mut root,
+                        &mut stack,
+                    );
+                }
+            }
+        }
+    }
+    while let Some((branches, is_boilerplate)) = stack.pop() {
+        push_stmt(
+            SliceStmt::IfChain {
+                branches,
+                is_boilerplate,
+            },
+            &mut root,
+            &mut stack,
+        );
+    }
+
+    fn emit_sliced(
+        stmts: &[SliceStmt],
+        target_fmt_u: &str,
+        target_dh_l: &str,
+        indent_level: usize,
+        out: &mut Vec<String>,
+    ) {
+        let indent = "    ".repeat(indent_level);
+        for stmt in stmts {
+            match stmt {
+                SliceStmt::FilterBind { line, fmt_u, dh_l } => {
+                    if fmt_u == target_fmt_u && dh_l == target_dh_l {
+                        out.push(format!("{indent}{line}"));
+                    }
+                }
+                SliceStmt::IfChain {
+                    branches,
+                    is_boilerplate,
+                } => {
+                    if *is_boilerplate && branches.len() == 1 {
+                        emit_sliced(&branches[0].body, target_fmt_u, target_dh_l, indent_level, out);
+                        continue;
+                    }
+                    let rendered: Vec<Vec<String>> = branches
+                        .iter()
+                        .map(|br| {
+                            let mut buf = Vec::new();
+                            emit_sliced(&br.body, target_fmt_u, target_dh_l, indent_level + 1, &mut buf);
+                            buf
+                        })
+                        .collect();
+                    let Some(last_non_empty) = rendered.iter().rposition(|b| !b.is_empty()) else {
+                        continue;
+                    };
+                    for idx in 0..=last_non_empty {
+                        out.push(format!("{indent}{}", branches[idx].header));
+                        out.extend(rendered[idx].iter().cloned());
+                    }
+                    out.push(format!("{indent}endif"));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    emit_sliced(&root, target_fmt_u, target_dh_l, 0, &mut out);
+    out
+}
+
 pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_package(
     workspace: &mut PackageWorkspace,
     configs: &HashMap<String, CharacterConfig>,
@@ -2663,16 +2978,26 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
     #[derive(Clone)]
     struct SiblingDHashSource {
         src_doc_idx: usize,
+        src_sec_idx: usize,
         abs_file: std::path::PathBuf,
         canonical_file: std::path::PathBuf,
         match_confidence: Option<String>,
         default_active: bool,
+        is_conditional: bool,
+    }
+
+    struct SourceDocEdits {
+        namespace: String,
+        injected_namespace: bool,
+        used_names: HashSet<String>,
+        cl_by_key: HashMap<(String, String), String>,
+        added_commandlists: Vec<crate::domain::cst::IniCstSection>,
     }
 
     // 1. Build a package-wide catalog of (FORMAT_UPPER, dhash_lower) -> sibling texture files
     //    from all converted `ps-t[Filter*] = ref Resource*` bindings in component sections,
-    //    tracking whether each binding's enclosing `if/elif/else` chain is active under the
-    //    sibling document's `[Constants]` initial values (e.g. color/outfit toggles like `$tex`).
+    //    tracking whether each binding is gated by any non-boilerplate `if/else if/elif/else`
+    //    condition as well as its active status under `[Constants]` initial values.
     let mut catalog: HashMap<(String, String), Vec<SiblingDHashSource>> = HashMap::new();
     let mut doc_comp_hashes: Vec<HashSet<String>> = vec![HashSet::new(); workspace.docs.len()];
     for (src_doc_idx, doc) in workspace.docs.iter().enumerate() {
@@ -2681,7 +3006,7 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
         }
         let const_vals = collect_constants_initial_values(&doc.ini);
         let mut seen_in_doc: HashMap<(String, String, std::path::PathBuf), usize> = HashMap::new();
-        for sec in &doc.ini.sections {
+        for (src_sec_idx, sec) in doc.ini.sections.iter().enumerate() {
             if sec.component_id().is_none() {
                 continue;
             }
@@ -2691,17 +3016,17 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                     doc_comp_hashes[src_doc_idx].insert(hl);
                 }
             }
-            // Stack entries: (branch_active, any_branch_taken_so_far, parent_active).
+            // Stack entries: (branch_active, any_branch_taken_so_far, parent_active, is_boilerplate).
             // Boilerplate runtime guards (`$mod_enabled`, `ResourceMergedSkeleton !== null`) are
-            // treated as active so we evaluate user toggle conditions nested inside them.
-            let mut cond_stack: Vec<(bool, bool, bool)> = Vec::new();
+            // treated as active and non-conditional so we evaluate user toggle conditions nested inside them.
+            let mut cond_stack: Vec<(bool, bool, bool, bool)> = Vec::new();
             for line in &sec.lines {
                 let code = line.split(';').next().unwrap_or("").trim();
                 let low = code.to_ascii_lowercase();
                 if let Some(rest) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(code, "if")
                     .filter(|r| r.starts_with(char::is_whitespace))
                 {
-                    let parent_active = cond_stack.last().is_none_or(|(act, _, _)| *act);
+                    let parent_active = cond_stack.last().is_none_or(|(act, _, _, _)| *act);
                     let expr_low = rest.trim().to_ascii_lowercase();
                     let is_boilerplate = crate::domain::scope_tree::is_boilerplate_component_guard(&expr_low)
                         || expr_low.contains("resourcemergedskeleton");
@@ -2711,13 +3036,12 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                         eval_simple_ini_cond(rest, &const_vals).unwrap_or(false)
                     };
                     let active = parent_active && cond_true;
-                    cond_stack.push((active, cond_true, parent_active));
+                    cond_stack.push((active, cond_true, parent_active, is_boilerplate));
                     continue;
                 }
-                if let Some(rest) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(code, "elif")
-                    .filter(|r| r.starts_with(char::is_whitespace))
-                {
-                    if let Some((active, any_taken, parent_active)) = cond_stack.last_mut() {
+                if let Some(rest) = strip_elif_condition(code) {
+                    if let Some((active, any_taken, parent_active, is_boilerplate)) = cond_stack.last_mut() {
+                        *is_boilerplate = false;
                         if *any_taken {
                             *active = false;
                         } else {
@@ -2731,7 +3055,8 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                     continue;
                 }
                 if low == "else" {
-                    if let Some((active, any_taken, parent_active)) = cond_stack.last_mut() {
+                    if let Some((active, any_taken, parent_active, is_boilerplate)) = cond_stack.last_mut() {
+                        *is_boilerplate = false;
                         *active = *parent_active && !*any_taken;
                         *any_taken = true;
                     }
@@ -2778,12 +3103,16 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                 let canonical_file = canonical_match_key(&abs_file);
                 let fmt_upper = fmt.trim().to_ascii_uppercase();
                 let dh_lower = dh.trim().to_ascii_lowercase();
-                let default_active = cond_stack.last().is_none_or(|(act, _, _)| *act);
+                let default_active = cond_stack.last().is_none_or(|(act, _, _, _)| *act);
+                let is_conditional = cond_stack.iter().any(|(_, _, _, is_bp)| !*is_bp);
                 let dedup_key = (fmt_upper.clone(), dh_lower.clone(), canonical_file.clone());
                 let entry_vec = catalog.entry((fmt_upper, dh_lower)).or_default();
                 if let Some(&existing_idx) = seen_in_doc.get(&dedup_key) {
                     if default_active {
                         entry_vec[existing_idx].default_active = true;
+                    }
+                    if is_conditional {
+                        entry_vec[existing_idx].is_conditional = true;
                     }
                     continue;
                 }
@@ -2794,10 +3123,12 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                 let new_idx = entry_vec.len();
                 entry_vec.push(SiblingDHashSource {
                     src_doc_idx,
+                    src_sec_idx,
                     abs_file,
                     canonical_file,
                     match_confidence,
                     default_active,
+                    is_conditional,
                 });
                 seen_in_doc.insert(dedup_key, new_idx);
             }
@@ -2809,29 +3140,24 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
     }
 
     let mut any_modified = false;
-    let mut dirty_docs = Vec::new();
+    let mut dirty_docs: BTreeSet<usize> = BTreeSet::new();
+    let mut source_edits: HashMap<usize, SourceDocEdits> = HashMap::new();
+    let package_root = workspace.root_dir.clone();
 
     // 2. For each document in the package (whether completely textureless like Zani `ALL/mod.ini`
-    //    or partially textured like `Denia Interface/mod.ini` missing Ult-form flashback textures
-    //    that previously came from sibling global overrides), bind matching missing sibling filters
-    //    into each active-draw component according to that document's own CharacterDHashIndex.
+    //    or `Denia Body_C/mod.ini`, or partially textured like `Denia Interface/mod.ini`), bind
+    //    missing sibling filters into each active-draw component according to that document's
+    //    own CharacterDHashIndex:
+    //    - Mode A (static single texture, unconditional): emit `ResourceSiblingTexture*` +
+    //      `FilterSibling_*` in the target INI only (zero mutation on source INI).
+    //    - Mode B (dynamic/conditional toggle binding from a single authoritative source INI):
+    //      extract `[CommandListSiblingDHash_<dh8>]` in the source INI, ensure deterministic
+    //      `namespace`, and invoke `run = CommandList\<ns>\CommandListSiblingDHash_<dh8>` from
+    //      the target component (preserving 100% of live key toggles with zero VRAM duplication).
     for (target_idx, target_chars) in doc_chars.iter().enumerate().take(workspace.docs.len()) {
         if workspace.docs[target_idx].read_error.is_some() || target_chars.is_empty() {
             continue;
         }
-        let _target_is_textureless = !workspace.docs[target_idx].ini.sections.iter().any(|s| {
-            let low = s.name.to_ascii_lowercase();
-            (s.get_value_ref("match_dhash").is_some()
-                && low.starts_with("filter")
-                && !low.starts_with("filtersibling_"))
-                || low
-                    .strip_prefix("textureoverride")
-                    .is_some_and(|rest| rest.contains("texture"))
-                || (s.component_id().is_some()
-                    && s.lines.iter().any(|l| {
-                        parse_filter_ref_line(l).is_some_and(|(_, f_low, _)| !f_low.starts_with("filtersibling_"))
-                    }))
-        });
 
         struct InjectionPlan {
             comp_sec_idx: usize,
@@ -2863,10 +3189,10 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
             let Some((prefix, cid)) = crate::domain::cst::IniCstSection::parse_component_header(&comp_sec.name) else {
                 continue;
             };
-            let has_existing_sibling_filter = comp_sec
-                .lines
-                .iter()
-                .any(|l| parse_filter_ref_line(l).is_some_and(|(_, f_low, _)| f_low.starts_with("filtersibling_")));
+            let has_existing_sibling_filter = comp_sec.lines.iter().any(|l| {
+                parse_filter_ref_line(l).is_some_and(|(_, f_low, _)| f_low.starts_with("filtersibling_"))
+                    || parse_sibling_dhash_run_target(l).is_some()
+            });
             if !has_existing_sibling_filter
                 && !component_uses_texture_override_triggers(&workspace.docs[target_idx].ini, comp_sec)
             {
@@ -2881,7 +3207,7 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
             };
 
             // Track already-bound (FORMAT_UPPER, dhash_lower) in this component for strict idempotency,
-            // and place any newly added bindings right after the last existing sibling filter line.
+            // covering both local `ps-t[Filter*]` and cross-namespace `run = CommandList\...\CommandListSiblingDHash_*`.
             let mut already_bound: HashSet<(String, String)> = HashSet::new();
             for (line_idx, line) in comp_sec.lines.iter().enumerate() {
                 if let Some((f_raw, f_low, _)) = parse_filter_ref_line(line) {
@@ -2894,6 +3220,30 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                             (f_sec.get_value_ref("match_format"), f_sec.get_value_ref("match_dhash"))
                         {
                             already_bound.insert((fmt.trim().to_ascii_uppercase(), dh.trim().to_ascii_lowercase()));
+                        }
+                    }
+                } else if let Some(run_target) = parse_sibling_dhash_run_target(line) {
+                    insert_idx = line_idx + 1;
+                    indent = leading_whitespace(line).to_string();
+                    if let Some((dest_f, dest_s)) = workspace.graph.resolve_run(target_idx, run_target) {
+                        if let Some(dest_doc) = workspace.docs.get(dest_f) {
+                            if let Some(dest_sec) = dest_doc.ini.sections.get(dest_s) {
+                                for cl_line in &dest_sec.lines {
+                                    if let Some((f_raw, _, _)) = parse_filter_ref_line(cl_line) {
+                                        if let Some(f_sec) = dest_doc.ini.get_section(&f_raw) {
+                                            if let (Some(fmt), Some(dh)) = (
+                                                f_sec.get_value_ref("match_format"),
+                                                f_sec.get_value_ref("match_dhash"),
+                                            ) {
+                                                already_bound.insert((
+                                                    fmt.trim().to_ascii_uppercase(),
+                                                    dh.trim().to_ascii_lowercase(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2976,69 +3326,201 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                 if external.is_empty() {
                     continue;
                 }
+
                 let unique_files: HashSet<&std::path::PathBuf> = external.iter().map(|s| &s.canonical_file).collect();
-                let src = if unique_files.len() == 1 {
-                    external[0]
-                } else {
-                    // When multiple texture files exist for the same dHash inside a SINGLE sibling
-                    // document (e.g. color/outfit toggles like `if $tex == 0 ... elif $tex == 1`),
-                    // select the branch active under that sibling's `[Constants]` defaults (falling
-                    // back to the first declared branch) so D/N/L variants stay coherent.
-                    let unique_docs: HashSet<usize> = external.iter().map(|s| s.src_doc_idx).collect();
-                    if unique_docs.len() != 1 {
+                let unique_docs: HashSet<usize> = external.iter().map(|s| s.src_doc_idx).collect();
+                let any_conditional = external.iter().any(|s| s.is_conditional);
+
+                if !any_conditional {
+                    // Mode A: unconditional binding (single texture, or per-submesh rebinding within
+                    // a single source doc where there is no runtime toggle). Multi-source conflicts
+                    // across distinct docs with different files are skipped.
+                    if unique_files.len() > 1 && unique_docs.len() != 1 {
+                        warn!(
+                            "Skipping ambiguous sibling dHash ({}, {}) with {} distinct source docs",
+                            fmt_u,
+                            dh_l,
+                            unique_docs.len()
+                        );
                         continue;
                     }
-                    external
+                    let src = external
                         .iter()
                         .copied()
                         .find(|s| s.default_active)
-                        .unwrap_or(external[0])
-                };
-
-                let res_name = if let Some(existing) = res_by_file.get(&src.canonical_file) {
-                    existing.clone()
-                } else {
-                    let mut candidate = format!("ResourceSiblingTexture{next_res_id}");
-                    while !used_names.insert(candidate.to_ascii_lowercase()) {
+                        .unwrap_or(external[0]);
+                    let res_name = if let Some(existing) = res_by_file.get(&src.canonical_file) {
+                        existing.clone()
+                    } else {
+                        let mut candidate = format!("ResourceSiblingTexture{next_res_id}");
+                        while !used_names.insert(candidate.to_ascii_lowercase()) {
+                            next_res_id += 1;
+                            candidate = format!("ResourceSiblingTexture{next_res_id}");
+                        }
                         next_res_id += 1;
-                        candidate = format!("ResourceSiblingTexture{next_res_id}");
+                        let rel_path = relative_forward_path(&target_mod_dir, &src.abs_file);
+                        let mut res_sec = crate::domain::cst::IniCstSection::new(&candidate);
+                        res_sec.lines = vec![format!("filename = {rel_path}")];
+                        pending_sections.push(res_sec);
+                        res_by_file.insert(src.canonical_file.clone(), candidate.clone());
+                        candidate
+                    };
+
+                    let base_filter = format!("FilterSibling_{}", &dh_l[..dh_l.len().min(8)]);
+                    let mut filter_name = base_filter.clone();
+                    let mut suffix = 2usize;
+                    while !used_names.insert(filter_name.to_ascii_lowercase()) {
+                        filter_name = format!("{base_filter}_{suffix}");
+                        suffix += 1;
                     }
-                    next_res_id += 1;
-                    let rel_path = relative_forward_path(&target_mod_dir, &src.abs_file);
-                    let mut res_sec = crate::domain::cst::IniCstSection::new(&candidate);
-                    res_sec.lines = vec![format!("filename = {rel_path}")];
-                    pending_sections.push(res_sec);
-                    res_by_file.insert(src.canonical_file.clone(), candidate.clone());
-                    candidate
-                };
 
-                let base_filter = format!("FilterSibling_{}", &dh_l[..dh_l.len().min(8)]);
-                let mut filter_name = base_filter.clone();
-                let mut suffix = 2usize;
-                while !used_names.insert(filter_name.to_ascii_lowercase()) {
-                    filter_name = format!("{base_filter}_{suffix}");
-                    suffix += 1;
-                }
+                    let mut filter_lines = vec![format!("match_format = {fmt_u}"), format!("match_dhash = {dh_l}")];
+                    let src_bps = src
+                        .match_confidence
+                        .as_deref()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|v| (v * 10000.0).round() as u16);
+                    let final_bps = match (target_conf_bps, src_bps) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    if let Some(bps) = final_bps {
+                        filter_lines.push(format!("match_confidence = {:.2}", bps as f64 / 10000.0));
+                    }
+                    let mut filter_sec = crate::domain::cst::IniCstSection::new(&filter_name);
+                    filter_sec.lines = filter_lines;
+                    pending_sections.push(filter_sec);
+                    bind_lines.push(format!("{indent}ps-t[{filter_name}] = ref {res_name}"));
+                    already_bound.insert((fmt_u, dh_l));
+                } else {
+                    // Mode B: dynamic/conditional toggle binding — delegate via source-side CommandList.
+                    if unique_docs.len() != 1 {
+                        warn!(
+                            "Skipping ambiguous sibling dHash ({}, {}) with {} distinct source docs",
+                            fmt_u,
+                            dh_l,
+                            unique_docs.len()
+                        );
+                        continue;
+                    }
+                    let src_doc_idx = external[0].src_doc_idx;
+                    let src_doc = &workspace.docs[src_doc_idx];
 
-                let mut filter_lines = vec![format!("match_format = {fmt_u}"), format!("match_dhash = {dh_l}")];
-                let src_bps = src
-                    .match_confidence
-                    .as_deref()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .map(|v| (v * 10000.0).round() as u16);
-                let final_bps = match (target_conf_bps, src_bps) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-                if let Some(bps) = final_bps {
-                    filter_lines.push(format!("match_confidence = {:.2}", bps as f64 / 10000.0));
+                    let mut seen_secs = HashSet::new();
+                    let mut sliced_lines = Vec::new();
+                    for s in &external {
+                        if seen_secs.insert(s.src_sec_idx) {
+                            let part = slice_section_for_dhash(&src_doc.ini, s.src_sec_idx, &fmt_u, &dh_l);
+                            if !part.is_empty() {
+                                sliced_lines = part;
+                                break;
+                            }
+                        }
+                    }
+                    // Deduplicate any same-branch filter rebindings (originally separated by submesh
+                    // `drawindexed` calls) so `[CommandListSiblingDHash_*]` never violates the
+                    // single-binding-per-active-branch invariant.
+                    if !sliced_lines.is_empty() {
+                        let scope = ScopeTree::parse(&sliced_lines);
+                        let mut seen_by_filter: HashMap<String, Vec<usize>> = HashMap::new();
+                        let mut keep = vec![true; sliced_lines.len()];
+                        for (idx, line) in sliced_lines.iter().enumerate() {
+                            if let Some((_, f_low, _)) = parse_filter_ref_line(line) {
+                                let bucket = seen_by_filter.entry(f_low).or_default();
+                                if bucket.iter().any(|&prev_idx| scope.same_branch(prev_idx, idx)) {
+                                    keep[idx] = false;
+                                } else {
+                                    bucket.push(idx);
+                                }
+                            }
+                        }
+                        let mut kept_lines = Vec::with_capacity(sliced_lines.len());
+                        for (idx, line) in sliced_lines.into_iter().enumerate() {
+                            if keep[idx] {
+                                kept_lines.push(line);
+                            }
+                        }
+                        sliced_lines = kept_lines;
+                    }
+                    if sliced_lines.is_empty() {
+                        continue;
+                    }
+
+                    let edits = source_edits.entry(src_doc_idx).or_insert_with(|| {
+                        let existing_ns = extract_doc_namespace_raw(&src_doc.ini);
+                        let (namespace, injected_namespace) = match existing_ns {
+                            Some(ns) => (ns, false),
+                            None => (
+                                build_deterministic_sibling_namespace(
+                                    &package_root,
+                                    &src_doc.path,
+                                    &doc_comp_hashes[src_doc_idx],
+                                ),
+                                true,
+                            ),
+                        };
+                        let mut cl_by_key = HashMap::new();
+                        for sec in &src_doc.ini.sections {
+                            if sec.name.to_ascii_lowercase().starts_with("commandlistsiblingdhash_") {
+                                for cl_line in &sec.lines {
+                                    if let Some((f_raw, _, _)) = parse_filter_ref_line(cl_line) {
+                                        if let Some(f_sec) = src_doc.ini.get_section(&f_raw) {
+                                            if let (Some(f), Some(d)) = (
+                                                f_sec.get_value_ref("match_format"),
+                                                f_sec.get_value_ref("match_dhash"),
+                                            ) {
+                                                cl_by_key
+                                                    .entry((
+                                                        f.trim().to_ascii_uppercase(),
+                                                        d.trim().to_ascii_lowercase(),
+                                                    ))
+                                                    .or_insert_with(|| sec.name.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        SourceDocEdits {
+                            namespace,
+                            injected_namespace,
+                            used_names: src_doc
+                                .ini
+                                .sections
+                                .iter()
+                                .map(|s| s.name.to_ascii_lowercase())
+                                .collect(),
+                            cl_by_key,
+                            added_commandlists: Vec::new(),
+                        }
+                    });
+
+                    let cl_name = if let Some(existing_cl) = edits.cl_by_key.get(&(fmt_u.clone(), dh_l.clone())) {
+                        existing_cl.clone()
+                    } else {
+                        let base_cl = format!("CommandListSiblingDHash_{}", &dh_l[..dh_l.len().min(8)]);
+                        let mut candidate = base_cl.clone();
+                        let mut suffix = 2usize;
+                        while !edits.used_names.insert(candidate.to_ascii_lowercase()) {
+                            candidate = format!("{base_cl}_{suffix}");
+                            suffix += 1;
+                        }
+                        let mut cl_sec = crate::domain::cst::IniCstSection::new(&candidate);
+                        cl_sec.lines = sliced_lines;
+                        edits.added_commandlists.push(cl_sec);
+                        edits.cl_by_key.insert((fmt_u.clone(), dh_l.clone()), candidate.clone());
+                        candidate
+                    };
+
+                    let cl_leaf = cl_name
+                        .strip_prefix("CommandList")
+                        .or_else(|| cl_name.strip_prefix("commandlist"))
+                        .unwrap_or(&cl_name);
+                    bind_lines.push(format!("{indent}run = CommandList\\{}\\{cl_leaf}", edits.namespace));
+                    already_bound.insert((fmt_u, dh_l));
                 }
-                let mut filter_sec = crate::domain::cst::IniCstSection::new(&filter_name);
-                filter_sec.lines = filter_lines;
-                pending_sections.push(filter_sec);
-                bind_lines.push(format!("{indent}ps-t[{filter_name}] = ref {res_name}"));
             }
 
             if !bind_lines.is_empty() {
@@ -3100,9 +3582,37 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
             workspace.docs[target_idx].ini = comp_doc;
             workspace.docs[target_idx].mark_ini_modified();
             workspace.docs[target_idx].record_applied_fixer("DHashConvertFixer");
-            dirty_docs.push(target_idx);
+            dirty_docs.insert(target_idx);
             any_modified = true;
         }
+    }
+
+    // 3. Apply accumulated source-side namespace & `[CommandListSiblingDHash_*]` additions.
+    for (src_doc_idx, edits) in source_edits {
+        if !edits.injected_namespace && edits.added_commandlists.is_empty() {
+            continue;
+        }
+        let doc = &mut workspace.docs[src_doc_idx];
+        if edits.injected_namespace {
+            insert_namespace_pre_line(&mut doc.ini, &edits.namespace);
+        }
+        if !edits.added_commandlists.is_empty() {
+            let insert_at = doc
+                .ini
+                .sections
+                .iter()
+                .rposition(|s| {
+                    let low = s.name.to_ascii_lowercase();
+                    s.component_id().is_some() || low.starts_with("commandlist")
+                })
+                .map(|i| i + 1)
+                .unwrap_or(doc.ini.sections.len());
+            doc.ini.sections.splice(insert_at..insert_at, edits.added_commandlists);
+        }
+        doc.mark_ini_modified();
+        doc.record_applied_fixer("DHashConvertFixer");
+        dirty_docs.insert(src_doc_idx);
+        any_modified = true;
     }
 
     for doc_idx in dirty_docs {
@@ -3125,4 +3635,308 @@ pub(crate) fn run_package_cross_file_dhash_passes(
     let sibling_propagated =
         propagate_sibling_dhash_filters_to_textureless_components_in_package(workspace, configs, doc_chars);
     hoisted || converted_cls || migrated_latches || propagated || sibling_propagated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_simple_ini_cond_handles_negation_and_malformed_parens_without_stack_overflow() {
+        let vars = HashMap::from([("$a".to_string(), 1.0), ("$b".to_string(), 2.0)]);
+
+        assert_eq!(eval_simple_ini_cond("!($a == 1 && $b == 2)", &vars), Some(false));
+        assert_eq!(eval_simple_ini_cond("!($a == 1 && $b == 3)", &vars), Some(true));
+        assert_eq!(eval_simple_ini_cond("($a == 1 && $b == 2", &vars), None);
+        assert_eq!(eval_simple_ini_cond("$a == 1) && $b == 2", &vars), None);
+        assert_eq!(eval_simple_ini_cond("($a == 1 && $b == 2) == 1", &vars), None);
+        assert_eq!(
+            eval_simple_ini_cond("($a == 1 || $b == 9) && ($b == 2)", &vars),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn slice_section_for_dhash_preserves_else_if_and_unwraps_boilerplate() {
+        let ini_text = "\
+[TextureOverrideComponent2]
+hash = 89d30421
+if $mod_enabled
+    handling = skip
+    if $H == 0
+        ps-t[Filter_H] = ref ResH0
+    endif
+    if $H == -1
+        ps-t[Filter_H] = ref ResH1
+    endif
+    if $swapvar_A == 0
+        ps-t[Filter_Other] = ref ResOther
+    else if $swapvar_A == 1
+        ps-t[Filter_Body] = ref ResBody1
+    else
+        ps-t[Filter_Body] = ref ResBody2
+    endif
+    drawindexed = 100, 0, 0
+endif
+
+[Filter_H]
+match_format = BC7_TYPELESS
+match_dhash = 57eaedb200000001
+
+[Filter_Body]
+match_format = BC7_TYPELESS
+match_dhash = 11e425eeb56874ec
+
+[Filter_Other]
+match_format = BC3_TYPELESS
+match_dhash = c18440000dc0c048
+";
+        let doc = IniCstDocument::parse(ini_text);
+
+        let sliced_h = slice_section_for_dhash(&doc, 0, "BC7_TYPELESS", "57eaedb200000001");
+        assert_eq!(
+            sliced_h,
+            vec![
+                "if $H == 0",
+                "    ps-t[Filter_H] = ref ResH0",
+                "endif",
+                "if $H == -1",
+                "    ps-t[Filter_H] = ref ResH1",
+                "endif",
+            ]
+        );
+
+        let sliced_body = slice_section_for_dhash(&doc, 0, "BC7_TYPELESS", "11e425eeb56874ec");
+        assert_eq!(
+            sliced_body,
+            vec![
+                "if $swapvar_A == 0",
+                "else if $swapvar_A == 1",
+                "    ps-t[Filter_Body] = ref ResBody1",
+                "else",
+                "    ps-t[Filter_Body] = ref ResBody2",
+                "endif",
+            ]
+        );
+    }
+
+    #[test]
+    fn propagate_sibling_dhash_hybrid_static_dynamic_conflict_and_idempotency() {
+        use crate::config::{Replacement, TextureNode};
+        use crate::domain::options::FixerOptions;
+        use crate::domain::package::ModPackage;
+        use crate::domain::package_workspace::PackageWorkspace;
+        use crate::fixers::slot_fix::SlotFixSession;
+
+        let base = std::env::temp_dir().join(format!(
+            "wuwa_hybrid_sibling_dhash_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let body_c_dir = base.join("Body_C");
+        let body_1_dir = base.join("Body_1");
+        let body_2_dir = base.join("Body_2");
+        std::fs::create_dir_all(body_1_dir.join("Textures")).unwrap();
+        std::fs::create_dir_all(body_2_dir.join("Textures")).unwrap();
+        std::fs::create_dir_all(&body_c_dir).unwrap();
+
+        // Create real dummy DDS files so `abs_file.is_file()` succeeds.
+        std::fs::write(body_1_dir.join("Textures/static.dds"), b"DDS ").unwrap();
+        std::fs::write(body_1_dir.join("Textures/dyn0.dds"), b"DDS ").unwrap();
+        std::fs::write(body_1_dir.join("Textures/dyn1.dds"), b"DDS ").unwrap();
+        std::fs::write(body_1_dir.join("Textures/conflict_a.dds"), b"DDS ").unwrap();
+        std::fs::write(body_2_dir.join("Textures/conflict_b.dds"), b"DDS ").unwrap();
+
+        let body_c_ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+
+[CommandListCleanupSharedResources]
+post ps-t0 = null
+
+[TextureOverrideComponent0]
+hash = 8287b2f2
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+";
+        let body_1_ini = "\
+; WWMI BETA-8 INI
+[Constants]
+global persist $swapvar_A = 0
+
+[TextureOverrideComponent0]
+hash = 89d30421
+if $mod_enabled
+    handling = skip
+    ps-t[FilterStatic] = ref ResStatic
+    if $swapvar_A == 0
+        ps-t[FilterDyn] = ref ResDyn0
+    else if $swapvar_A == 1
+        ps-t[FilterDyn] = ref ResDyn1
+    endif
+    ps-t[FilterConflict] = ref ResConflictA
+    drawindexed = 100, 0, 0
+endif
+
+[FilterStatic]
+match_format = BC7_UNORM_SRGB
+match_dhash = aaaa1111bbbb2222
+
+[FilterDyn]
+match_format = BC7_UNORM_SRGB
+match_dhash = 11e425eeb56874ec
+
+[FilterConflict]
+match_format = BC3_UNORM
+match_dhash = cccc3333dddd4444
+
+[ResStatic]
+filename = Textures/static.dds
+
+[ResDyn0]
+filename = Textures/dyn0.dds
+
+[ResDyn1]
+filename = Textures/dyn1.dds
+
+[ResConflictA]
+filename = Textures/conflict_a.dds
+";
+        let body_2_ini = "\
+[TextureOverrideComponent0]
+hash = 6b2be47e
+if $mod_enabled
+    handling = skip
+    ps-t[FilterConflictB] = ref ResConflictB
+    drawindexed = 100, 0, 0
+endif
+
+[FilterConflictB]
+match_format = BC3_UNORM
+match_dhash = cccc3333dddd4444
+
+[ResConflictB]
+filename = Textures/conflict_b.dds
+";
+        let p_c = body_c_dir.join("mod.ini");
+        let p_1 = body_1_dir.join("mod.ini");
+        let p_2 = body_2_dir.join("mod.ini");
+        std::fs::write(&p_c, body_c_ini).unwrap();
+        std::fs::write(&p_1, body_1_ini).unwrap();
+        std::fs::write(&p_2, body_2_ini).unwrap();
+
+        let configs = HashMap::from([(
+            "Denia".to_string(),
+            CharacterConfig {
+                main_hashes: vec![Replacement {
+                    old: vec!["8287b2f2".to_string()],
+                    new: "8287b2f2".to_string(),
+                }],
+                textures: HashMap::from([
+                    (
+                        "11111111".to_string(),
+                        TextureNode {
+                            meta: Some(crate::config::TextureMeta {
+                                id: vec![0],
+                                ..Default::default()
+                            }),
+                            dh: vec![DHashEntry::parse("aaaa1111bbbb2222:7s").unwrap()],
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "22222222".to_string(),
+                        TextureNode {
+                            meta: Some(crate::config::TextureMeta {
+                                id: vec![0],
+                                ..Default::default()
+                            }),
+                            dh: vec![DHashEntry::parse("11e425eeb56874ec:7s").unwrap()],
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "33333333".to_string(),
+                        TextureNode {
+                            meta: Some(crate::config::TextureMeta {
+                                id: vec![0],
+                                ..Default::default()
+                            }),
+                            dh: vec![DHashEntry::parse("cccc3333dddd4444:3u").unwrap()],
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+        )]);
+
+        let pkg = ModPackage {
+            root_dir: base.clone(),
+            ini_files: vec![p_c.clone(), p_1.clone(), p_2.clone()],
+        };
+        let mut opts = FixerOptions::default();
+        opts.enable_dhash_convert = true;
+        let shared = Arc::new(HashMap::new());
+        let dhash_indices = Arc::new(HashMap::from([(
+            "Denia".to_string(),
+            Arc::new(CharacterDHashIndex::build(configs.get("Denia").unwrap(), &shared)),
+        )]));
+        let slot_session = SlotFixSession::default();
+        let mut ws = PackageWorkspace::load(&pkg, opts, None, &slot_session, shared, dhash_indices);
+        let doc_chars = vec![
+            vec!["Denia".to_string()],
+            vec!["Denia".to_string()],
+            vec!["Denia".to_string()],
+        ];
+
+        // First pass: Mode A (static), Mode B (dynamic), and conflict skip.
+        let modified =
+            propagate_sibling_dhash_filters_to_textureless_components_in_package(&mut ws, &configs, &doc_chars);
+        assert!(
+            modified,
+            "first pass must propagate static and dynamic sibling bindings"
+        );
+
+        let target_text = ws.docs[0].ini.to_string();
+        let src1_text = ws.docs[1].ini.to_string();
+        let src2_text = ws.docs[2].ini.to_string();
+
+        // Mode A: static texture emitted directly on target via FilterSibling_ / ResourceSiblingTexture0.
+        assert!(target_text.contains("[FilterSibling_aaaa1111]"));
+        assert!(target_text.contains("ps-t[FilterSibling_aaaa1111] = ref ResourceSiblingTexture0"));
+        assert!(!src1_text.contains("CommandListSiblingDHash_aaaa1111"));
+
+        // Mode B: dynamic toggle delegated via source-side CommandListSiblingDHash_11e425ee + namespace.
+        assert!(src1_text.contains("namespace = SiblingDHash\\Body_1_"));
+        assert!(src1_text.contains("[CommandListSiblingDHash_11e425ee]"));
+        assert!(src1_text.contains("else if $swapvar_A == 1"));
+        assert!(target_text.contains("run = CommandList\\SiblingDHash\\Body_1_"));
+        assert!(target_text.contains("\\SiblingDHash_11e425ee"));
+        assert!(
+            !target_text.contains("dyn0.dds"),
+            "Mode B must not duplicate dynamic textures"
+        );
+
+        // Multi-source conflict (`cccc3333dddd4444` in both Body_1 and Body_2): skipped cleanly.
+        assert!(!target_text.contains("cccc3333"));
+        assert!(!src1_text.contains("CommandListSiblingDHash_cccc3333"));
+        assert_eq!(src2_text, body_2_ini, "untouched sibling doc must not be modified");
+
+        // Second pass: strict idempotency (no-op).
+        let modified_again =
+            propagate_sibling_dhash_filters_to_textureless_components_in_package(&mut ws, &configs, &doc_chars);
+        assert!(!modified_again, "second pass must be strictly idempotent");
+        assert_eq!(ws.docs[0].ini.to_string(), target_text);
+        assert_eq!(ws.docs[1].ini.to_string(), src1_text);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -767,6 +767,64 @@ fn recompute_legacy_check_slot_requirements(
     (keep_slots, preserve_all_ps_t)
 }
 
+fn is_submesh_draw_boundary(line: &str) -> bool {
+    let trimmed = line.trim_start().trim_start_matches(';').trim_start();
+    trimmed
+        .get(..11)
+        .is_some_and(|head| head.eq_ignore_ascii_case("drawindexed"))
+        && trimmed
+            .as_bytes()
+            .get(11)
+            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'=')
+}
+
+/// Removes earlier `ps-t[Filter*]` bindings that are shadowed by a later binding to the exact
+/// same filter key in the same active control-flow branch with no intervening draw boundary.
+/// Preserves 3DMigoto last-write-wins semantics while satisfying the single-binding invariant
+/// (e.g. when a mod contains both a leftover RabbitFX TSR assignment and an explicit `ps-t[Filter*]`).
+fn dedup_same_branch_filter_bindings(lines: &mut Vec<String>) -> bool {
+    let scope = crate::domain::scope_tree::ScopeTree::parse(lines);
+    let mut seen_by_filter_key: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut to_drop: HashSet<usize> = HashSet::new();
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        let (Some(k), _, _) = crate::infra::ini_syntax::parse_line_ref(line) else {
+            continue;
+        };
+        let key_low = k.trim().to_ascii_lowercase();
+        let Some(filter_name) = key_low.strip_prefix("ps-t[").and_then(|s| s.strip_suffix(']')) else {
+            continue;
+        };
+        if filter_name.trim().is_empty() {
+            continue;
+        }
+        let bucket = seen_by_filter_key.entry(key_low).or_default();
+        for &prev_idx in bucket.iter() {
+            if !to_drop.contains(&prev_idx)
+                && scope.same_branch(prev_idx, line_idx)
+                && !lines[(prev_idx + 1)..line_idx]
+                    .iter()
+                    .any(|l| is_submesh_draw_boundary(l))
+            {
+                to_drop.insert(prev_idx);
+            }
+        }
+        bucket.push(line_idx);
+    }
+
+    if to_drop.is_empty() {
+        return false;
+    }
+
+    let mut idx = 0usize;
+    lines.retain(|_| {
+        let keep = !to_drop.contains(&idx);
+        idx += 1;
+        keep
+    });
+    true
+}
+
 fn apply_conversion_plan(
     ini: &mut IniCstDocument,
     config: &CharacterConfig,
@@ -796,8 +854,11 @@ fn apply_conversion_plan(
                 // RabbitFX takes precedence over Pattern B when targeting the same source line.
                 replacements.extend(p.line_replacements.iter().map(|(&idx, v)| (idx, v.clone())));
             }
-            let (new_lines, sec_modified) =
+            let (mut new_lines, mut sec_modified) =
                 crate::domain::scope_tree::apply_section_patch(&sec.lines, &drop_set, &replacements);
+            if dedup_same_branch_filter_bindings(&mut new_lines) {
+                sec_modified = true;
+            }
             if sec_modified {
                 sec.lines = new_lines;
                 modified = true;
@@ -905,4 +966,50 @@ fn apply_conversion_plan(
     }
 
     modified
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::dedup_same_branch_filter_bindings;
+
+    #[test]
+    fn dedup_drops_shadowed_same_branch_filter_and_keeps_distinct_branches_or_draws() {
+        let mut lines: Vec<String> = vec![
+            "run = CommandListTriggerResourceOverrides",
+            "ps-t[FilterTexture1] = ref ResourceTexture1",
+            "ps-t[FilterTexture0] = ref ResourceTexture0",
+            "run = CommandListOverrideSharedResources",
+            "ps-t[FilterTexture0] = ref ResourceTexture0",
+            "drawindexed = 100, 0, 0",
+            "ps-t[FilterTexture0] = ref ResourceTexture0Alt",
+            "if $toggle == 1",
+            "    ps-t[FilterTexture2] = ref ResourceA",
+            "else",
+            "    ps-t[FilterTexture2] = ref ResourceB",
+            "endif",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert!(dedup_same_branch_filter_bindings(&mut lines));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.trim().starts_with("ps-t[FilterTexture0]"))
+                .count(),
+            2,
+            "should keep one binding before drawindexed and one after drawindexed: {:?}",
+            lines
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.trim().starts_with("ps-t[FilterTexture2]"))
+                .count(),
+            2,
+            "must preserve mutually exclusive branches"
+        );
+        assert!(!dedup_same_branch_filter_bindings(&mut lines));
+    }
 }
