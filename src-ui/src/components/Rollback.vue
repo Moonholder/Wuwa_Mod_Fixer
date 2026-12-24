@@ -7,7 +7,12 @@ import { useSettingsStore } from '../stores/settings'
 import { useAppStore } from '../stores/app'
 import { formatIpcError } from '../utils/errorFormat'
 import { formatBackupBytes, formatGroupKey } from '../utils/backupFormat'
-import type { BackupGroupPayload, PackageBackupSummaryPayload } from '../types/ipc'
+import type {
+  BackupGroupPayload,
+  PackageBackupSummaryPayload,
+  PackageRollbackResultPayload,
+  RollbackOverviewPayload,
+} from '../types/ipc'
 import RollbackPackageList from './rollback/RollbackPackageList.vue'
 import RollbackSessionList from './rollback/RollbackSessionList.vue'
 import RollbackAdvancedPanel from './rollback/RollbackAdvancedPanel.vue'
@@ -30,9 +35,14 @@ const pendingRollback = ref<string | null>(null)
 const loading = ref(false)
 const rollingBack = ref(false)
 const searchQuery = ref('')
-const backupSizeText = ref('')
+const backupSizeBytes = ref(0)
 const backupCount = ref(0)
 const cleanLoading = ref(false)
+let scanGeneration = 0
+
+const backupSizeText = computed(() =>
+  backupCount.value === 0 ? '' : formatBackupBytes(backupSizeBytes.value)
+)
 
 const isBusy = computed(() => loading.value || rollingBack.value || cleanLoading.value)
 
@@ -73,44 +83,47 @@ function setViewMode(mode: 'package' | 'session') {
   viewMode.value = mode
 }
 
-async function loadBackupSize() {
-  if (!settings.last_folder) {
-    backupSizeText.value = ''
-    backupCount.value = 0
-    return
-  }
-  try {
-    const [sizeBytes, count] = await invoke<[number, number]>('get_backup_size', { path: settings.last_folder })
-    backupCount.value = count
-    backupSizeText.value = count === 0 ? '' : formatBackupBytes(sizeBytes)
-  } catch {
-    backupSizeText.value = ''
-    backupCount.value = 0
+function normalizePathKey(p: string): string {
+  return p.replace(/[\\/]+/g, '/').toLowerCase()
+}
+
+function syncViewMode(autoSelectView: boolean) {
+  if (autoSelectView) {
+    viewMode.value = packageBackups.value.length > 1 ? 'package' : 'session'
+  } else if (viewMode.value === 'package' && packageBackups.value.length === 0 && backups.value.length > 0) {
+    viewMode.value = 'session'
+  } else if (packageBackups.value.length === 0 && backups.value.length === 0) {
+    viewMode.value = 'session'
   }
 }
 
 async function refreshBackups(autoSelectView = false) {
   pendingRollback.value = null
   pendingPackageRollback.value = null
-  if (!settings.last_folder) {
+  const gen = ++scanGeneration
+  const targetFolder = settings.last_folder
+  if (!targetFolder) {
     backups.value = []
     packageBackups.value = []
     selectedPackageGroup.value = {}
-    backupSizeText.value = ''
+    backupSizeBytes.value = 0
     backupCount.value = 0
     searchQuery.value = ''
     return
   }
   loading.value = true
   try {
-    const [sessionRes, pkgRes] = await Promise.all([
-      invoke<BackupGroupPayload[]>('scan_backups', { path: settings.last_folder }),
-      invoke<PackageBackupSummaryPayload[]>('scan_backups_by_package', { path: settings.last_folder }).catch(() => []),
-    ])
-    backups.value = Array.isArray(sessionRes)
-      ? sessionRes.sort((a, b) => (b.group_key || '').localeCompare(a.group_key || ''))
+    const overview = await invoke<RollbackOverviewPayload>('scan_rollback_overview', {
+      path: targetFolder,
+    })
+    if (gen !== scanGeneration) return
+
+    backups.value = Array.isArray(overview?.groups)
+      ? [...overview.groups].sort((a, b) => (b.group_key || '').localeCompare(a.group_key || ''))
       : []
-    packageBackups.value = Array.isArray(pkgRes) ? pkgRes : []
+    packageBackups.value = Array.isArray(overview?.packages) ? overview.packages : []
+    backupCount.value = overview?.total_backup_files ?? 0
+    backupSizeBytes.value = overview?.total_size_bytes ?? 0
 
     // Preserve user-selected group_key per package if that backup point still exists.
     const nextSelected: Record<string, string> = {}
@@ -120,26 +133,80 @@ async function refreshBackups(autoSelectView = false) {
       nextSelected[pkg.package_root] = stillValid ? prevKey : pkg.latest_group_key
     }
     selectedPackageGroup.value = nextSelected
-
-    if (autoSelectView) {
-      viewMode.value = packageBackups.value.length > 1 ? 'package' : 'session'
-    } else if (viewMode.value === 'package' && packageBackups.value.length === 0 && backups.value.length > 0) {
-      viewMode.value = 'session'
-    } else if (packageBackups.value.length === 0 && backups.value.length === 0) {
-      viewMode.value = 'session'
-    }
-
-    await loadBackupSize()
+    syncViewMode(autoSelectView)
   } catch {
+    if (gen !== scanGeneration) return
     backups.value = []
     packageBackups.value = []
+    backupSizeBytes.value = 0
+    backupCount.value = 0
   } finally {
-    loading.value = false
+    if (gen === scanGeneration) {
+      loading.value = false
+    }
   }
 }
 
 function selectPackageGroup(packageRoot: string, groupKey: string) {
   selectedPackageGroup.value = { ...selectedPackageGroup.value, [packageRoot]: groupKey }
+}
+
+function applyPackageRollbackDelta(
+  pkg: PackageBackupSummaryPayload,
+  result: PackageRollbackResultPayload
+) {
+  const pkgRootKey = normalizePathKey(pkg.package_root)
+  const targetKey = result.rolled_back_group_key
+
+  // Collect exact (group_key, original_path) entries removed from this package.
+  const removedByGroup = new Map<string, Set<string>>()
+  for (const g of pkg.groups) {
+    if (g.group_key >= targetKey) {
+      const set = removedByGroup.get(g.group_key) ?? new Set<string>()
+      for (const f of g.files) {
+        set.add(normalizePathKey(f.original_path))
+      }
+      removedByGroup.set(g.group_key, set)
+    }
+  }
+
+  // Update package list in place without rescanning the parent Mods folder.
+  if (result.remaining_package) {
+    const updatedPkg = result.remaining_package
+    packageBackups.value = packageBackups.value.map((item) =>
+      normalizePathKey(item.package_root) === pkgRootKey ? updatedPkg : item
+    )
+    selectedPackageGroup.value = {
+      ...selectedPackageGroup.value,
+      [updatedPkg.package_root]: updatedPkg.latest_group_key,
+    }
+  } else {
+    packageBackups.value = packageBackups.value.filter(
+      (item) => normalizePathKey(item.package_root) !== pkgRootKey
+    )
+    const nextSelected = { ...selectedPackageGroup.value }
+    delete nextSelected[pkg.package_root]
+    selectedPackageGroup.value = nextSelected
+  }
+
+  // Update session view incrementally.
+  const nextBackups: BackupGroupPayload[] = []
+  for (const g of backups.value) {
+    const removedPaths = removedByGroup.get(g.group_key)
+    if (!removedPaths) {
+      nextBackups.push(g)
+      continue
+    }
+    const remainingFiles = g.files.filter((f) => !removedPaths.has(normalizePathKey(f.original_path)))
+    if (remainingFiles.length > 0) {
+      nextBackups.push({ ...g, files: remainingFiles })
+    }
+  }
+  backups.value = nextBackups
+
+  backupCount.value = Math.max(0, backupCount.value - result.removed_backup_files)
+  backupSizeBytes.value = Math.max(0, backupSizeBytes.value - result.freed_bytes)
+  syncViewMode(false)
 }
 
 async function executeRollback(groupKey: string) {
@@ -172,14 +239,14 @@ async function executePackageRollback(pkg: PackageBackupSummaryPayload) {
   try {
     pendingPackageRollback.value = null
     fix.pushLog('INFO', `<< Reverting package ${pkg.display_name} to ${targetKey} ...`)
-    await invoke('rollback_package', {
+    const result = await invoke<PackageRollbackResultPayload>('rollback_package', {
       path: settings.last_folder,
       packageRoot: pkg.package_root,
       groupKey: targetKey,
     })
     fix.pushLog('INFO', `[OK] Package rollback success: ${pkg.display_name}`)
     app.showToast(t('rollback.restore_package_success', { name: pkg.display_name }) || `Restored ${pkg.display_name}`, 'success')
-    await refreshBackups(false)
+    applyPackageRollbackDelta(pkg, result)
   } catch (e) {
     const msg = formatIpcError(e)
     fix.pushLog('ERROR', `[ERR] Package rollback failed (${pkg.display_name}): ${msg}`)
@@ -195,7 +262,12 @@ async function executeCleanBackups() {
   try {
     await invoke('clean_backups', { path: settings.last_folder })
     app.showToast(t('rollback.clean_success') || 'Backup files cleaned successfully!', 'success')
-    await refreshBackups(false)
+    backups.value = []
+    packageBackups.value = []
+    selectedPackageGroup.value = {}
+    backupCount.value = 0
+    backupSizeBytes.value = 0
+    syncViewMode(false)
   } catch (e) {
     app.showToast(`Clean failed: ${formatIpcError(e)}`, 'error')
   } finally {

@@ -15,6 +15,7 @@ pub fn generate_handlers() -> impl Fn(tauri::ipc::Invoke) -> bool {
         fix::cancel_fix,
         fix::resolve_ambiguous_slots,
         // Rollback
+        rollback::scan_rollback_overview,
         rollback::scan_backups,
         rollback::scan_backups_by_package,
         rollback::do_rollback,

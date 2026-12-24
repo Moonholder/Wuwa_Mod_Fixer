@@ -105,6 +105,21 @@ export interface PackageBackupSummaryPayload {
   total_files: number
 }
 
+export interface RollbackOverviewPayload {
+  groups: BackupGroupPayload[]
+  packages: PackageBackupSummaryPayload[]
+  total_size_bytes: number
+  total_backup_files: number
+}
+
+export interface PackageRollbackResultPayload {
+  package_root: string
+  remaining_package: PackageBackupSummaryPayload | null
+  removed_backup_files: number
+  freed_bytes: number
+  rolled_back_group_key: string
+}
+
 export interface AmbiguousLinePreview {
   line_number: number
   raw_code: string

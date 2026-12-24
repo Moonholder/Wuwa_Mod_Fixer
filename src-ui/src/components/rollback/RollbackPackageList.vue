@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useEditorStore } from '../../stores/editor'
 import type { BackupGroupPayload, PackageBackupSummaryPayload } from '../../types/ipc'
@@ -21,7 +21,21 @@ const emit = defineEmits<{
   'confirm-rollback': [pkg: PackageBackupSummaryPayload]
 }>()
 
+const PAGE_SIZE = 80
+const visibleCount = ref(PAGE_SIZE)
 const expandedRoots = ref<Record<string, boolean>>({})
+
+const visiblePackages = computed(() => props.packages.slice(0, visibleCount.value))
+const remainingCount = computed(() => Math.max(0, props.packages.length - visibleCount.value))
+
+watch(
+  () => props.packages.length,
+  (len) => {
+    if (len <= PAGE_SIZE) {
+      visibleCount.value = PAGE_SIZE
+    }
+  }
+)
 
 function toggleExpanded(packageRoot: string) {
   expandedRoots.value = {
@@ -86,7 +100,7 @@ async function openPackageFolder(path: string) {
 <template>
   <div class="space-y-1.5">
     <div
-      v-for="pkg in packages"
+      v-for="pkg in visiblePackages"
       :key="pkg.package_root"
       class="bg-white dark:bg-[#161922]/90 rounded-lg border transition-colors duration-150 overflow-hidden"
       :class="
@@ -251,6 +265,23 @@ async function openPackageFolder(path: string) {
         :base-path="pkg.package_root"
         @open-diff="(filePath) => openDiffForFile(pkg, filePath)"
       />
+    </div>
+
+    <div v-if="remainingCount > 0" class="pt-1.5 flex items-center justify-center gap-2">
+      <button
+        type="button"
+        @click="visibleCount += PAGE_SIZE"
+        class="px-3 py-1.5 text-[11px] font-medium rounded-lg bg-white dark:bg-[#1c202a] border border-zinc-200/80 dark:border-white/[0.08] hover:bg-zinc-50 dark:hover:bg-[#232836] text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer"
+      >
+        +{{ Math.min(PAGE_SIZE, remainingCount) }} ({{ visiblePackages.length }}/{{ packages.length }})
+      </button>
+      <button
+        type="button"
+        @click="visibleCount = packages.length"
+        class="px-2.5 py-1.5 text-[11px] font-medium rounded-lg text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+      >
+        {{ packages.length }}
+      </button>
     </div>
   </div>
 </template>

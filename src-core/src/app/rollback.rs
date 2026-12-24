@@ -1,7 +1,7 @@
 // Backup scanning, global rollback, and package-isolated rollback operations.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -12,7 +12,10 @@ use regex::Regex;
 use walkdir::WalkDir;
 
 use super::batch_runner::ModFixer;
-use crate::{domain::package::group_into_packages, infra::path::canonical_match_key};
+use crate::{
+    domain::package::group_into_packages,
+    infra::{fs::format_io_error, path::lexically_clean},
+};
 
 static BAK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.*)_(\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}(?:\.\d{3})?)\.BAK$").unwrap());
@@ -41,29 +44,218 @@ pub struct PackageBackupSummary {
     pub total_files: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RollbackOverview {
+    pub groups: Vec<BackupGroup>,
+    pub packages: Vec<PackageBackupSummary>,
+    pub total_size_bytes: u64,
+    pub total_backup_files: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PackageRollbackResult {
+    pub package_root: PathBuf,
+    pub remaining_package: Option<PackageBackupSummary>,
+    pub removed_backup_files: usize,
+    pub freed_bytes: u64,
+    pub rolled_back_group_key: String,
+}
+
+fn lexical_match_key(path: &Path) -> PathBuf {
+    let clean = lexically_clean(path);
+    #[cfg(windows)]
+    {
+        PathBuf::from(clean.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        clean
+    }
+}
+
+fn format_package_display_name(dir: &Path, package_root: &Path) -> String {
+    package_root
+        .strip_prefix(dir)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| {
+            package_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| package_root.display().to_string())
+        })
+}
+
+fn backup_entry_size(entry: &walkdir::DirEntry, original_path: &Path) -> u64 {
+    let Ok(metadata) = entry.metadata() else {
+        return 0;
+    };
+    if metadata.len() > 0 {
+        metadata.len()
+    } else {
+        fs::metadata(original_path).map(|m| m.len()).unwrap_or(0)
+    }
+}
+
+/// Scans directory for `.BAK` files, package groupings, and total backup footprint in a single walk.
+pub fn scan_rollback_overview(dir: &Path) -> Result<RollbackOverview> {
+    let mut files_by_time: BTreeMap<String, Vec<BackupFile>> = BTreeMap::new();
+    let mut known_ini_set: HashSet<PathBuf> = HashSet::new();
+    let mut total_size_bytes: u64 = 0;
+    let mut total_backup_files: usize = 0;
+
+    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+
+        if file_name.ends_with(".BAK") {
+            if let Some(caps) = BAK_RE.captures(file_name) {
+                if let (Some(orig), Some(ts)) = (caps.get(1), caps.get(2)) {
+                    let original_path = path.with_file_name(orig.as_str());
+                    let full_timestamp = ts.as_str();
+                    let group_key = full_timestamp.to_string();
+
+                    total_backup_files += 1;
+                    total_size_bytes += backup_entry_size(&entry, &original_path);
+
+                    if ModFixer::is_target_file(&original_path) {
+                        known_ini_set.insert(original_path.clone());
+                    }
+
+                    files_by_time.entry(group_key.clone()).or_default().push(BackupFile {
+                        current_path: path.to_path_buf(),
+                        original_path,
+                        timestamp: full_timestamp.to_string(),
+                        group_key,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if ModFixer::is_target_file(path) {
+            known_ini_set.insert(path.to_path_buf());
+        }
+    }
+
+    if files_by_time.is_empty() {
+        return Ok(RollbackOverview {
+            groups: Vec::new(),
+            packages: Vec::new(),
+            total_size_bytes: 0,
+            total_backup_files: 0,
+        });
+    }
+
+    let mut groups: Vec<BackupGroup> = files_by_time
+        .into_iter()
+        .map(|(group_key, files)| BackupGroup { group_key, files })
+        .collect();
+    groups.sort_by(|a, b| b.group_key.cmp(&a.group_key));
+
+    let known_inis: Vec<PathBuf> = known_ini_set.into_iter().collect();
+    let pkg_root_map: HashMap<PathBuf, PathBuf> = group_into_packages(dir, &known_inis)
+        .into_iter()
+        .map(|pkg| (lexical_match_key(&pkg.root_dir), pkg.root_dir))
+        .collect();
+    let dir_key = lexical_match_key(dir);
+
+    let mut by_package: HashMap<PathBuf, (PathBuf, BTreeMap<String, Vec<BackupFile>>)> = HashMap::new();
+
+    for group in &groups {
+        for bf in &group.files {
+            let mut matched_root: Option<PathBuf> = None;
+            if let Some(parent) = bf.original_path.parent() {
+                for ancestor in parent.ancestors() {
+                    let anc_key = lexical_match_key(ancestor);
+                    if let Some(root) = pkg_root_map.get(&anc_key) {
+                        matched_root = Some(root.clone());
+                        break;
+                    }
+                    if anc_key == dir_key || !anc_key.starts_with(&dir_key) {
+                        break;
+                    }
+                }
+            }
+            let pkg_root = matched_root.unwrap_or_else(|| {
+                bf.original_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| dir.to_path_buf())
+            });
+            let pkg_key = lexical_match_key(&pkg_root);
+            let entry = by_package.entry(pkg_key).or_insert_with(|| (pkg_root, BTreeMap::new()));
+            entry.1.entry(bf.group_key.clone()).or_default().push(bf.clone());
+        }
+    }
+
+    let mut packages: Vec<PackageBackupSummary> = by_package
+        .into_values()
+        .map(|(package_root, grouped)| {
+            let mut pkg_groups: Vec<BackupGroup> = grouped
+                .into_iter()
+                .map(|(group_key, files)| BackupGroup { group_key, files })
+                .collect();
+            pkg_groups.sort_by(|a, b| b.group_key.cmp(&a.group_key));
+            let latest_group_key = pkg_groups.first().map(|g| g.group_key.clone()).unwrap_or_default();
+            let total_files = pkg_groups.iter().map(|g| g.files.len()).sum();
+            let display_name = format_package_display_name(dir, &package_root);
+
+            PackageBackupSummary {
+                package_root,
+                display_name,
+                latest_group_key,
+                groups: pkg_groups,
+                total_files,
+            }
+        })
+        .collect();
+
+    packages.sort_by(|a, b| a.package_root.cmp(&b.package_root));
+
+    Ok(RollbackOverview {
+        groups,
+        packages,
+        total_size_bytes,
+        total_backup_files,
+    })
+}
+
 /// Scans directory for .BAK backup files and groups them by session timestamp.
 pub fn scan_backups(dir: &Path) -> Result<Vec<BackupGroup>> {
     let mut files_by_time: BTreeMap<String, Vec<BackupFile>> = BTreeMap::new();
 
     for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_file() {
-            if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-                if let Some(caps) = BAK_RE.captures(file_name) {
-                    if let (Some(orig), Some(ts)) = (caps.get(1), caps.get(2)) {
-                        let original_name = orig.as_str();
-                        let full_timestamp = ts.as_str();
-                        let group_key = full_timestamp.to_string();
-                        let original_path = path.with_file_name(original_name);
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !file_name.ends_with(".BAK") {
+            continue;
+        }
+        if let Some(caps) = BAK_RE.captures(file_name) {
+            if let (Some(orig), Some(ts)) = (caps.get(1), caps.get(2)) {
+                let original_name = orig.as_str();
+                let full_timestamp = ts.as_str();
+                let group_key = full_timestamp.to_string();
+                let original_path = path.with_file_name(original_name);
 
-                        files_by_time.entry(group_key.clone()).or_default().push(BackupFile {
-                            current_path: path.to_path_buf(),
-                            original_path,
-                            timestamp: full_timestamp.to_string(),
-                            group_key,
-                        });
-                    }
-                }
+                files_by_time.entry(group_key.clone()).or_default().push(BackupFile {
+                    current_path: path.to_path_buf(),
+                    original_path,
+                    timestamp: full_timestamp.to_string(),
+                    group_key,
+                });
             }
         }
     }
@@ -84,93 +276,24 @@ pub fn execute_rollback(dir: &Path, target_group_key: &str) -> Result<()> {
 
 /// Scans `.BAK` backups under `dir` and groups them by logical mod package root.
 pub fn scan_backups_by_package(dir: &Path) -> Result<Vec<PackageBackupSummary>> {
-    let all_groups = scan_backups(dir)?;
-    if all_groups.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut known_inis = ModFixer::discover_target_files(dir);
-    for group in &all_groups {
-        for bf in &group.files {
-            if ModFixer::is_target_file(&bf.original_path) && !known_inis.contains(&bf.original_path) {
-                known_inis.push(bf.original_path.clone());
-            }
-        }
-    }
-
-    let mut package_roots: Vec<(PathBuf, PathBuf)> = group_into_packages(dir, &known_inis)
-        .into_iter()
-        .map(|pkg| {
-            let key = canonical_match_key(&pkg.root_dir);
-            (pkg.root_dir, key)
-        })
-        .collect();
-    // Sort deepest path first so nested package roots win over ancestor roots.
-    package_roots.sort_by_key(|a| std::cmp::Reverse(a.1.as_os_str().len()));
-
-    let mut by_package: HashMap<PathBuf, (PathBuf, BTreeMap<String, Vec<BackupFile>>)> = HashMap::new();
-
-    for group in all_groups {
-        for bf in group.files {
-            let orig_key = canonical_match_key(&bf.original_path);
-            let pkg_root = package_roots
-                .iter()
-                .find(|(_, key)| orig_key.starts_with(key))
-                .map(|(root, _)| root.clone())
-                .unwrap_or_else(|| {
-                    bf.original_path
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| dir.to_path_buf())
-                });
-            let pkg_key = canonical_match_key(&pkg_root);
-            let entry = by_package.entry(pkg_key).or_insert_with(|| (pkg_root, BTreeMap::new()));
-            entry.1.entry(bf.group_key.clone()).or_default().push(bf);
-        }
-    }
-
-    let mut summaries: Vec<PackageBackupSummary> = by_package
-        .into_values()
-        .map(|(package_root, grouped)| {
-            let mut groups: Vec<BackupGroup> = grouped
-                .into_iter()
-                .map(|(group_key, files)| BackupGroup { group_key, files })
-                .collect();
-            groups.sort_by(|a, b| b.group_key.cmp(&a.group_key));
-            let latest_group_key = groups.first().map(|g| g.group_key.clone()).unwrap_or_default();
-            let total_files = groups.iter().map(|g| g.files.len()).sum();
-            let display_name = package_root
-                .strip_prefix(dir)
-                .ok()
-                .filter(|rel| !rel.as_os_str().is_empty())
-                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|| {
-                    package_root
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| package_root.display().to_string())
-                });
-
-            PackageBackupSummary {
-                package_root,
-                display_name,
-                latest_group_key,
-                groups,
-                total_files,
-            }
-        })
-        .collect();
-
-    summaries.sort_by(|a, b| a.package_root.cmp(&b.package_root));
-    Ok(summaries)
+    Ok(scan_rollback_overview(dir)?.packages)
 }
 
-/// Restores a single logical mod package rooted at `package_root` within `dir`.
-pub fn execute_package_rollback(dir: &Path, package_root: &Path, target_group_key: &str) -> Result<()> {
-    let canon_dir = fs::canonicalize(dir).map_err(|e| anyhow!("Invalid root directory {}: {e}", dir.display()))?;
-    let canon_pkg = fs::canonicalize(package_root)
-        .map_err(|e| anyhow!("Invalid package directory {}: {e}", package_root.display()))?;
+/// Restores a single logical mod package rooted at `package_root` within `dir` by scanning only
+/// `package_root`, returning the updated package summary and reclaimed backup statistics.
+pub fn execute_package_rollback_with_summary(
+    dir: &Path,
+    package_root: &Path,
+    target_group_key: &str,
+) -> Result<PackageRollbackResult> {
+    let canon_dir = fs::canonicalize(dir)
+        .map_err(|e| anyhow!("{}", format_io_error("Failed to access root directory", dir, &e)))?;
+    let canon_pkg = fs::canonicalize(package_root).map_err(|e| {
+        anyhow!(
+            "{}",
+            format_io_error("Failed to access package directory", package_root, &e)
+        )
+    })?;
 
     if !canon_pkg.starts_with(&canon_dir) {
         return Err(anyhow!(
@@ -180,14 +303,48 @@ pub fn execute_package_rollback(dir: &Path, package_root: &Path, target_group_ke
         ));
     }
 
-    let packages = scan_backups_by_package(dir)?;
-    let target_key = canonical_match_key(&canon_pkg);
-    let pkg = packages
-        .into_iter()
-        .find(|summary| canonical_match_key(&summary.package_root) == target_key)
-        .ok_or_else(|| anyhow!("No backup groups found for package: {}", package_root.display()))?;
+    let (before_bytes, before_count) = calculate_backup_size(package_root)?;
+    let pkg_groups = scan_backups(package_root)?;
+    if pkg_groups.is_empty() {
+        return Err(anyhow!(
+            "No backup groups found for package: {}",
+            package_root.display()
+        ));
+    }
 
-    apply_rollback_groups(pkg.groups, target_group_key)
+    apply_rollback_groups(pkg_groups, target_group_key)?;
+
+    let (after_bytes, after_count) = calculate_backup_size(package_root)?;
+    let remaining_groups = scan_backups(package_root)?;
+    let remaining_package = if remaining_groups.is_empty() {
+        None
+    } else {
+        let latest_group_key = remaining_groups
+            .first()
+            .map(|g| g.group_key.clone())
+            .unwrap_or_default();
+        let total_files = remaining_groups.iter().map(|g| g.files.len()).sum();
+        Some(PackageBackupSummary {
+            package_root: package_root.to_path_buf(),
+            display_name: format_package_display_name(dir, package_root),
+            latest_group_key,
+            groups: remaining_groups,
+            total_files,
+        })
+    };
+
+    Ok(PackageRollbackResult {
+        package_root: package_root.to_path_buf(),
+        remaining_package,
+        removed_backup_files: before_count.saturating_sub(after_count),
+        freed_bytes: before_bytes.saturating_sub(after_bytes),
+        rolled_back_group_key: target_group_key.to_string(),
+    })
+}
+
+/// Restores a single logical mod package rooted at `package_root` within `dir`.
+pub fn execute_package_rollback(dir: &Path, package_root: &Path, target_group_key: &str) -> Result<()> {
+    execute_package_rollback_with_summary(dir, package_root, target_group_key).map(|_| ())
 }
 
 fn apply_rollback_groups(all_groups: Vec<BackupGroup>, target_group_key: &str) -> Result<()> {
@@ -238,7 +395,12 @@ fn apply_rollback_groups(all_groups: Vec<BackupGroup>, target_group_key: &str) -
         if let Ok(meta) = fs::metadata(&bf.current_path) {
             if meta.len() == 0 {
                 if original_path.exists() {
-                    fs::remove_file(original_path)?;
+                    fs::remove_file(original_path).map_err(|e| {
+                        anyhow!(
+                            "{}",
+                            format_io_error("Failed to remove file during rollback", original_path, &e)
+                        )
+                    })?;
                     log::info!("Deleted added file during rollback: {}", original_path.display());
                 }
                 continue;
@@ -246,10 +408,12 @@ fn apply_rollback_groups(all_groups: Vec<BackupGroup>, target_group_key: &str) -
         }
         if let Some(parent) = original_path.parent() {
             if !parent.exists() {
-                fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| anyhow!("{}", format_io_error("Failed to create parent directory", parent, &e)))?;
             }
         }
-        fs::copy(&bf.current_path, original_path)?;
+        fs::copy(&bf.current_path, original_path)
+            .map_err(|e| anyhow!("{}", format_io_error("Failed to restore file", original_path, &e)))?;
         log::info!("Restored: {} (from backup {})", original_path.display(), bf.timestamp);
     }
 
@@ -271,30 +435,25 @@ pub fn calculate_backup_size(dir: &Path) -> Result<(u64, usize)> {
     let mut total_count = 0;
 
     for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().is_file() {
             continue;
         }
-
+        let path = entry.path();
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if !file_name.ends_with(".BAK") {
+            continue;
+        }
         let Some(caps) = BAK_RE.captures(file_name) else {
             continue;
         };
-        let Ok(metadata) = fs::metadata(path) else { continue };
-
+        let Some(orig) = caps.get(1) else {
+            continue;
+        };
+        let original_path = path.with_file_name(orig.as_str());
         total_count += 1;
-
-        if metadata.len() > 0 {
-            total_size += metadata.len();
-        } else if let Some(orig) = caps.get(1) {
-            let original_name = orig.as_str();
-            let original_path = path.with_file_name(original_name);
-            if let Ok(orig_meta) = fs::metadata(&original_path) {
-                total_size += orig_meta.len();
-            }
-        }
+        total_size += backup_entry_size(&entry, &original_path);
     }
 
     Ok((total_size, total_count))
@@ -303,12 +462,14 @@ pub fn calculate_backup_size(dir: &Path) -> Result<(u64, usize)> {
 /// Deletes all .BAK backup files within the specified directory.
 pub fn delete_all_backups(dir: &Path) -> Result<()> {
     for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_file() {
-            if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-                if BAK_RE.is_match(file_name) {
-                    fs::remove_file(path)?;
-                }
+        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+            if file_name.ends_with(".BAK") && BAK_RE.is_match(file_name) {
+                fs::remove_file(path)
+                    .map_err(|e| anyhow!("{}", format_io_error("Failed to delete backup file", path, &e)))?;
             }
         }
     }
@@ -421,6 +582,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_rollback_overview_and_package_delta() -> Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("test_overview_rollback_{nanos}"));
+        let mod_a = root.join("Group1").join("ModA");
+        let mod_b = root.join("Group1").join("ModB");
+        fs::create_dir_all(&mod_a)?;
+        fs::create_dir_all(&mod_b)?;
+
+        let t1 = "2026-08-29 01-00-00";
+        let t2 = "2026-08-29 02-00-00";
+        fs::write(mod_a.join("mod.ini"), "a v3")?;
+        fs::write(mod_a.join(format!("mod.ini_{t1}.BAK")), "a v1")?;
+        fs::write(mod_a.join(format!("mod.ini_{t2}.BAK")), "a v2")?;
+
+        fs::write(mod_b.join("mod.ini"), "b v2")?;
+        fs::write(mod_b.join(format!("mod.ini_{t2}.BAK")), "b v1")?;
+
+        let overview = scan_rollback_overview(&root)?;
+        assert_eq!(overview.groups.len(), 2);
+        assert_eq!(overview.packages.len(), 2);
+        assert_eq!(overview.total_backup_files, 3);
+        assert_eq!(overview.total_size_bytes, 12);
+
+        // Roll back only ModA to t2 — t1 remains on ModA, ModB stays untouched.
+        let res = execute_package_rollback_with_summary(&root, &mod_a, t2)?;
+        assert_eq!(res.removed_backup_files, 1);
+        assert_eq!(res.freed_bytes, 4);
+        let remaining = res.remaining_package.expect("ModA should still have t1");
+        assert_eq!(remaining.groups.len(), 1);
+        assert_eq!(remaining.latest_group_key, t1);
+        assert_eq!(fs::read_to_string(mod_a.join("mod.ini"))?, "a v2");
+        assert_eq!(fs::read_to_string(mod_b.join("mod.ini"))?, "b v2");
+
+        // Roll back ModA to t1 — no remaining backups on ModA.
+        let res2 = execute_package_rollback_with_summary(&root, &mod_a, t1)?;
+        assert!(res2.remaining_package.is_none());
+        assert_eq!(res2.removed_backup_files, 1);
+        assert_eq!(fs::read_to_string(mod_a.join("mod.ini"))?, "a v1");
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }
