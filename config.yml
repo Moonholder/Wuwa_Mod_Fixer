@@ -1218,7 +1218,7 @@ characters:
       51d7c6df: {meta: {id: 4, type: 'N', slot: 0}, replace: [b5e505fe], dh: 65d47662739527b6:7u}
       196f252b: {meta: {id: 4, type: 'L', slot: 1}, replace: [f7e87f20], dh: 0000202020400000:1u}
       43f0f236: {meta: {id: 4, type: 'D', slot: 2}, replace: [153bf11f], dh: b2b2adada5d6716d:7s}
-      caf28767: {meta: {id: 4, slot: 4}, replace: [cd3cab33], dh: 354c466f9bcaaa62:3u}
+      caf28767: {meta: {id: 4, slot: 4}, replace: [cd3cab33, b2304a16], dh: 354c466f9bcaaa62:3u}
       87d04527: {meta: {id: 5, type: 'N', slot: 0}, replace: [cad50fd9], dh: aa5996aea5bdd454:7u}
       268dec44: {meta: {id: 5, type: 'L', slot: 1}, replace: [5f0e43e7], dh: 1fff00ff0000ffff:1u}
       9946b488: {meta: {id: 5, type: 'D', slot: 2}, replace: [aa8d8af5], dh: dd3d553c72ac3ae6:7s}
@@ -1325,10 +1325,10 @@ characters:
       3a22935b: {meta: {id: 1, type: N, slot: 5}, dh: d1285ad6d632245b:7u}
       226d9bc4: {meta: {id: 2, type: L, slot: 0}, replace: [abbbe355], dh: 0000708c86030203:3u}
       efb388fe: {meta: {id: 2, type: D, slot: 1}, replace: [1514826b], dh: 33ab96f0f033e8d4:7s}
-      af87e74c: {meta: {id: 3, type: N, slot: 0}, replace: [204fe2ff], dh: 54393266a2baaeca:7u}
-      6a56555a: {meta: {id: 3, type: L, slot: 1}, replace: [d6ab6602], dh: 224bcbdac7bbd6c9:3u}
+      af87e74c: {meta: {id: 3, type: N, slot: 0}, replace: [204fe2ff, 36fb3f6c], dh: 54393266a2baaeca:7u}
+      6a56555a: {meta: {id: 3, type: L, slot: 1}, replace: [d6ab6602, 3a1d16c7], dh: 224bcbdac7bbd6c9:3u}
       d86c68e4: {meta: {id: 3, type: M, slot: 2}, replace: [88a627a5], dh: 1048484048404448:r8}
-      d9d60eb0: {meta: {id: 3, type: D, slot: 3}, replace: [5954b2e9], dh: 956c4de9cdc28954:7s}
+      d9d60eb0: {meta: {id: 3, type: D, slot: 3}, replace: [5954b2e9, 45c94d37], dh: 956c4de9cdc28954:7s}
       bcd329eb: {meta: {id: 3, slot: 7}, replace: [aceb4989], dh: a763a9e9661baf27:7s}
       14310c19: {meta: {id: 3, slot: 8}, dh: 86d45c616fb83426:7s}
       01448e1f: {meta: {id: 4, type: D, slot: 2}, replace: [72ef349f], dh: 0e3368e8d66c2a00:7s}
@@ -1342,10 +1342,10 @@ characters:
       353d2346: {meta: {id: 6, type: L, slot: [2, 3]}, dh: 24cbcf4b1d52d252:3u}
       f2a7e696: {meta: {id: 6, type: D, slot: 4}, replace: [0f169904], dh: 1a3cf4961e3f7925:7s}
       1a7cb6f3: {meta: {id: 6, type: L, slot: [4, 6]}, replace: [d7b66b5d], dh: cc0201ccca4a6a0a:3u}
-      c1fd2189: {meta: {id: 7, type: N, slot: 0}, replace: [a9a5c0e9], dh: 4e4696a698682846:7u}
-      8925dc08: {meta: {id: 7, type: L, slot: 1}, replace: [8015b457], dh: a9394c5c24d694b5:3u}
+      c1fd2189: {meta: {id: 7, type: N, slot: 0}, replace: [a9a5c0e9, b10aea60, 2f8344ed], dh: 4e4696a698682846:7u}
+      8925dc08: {meta: {id: 7, type: L, slot: 1}, replace: [8015b457, 90eac809, e472f2d5], dh: a9394c5c24d694b5:3u}
       ed1eb551: {meta: {id: 7, type: M, slot: 2}, dh: 00000101205888a0:r8}
-      0d4c30e1: {meta: {id: 7, type: D, slot: 3}, replace: [76adc843], dh: 4555b48ab9d98ba9:7s}
+      0d4c30e1: {meta: {id: 7, type: D, slot: 3}, replace: [76adc843, 2e5a9ef1, 930cdaa3], dh: 4555b48ab9d98ba9:7s}
   HsinLiber:
     main_hashes:
       - {old: [f751a490], new: 9bb8b247}
