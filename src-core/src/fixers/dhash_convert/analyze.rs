@@ -23,6 +23,7 @@ pub(super) struct ModAnalysis {
     pub(super) active_components: Vec<u32>,
     pub(super) owned_component_sections: HashSet<String>,
     pub(super) owned_helper_components: HashMap<String, u32>,
+    pub(super) shared_helper_components: HashMap<String, Vec<u32>>,
     pub(super) resources: ResourceInventory,
     pub(super) has_companion_texture_ini: bool,
     pub(super) existing_sections: HashMap<String, String>,
@@ -61,6 +62,18 @@ impl ModAnalysis {
                 .get(&sec.name.to_ascii_lowercase())
                 .copied()
         })
+    }
+
+    /// Returns all active caller component IDs for either an active component section, a
+    /// single-caller helper `[CommandList*]`, or a multi-caller shared helper `[CommandList*]`.
+    pub(super) fn effective_component_ids(&self, sec: &IniCstSection) -> Vec<u32> {
+        if let Some(cid) = self.effective_component_id(sec) {
+            return vec![cid];
+        }
+        self.shared_helper_components
+            .get(&sec.name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -112,7 +125,8 @@ pub(super) fn analyze_mod_document_in_prefix(
         })
         .map(|sec| sec.name.to_ascii_lowercase())
         .collect();
-    let owned_helper_components = collect_owned_helper_components(ini, &owned_component_sections, &active_components);
+    let (owned_helper_components, shared_helper_components) =
+        collect_owned_helper_components(ini, &owned_component_sections, &active_components);
     let resources = ResourceInventory::inspect_with_package(ini, mod_dir, assets, symbol_graph, current_ini_path, true);
     let has_companion_texture_ini = symbol_graph
         .map(|g| g.has_companion_texture_ini(current_ini_path))
@@ -147,6 +161,7 @@ pub(super) fn analyze_mod_document_in_prefix(
         active_components,
         owned_component_sections,
         owned_helper_components,
+        shared_helper_components,
         resources,
         has_companion_texture_ini,
         existing_sections,
@@ -168,6 +183,8 @@ fn is_standard_shared_command_list(name_low: &str) -> bool {
             | "commandlisttriggerresourceoverrides"
             | "commandlistoverridesharedresources"
             | "commandlistcleanupsharedresources"
+            | "commandlistbackuptexture"
+            | "commandlistrestoretexture"
             | "snapshotinitialtextures"
             | "restoreinitialtextures"
     ) || is_prefixed_lifecycle
@@ -204,7 +221,7 @@ fn collect_owned_helper_components(
     ini: &IniCstDocument,
     owned_component_sections: &HashSet<String>,
     active_components: &[u32],
-) -> HashMap<String, u32> {
+) -> (HashMap<String, u32>, HashMap<String, Vec<u32>>) {
     let existing_sections: HashSet<String> = ini
         .sections
         .iter()
@@ -273,16 +290,20 @@ fn collect_owned_helper_components(
         }
     }
 
-    callers_by_helper
-        .into_iter()
-        .filter_map(|(helper_low, callers)| {
-            if callers.len() == 1 {
-                callers.into_iter().next().map(|cid| (helper_low, cid))
-            } else {
-                None
+    let mut single = HashMap::new();
+    let mut shared = HashMap::new();
+    for (helper_low, callers) in callers_by_helper {
+        if callers.len() == 1 {
+            if let Some(cid) = callers.into_iter().next() {
+                single.insert(helper_low, cid);
             }
-        })
-        .collect()
+        } else if callers.len() > 1 {
+            let mut cids: Vec<u32> = callers.into_iter().collect();
+            cids.sort_unstable();
+            shared.insert(helper_low, cids);
+        }
+    }
+    (single, shared)
 }
 
 fn collect_component_filter_bound_resources(

@@ -254,6 +254,14 @@ impl IniCstSection {
         }
     }
 
+    /// Returns the per-component multi-trigger dHash helper command-list name for `(prefix, cid)`.
+    pub fn dhash_helper_commandlist_name(prefix: Option<&str>, cid: u32) -> String {
+        match prefix {
+            Some(p) if !p.is_empty() => format!("CommandList_{}_DHashComponent{}", p, cid),
+            _ => format!("CommandListDHashComponent{}", cid),
+        }
+    }
+
     /// Returns the `$object_detected` variable name for `prefix`.
     pub fn object_detected_var_name(prefix: Option<&str>) -> String {
         match prefix {

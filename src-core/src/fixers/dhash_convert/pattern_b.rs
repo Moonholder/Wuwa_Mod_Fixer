@@ -270,6 +270,45 @@ pub(super) fn is_incompatible_float_hint(fmt_hint: Option<&str>, entry_fmt_upper
     fmt_hint.is_some_and(|f| f.ends_with("_FLOAT")) && !entry_fmt_upper.ends_with("_FLOAT")
 }
 
+pub(super) fn is_incompatible_srgb_hint(fmt_hint: Option<&str>, entry_fmt_upper: &str) -> bool {
+    fmt_hint.is_some_and(is_dxgi_srgb) && !is_dxgi_srgb(entry_fmt_upper)
+}
+
+fn is_slot_restoring_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(';') {
+        return false;
+    }
+    let (Some(k), Some(v), _) = parse_line_ref(line) else {
+        return false;
+    };
+    if k.trim().eq_ignore_ascii_case("run") {
+        let t = v.trim().to_ascii_lowercase();
+        return t == "restoreinitialtextures"
+            || t == "commandlistrestoretexture"
+            || t == "commandlisttriggerresourceoverrides"
+            || (t.starts_with("commandlist_") && t.ends_with("_triggerresourceoverrides"))
+            || (t.contains("restore") && t.contains("texture"));
+    }
+    false
+}
+
+fn is_slot_nulled_before(
+    scope: &ScopeTree,
+    prior_nulls: &[(usize, u32)],
+    restore_indices: &[usize],
+    target_idx: usize,
+    slot_id: u32,
+) -> bool {
+    prior_nulls.iter().any(|&(null_idx, null_slot)| {
+        null_slot == slot_id
+            && scope.dominates(null_idx, target_idx)
+            && !restore_indices
+                .iter()
+                .any(|&r_idx| r_idx > null_idx && r_idx < target_idx && scope.dominates(r_idx, target_idx))
+    })
+}
+
 fn collect_valid_pattern_a_target_resources(
     ini: &IniCstDocument,
     index: &CharacterDHashIndex,
@@ -764,8 +803,13 @@ pub(super) fn stage_pattern_b(
         let is_direct_component = sec.component_id().is_some();
         let mut staged_lines: Vec<StagedPatternBLine> = Vec::new();
         let mut drop_lines: HashSet<usize> = HashSet::new();
+        let mut prior_nulls: Vec<(usize, u32)> = Vec::new();
+        let mut restore_indices: Vec<usize> = Vec::new();
 
         for (idx, line) in sec.lines.iter().enumerate() {
+            if is_slot_restoring_line(line) {
+                restore_indices.push(idx);
+            }
             if claimed_in_sec.is_some_and(|s| s.contains(&idx)) {
                 continue;
             }
@@ -773,6 +817,7 @@ pub(super) fn stage_pattern_b(
                 continue;
             }
             if let Some(null_slot) = parse_direct_ps_slot_unbind(line) {
+                prior_nulls.push((idx, null_slot));
                 if scope.is_unconditional_at(idx) {
                     owned_slots.insert((cid, null_slot));
                     null_unbind_slots.insert((cid, null_slot));
@@ -783,6 +828,13 @@ pub(super) fn stage_pattern_b(
             let Some((slot_id, indent, res_name, comment)) = parse_convertible_slot_line(line) else {
                 continue;
             };
+            if is_slot_nulled_before(&scope, &prior_nulls, &restore_indices, idx, slot_id) {
+                // `ps-t<slot_id>` was already cleared to `null` on a dominating path with no
+                // intervening texture restore; a dHash filter can never match `null`, so keep
+                // the direct slot binding intact.
+                preserved_direct_slots.insert((cid, slot_id));
+                continue;
+            }
 
             let slot_key = format!("ps-t{}", slot_id);
             if pending_slots.contains(&(sec_name_low.clone(), slot_key)) {
@@ -865,7 +917,9 @@ pub(super) fn stage_pattern_b(
                                     return false;
                                 }
                             }
-                            if is_incompatible_float_hint(fmt_hint, &fmt_upper) {
+                            if is_incompatible_float_hint(fmt_hint, &fmt_upper)
+                                || (!is_unconditional && is_incompatible_srgb_hint(fmt_hint, &fmt_upper))
+                            {
                                 return false;
                             }
                             fmt_upper != "R8_UNORM"
@@ -975,7 +1029,9 @@ pub(super) fn stage_pattern_b(
                             continue;
                         }
                     }
-                    if is_incompatible_float_hint(fmt_hint, &fmt_upper) {
+                    if is_incompatible_float_hint(fmt_hint, &fmt_upper)
+                        || (!is_unconditional && is_incompatible_srgb_hint(fmt_hint, &fmt_upper))
+                    {
                         continue;
                     }
                     had_any_entry = true;

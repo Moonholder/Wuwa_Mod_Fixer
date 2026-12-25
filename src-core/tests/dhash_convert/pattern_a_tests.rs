@@ -1745,3 +1745,341 @@ filename = Textures/Custom.dds
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_trigger_subpass_component_injects_filters_at_each_trigger_site() {
+    let (cfg, shared) = make_test_config_and_shared();
+    let dir = std::env::temp_dir().join(format!(
+        "wmf_multi_trigger_subpass_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/Clothes.dds"), 77);
+    write_test_dx10_dds(&dir.join("Textures/Body.dds"), 77);
+    write_test_dx10_dds(&dir.join("Textures/Stockings.dds"), 77);
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $texture_id = 0
+
+[CommandListBackupTexture]
+ResourceBackup_ps-t0 = ref ps-t0
+
+[CommandListRestoreTexture]
+ps-t0 = ref ResourceBackup_ps-t0
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+
+[CommandListOverrideSharedResources]
+ib = ref ResourceIB
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 91cff509
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListOverrideSharedResources
+$texture_id = 1
+run = CommandListBackupTexture
+run = CommandListTriggerResourceOverrides
+    drawindexed = 100, 0, 0
+run = CommandListRestoreTexture
+$texture_id = 0
+run = CommandListBackupTexture
+run = CommandListTriggerResourceOverrides
+    drawindexed = 200, 100, 0
+run = CommandListRestoreTexture
+$texture_id = 2
+run = CommandListBackupTexture
+run = CommandListTriggerResourceOverrides
+    drawindexed = 300, 300, 0
+run = CommandListRestoreTexture
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideTex0]
+hash = fc6b51c6
+match_priority = 0
+if $object_detected
+    if $texture_id == 0
+        this = ResourceClothes
+    elif $texture_id == 1
+        this = ResourceBody
+    elif $texture_id == 2
+        this = ResourceStockings
+    endif
+endif
+
+[ResourceClothes]
+filename = Textures/Clothes.dds
+
+[ResourceBody]
+filename = Textures/Body.dds
+
+[ResourceStockings]
+filename = Textures/Stockings.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    // Plan A: extracts the `$texture_id`-guarded Filter block ONCE into `[CommandListDHashComponent0]`
+    // and wires `run = CommandListDHashComponent0` right after EACH of the 3 trigger sites.
+    assert!(out.contains("[CommandListDHashComponent0]"), "{out}");
+    assert_eq!(out.matches("= ref ResourceBody").count(), 1, "{out}");
+    assert_eq!(out.matches("= ref ResourceClothes").count(), 1, "{out}");
+    assert_eq!(out.matches("= ref ResourceStockings").count(), 1, "{out}");
+    assert_eq!(
+        out.matches("run = CommandListTriggerResourceOverrides").count(),
+        3,
+        "{out}"
+    );
+    assert_eq!(out.matches("run = CommandListDHashComponent0").count(), 3, "{out}");
+    let comp_start = out.find("[TextureOverrideComponent0]").unwrap();
+    let comp_end = out[comp_start + 1..]
+        .find("\n[")
+        .map(|o| comp_start + 1 + o)
+        .unwrap_or(out.len());
+    let comp_body = &out[comp_start..comp_end];
+    // Because `CommandListRestoreTexture` is already present between sub-passes, no redundant
+    // `run = RestoreInitialTextures` should be injected inside the component body.
+    assert!(
+        !comp_body.contains("RestoreInitialTextures"),
+        "should not insert redundant RestoreInitialTextures when CommandListRestoreTexture is present:\n{comp_body}"
+    );
+    let pos_snap = comp_body.find("run = SnapshotInitialTextures").unwrap();
+    let pos_ovr = comp_body.find("run = CommandListOverrideSharedResources").unwrap();
+    let pos_tid1 = comp_body.find("$texture_id = 1").unwrap();
+    let pos_bkp1 = comp_body.find("run = CommandListBackupTexture").unwrap();
+    let pos_trig1 = comp_body.find("run = CommandListTriggerResourceOverrides").unwrap();
+    let pos_helper1 = comp_body.find("run = CommandListDHashComponent0").unwrap();
+    let pos_draw1 = comp_body.find("drawindexed = 100, 0, 0").unwrap();
+    assert!(
+        pos_snap < pos_ovr
+            && pos_ovr < pos_tid1
+            && pos_tid1 < pos_bkp1
+            && pos_bkp1 < pos_trig1
+            && pos_trig1 < pos_helper1
+            && pos_helper1 < pos_draw1,
+        "unexpected execution order in multi-trigger component:\n{comp_body}"
+    );
+
+    // Strictly idempotent on a second run.
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_trigger_without_restore_inserts_restore_initial_textures_between_passes() {
+    let (cfg, shared) = make_test_config_and_shared();
+    let dir = std::env::temp_dir().join(format!(
+        "wmf_multi_trigger_missing_restore_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/Clothes.dds"), 77);
+    write_test_dx10_dds(&dir.join("Textures/Body.dds"), 77);
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $texture_id = 0
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+
+[CommandListOverrideSharedResources]
+ib = ref ResourceIB
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 91cff509
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListOverrideSharedResources
+$texture_id = 1
+run = CommandListTriggerResourceOverrides
+    drawindexed = 100, 0, 0
+$texture_id = 0
+run = CommandListTriggerResourceOverrides
+    drawindexed = 200, 100, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideTex0]
+hash = fc6b51c6
+match_priority = 0
+if $object_detected
+    if $texture_id == 0
+        this = ResourceClothes
+    elif $texture_id == 1
+        this = ResourceBody
+    endif
+endif
+
+[ResourceClothes]
+filename = Textures/Clothes.dds
+
+[ResourceBody]
+filename = Textures/Body.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+    let comp_start = out.find("[TextureOverrideComponent0]").unwrap();
+    let comp_end = out[comp_start + 1..]
+        .find("\n[")
+        .map(|o| comp_start + 1 + o)
+        .unwrap_or(out.len());
+    let comp_body = &out[comp_start..comp_end];
+
+    // Pass 2 had no CommandListRestoreTexture between triggers, so `run = RestoreInitialTextures`
+    // must be inserted right before the 2nd Trigger so original game ps-t* are restored for dHash.
+    assert_eq!(
+        comp_body.matches("run = RestoreInitialTextures").count(),
+        1,
+        "{comp_body}"
+    );
+    assert_eq!(
+        comp_body.matches("run = CommandListDHashComponent0").count(),
+        2,
+        "{comp_body}"
+    );
+    let draw1 = comp_body.find("drawindexed = 100, 0, 0").unwrap();
+    let restore = comp_body.find("run = RestoreInitialTextures").unwrap();
+    let trig2 = comp_body.rfind("run = CommandListTriggerResourceOverrides").unwrap();
+    assert!(draw1 < restore && restore < trig2, "{comp_body}");
+
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_trigger_with_filter_guard_var_and_pre_trigger_rabbitfx_does_not_hoist_trigger() {
+    let (cfg, shared) = make_test_config_and_shared();
+    let dir = std::env::temp_dir().join(format!(
+        "wmf_single_trigger_filter_guard_var_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/Clothes.dds"), 77);
+    write_test_dx10_dds(&dir.join("Textures/Body.dds"), 77);
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $texture_id = 0
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+
+[CommandListOverrideSharedResources]
+ib = ref ResourceIB
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 91cff509
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListOverrideSharedResources
+    Resource\\RabbitFX\\FXMap = ref resourceCutoutMask
+    run = CommandList\\RabbitFX\\Run
+    $texture_id = 1
+    run = CommandListTriggerResourceOverrides
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideTex0]
+hash = fc6b51c6
+match_priority = 0
+if $object_detected
+    if $texture_id == 0
+        this = ResourceClothes
+    elif $texture_id == 1
+        this = ResourceBody
+    endif
+endif
+
+[ResourceClothes]
+filename = Textures/Clothes.dds
+
+[ResourceBody]
+filename = Textures/Body.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+    let comp_start = out.find("[TextureOverrideComponent0]").unwrap();
+    let comp_end = out[comp_start + 1..]
+        .find("\n[")
+        .map(|o| comp_start + 1 + o)
+        .unwrap_or(out.len());
+    let comp_body = &out[comp_start..comp_end];
+
+    let pos_tid = comp_body.find("$texture_id = 1").unwrap();
+    let pos_trig = comp_body.find("run = CommandListTriggerResourceOverrides").unwrap();
+    let pos_filt = comp_body.find("ps-t[Filter_C0_L_e5a4d607]").unwrap();
+    assert!(
+        pos_tid < pos_trig && pos_trig < pos_filt,
+        "Trigger must not be hoisted above `$texture_id = 1`:\n{comp_body}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

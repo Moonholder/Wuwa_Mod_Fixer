@@ -351,6 +351,32 @@ pub fn is_ignored_pure_this_override(
     all_resources_missing(&resources, missing_resources)
 }
 
+fn collect_vars_from_code_line(line: &str, exclude_mod_enabled: bool, out: &mut HashSet<String>) {
+    let code = line.split(';').next().unwrap_or("");
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'\\') {
+                i += 1;
+            }
+            if i > start + 1 {
+                let name = code[start..i].to_ascii_lowercase();
+                if name != "$object_detected"
+                    && !name.starts_with("$\\rabbitfx\\")
+                    && (!exclude_mod_enabled || name != "$mod_enabled")
+                {
+                    out.insert(name);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 pub fn collect_remaining_override_vars(ini: &IniCstDocument) -> HashSet<String> {
     let mut vars = HashSet::new();
     for sec in ini.iter_texture_overrides() {
@@ -358,30 +384,207 @@ pub fn collect_remaining_override_vars(ini: &IniCstDocument) -> HashSet<String> 
             continue;
         }
         for line in &sec.lines {
-            let code = line.split(';').next().unwrap_or("");
-            let bytes = code.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                if bytes[i] == b'$' {
-                    let start = i;
-                    i += 1;
-                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'\\')
-                    {
-                        i += 1;
-                    }
-                    if i > start + 1 {
-                        let name = code[start..i].to_ascii_lowercase();
-                        if name != "$object_detected" && !name.starts_with("$\\rabbitfx\\") {
-                            vars.insert(name);
-                        }
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+            collect_vars_from_code_line(line, false, &mut vars);
         }
     }
     vars
+}
+
+/// Collects `$var` names referenced in `if`/`elif` conditions enclosing `ps-t[Filter*]` bindings
+/// inside component sections or local helper `CommandList*` sections, so single-trigger components
+/// never hoist `CommandListTriggerResourceOverrides` above a variable assignment gating a filter.
+pub fn collect_filter_guard_vars(ini: &IniCstDocument) -> HashSet<String> {
+    let mut vars = HashSet::new();
+    for sec in &ini.sections {
+        if !sec.has_any_filter_binding() {
+            continue;
+        }
+        let is_comp_or_cmd = sec.component_id().is_some()
+            || sec
+                .name
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case("commandlist"));
+        if !is_comp_or_cmd {
+            continue;
+        }
+        let scope = crate::domain::scope_tree::ScopeTree::parse(&sec.lines);
+        let mut guard_lines: HashSet<usize> = HashSet::new();
+        for (idx, line) in sec.lines.iter().enumerate() {
+            let (Some(k), _, _) = parse_line_ref(line) else {
+                continue;
+            };
+            let kl = k.trim().to_ascii_lowercase();
+            if kl.starts_with("ps-t[") && kl.ends_with(']') {
+                for open_if in scope.open_ifs_before(idx) {
+                    guard_lines.insert(open_if);
+                }
+                // Also capture `elif` headers in the enclosing chain above `idx`.
+                for j in (0..idx).rev() {
+                    let trimmed = sec.lines[j].trim();
+                    let head = trimmed.split_whitespace().next().unwrap_or("");
+                    if head.eq_ignore_ascii_case("elif") && scope.dominates(j, idx) {
+                        guard_lines.insert(j);
+                    }
+                }
+            }
+        }
+        for line_idx in guard_lines {
+            collect_vars_from_code_line(&sec.lines[line_idx], true, &mut vars);
+        }
+    }
+    vars
+}
+
+fn section_contains_normalized_block(lines: &[String], block: &ControlFlowBlock) -> bool {
+    let needle = block.normalized_trimmed_lines();
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    haystack
+        .windows(needle.len())
+        .any(|win| win.iter().zip(needle.iter()).all(|(a, b)| *a == b))
+}
+
+fn section_has_filter_binding(sec: &IniCstSection, filter_name: &str) -> bool {
+    let target_key = format!("ps-t[{}]", filter_name);
+    sec.lines.iter().any(|line| {
+        let (k, _, _) = parse_line_ref(line);
+        k.is_some_and(|key| key.eq_ignore_ascii_case(&target_key))
+    })
+}
+
+/// Returns true if either `ini.sections[sec_idx]` or its per-component multi-trigger helper
+/// `CommandList` already contains a `ps-t[<filter_name>]` binding.
+pub fn component_or_helper_has_filter_binding(ini: &IniCstDocument, sec_idx: usize, filter_name: &str) -> bool {
+    let Some(sec) = ini.sections.get(sec_idx) else {
+        return false;
+    };
+    if section_has_filter_binding(sec, filter_name) {
+        return true;
+    }
+    if let Some((prefix, cid)) = IniCstSection::parse_component_header(&sec.name) {
+        let helper_name = IniCstSection::dhash_helper_commandlist_name(prefix, cid);
+        if let Some(helper) = ini.sections.iter().find(|s| s.name.eq_ignore_ascii_case(&helper_name)) {
+            return section_has_filter_binding(helper, filter_name);
+        }
+    }
+    false
+}
+
+/// Injects converted `ps-t[Filter*] = ref ...` control flow blocks into `ini.sections[sec_idx]`.
+/// When the component invokes `CommandListTriggerResourceOverrides` multiple times (multi-pass
+/// `$texture_id` switching), extracts the blocks into a single per-component helper CommandList
+/// (`[CommandListDHashComponent<cid>]` / `[CommandList_<prefix>_DHashComponent<cid>]`) and wires
+/// `run = <helper>` right after each trigger site (inserting `run = RestoreInitialTextures` between
+/// consecutive triggers if no texture restore occurs). Single-trigger and triggerless components
+/// keep direct inline injection.
+pub fn inject_dhash_blocks_for_component(
+    ini: &mut IniCstDocument,
+    sec_idx: usize,
+    blocks: &[ControlFlowBlock],
+) -> bool {
+    if blocks.is_empty() {
+        return false;
+    }
+    let Some(sec) = ini.sections.get(sec_idx) else {
+        return false;
+    };
+    let Some((prefix_ref, cid)) = IniCstSection::parse_component_header(&sec.name) else {
+        return false;
+    };
+    let prefix = prefix_ref.map(str::to_string);
+
+    let is_multi_trigger = {
+        let comp_view = crate::domain::sections::ComponentSectionView {
+            section: &mut ini.sections[sec_idx],
+            component_id: cid,
+            component_prefix: prefix.clone(),
+        };
+        !comp_view.multi_trigger_indices().is_empty()
+    };
+
+    if !is_multi_trigger {
+        let mut comp_view = crate::domain::sections::ComponentSectionView {
+            section: &mut ini.sections[sec_idx],
+            component_id: cid,
+            component_prefix: prefix,
+        };
+        let mut blocks_to_inject = Vec::new();
+        let mut queued_blocks: HashSet<Vec<String>> = HashSet::new();
+        for block in blocks {
+            let normalized = block.normalized_trimmed_lines();
+            if !normalized.is_empty() && queued_blocks.insert(normalized) && !comp_view.contains_normalized_block(block)
+            {
+                blocks_to_inject.push(block.clone());
+            }
+        }
+        return comp_view.inject_dhash_blocks(&blocks_to_inject);
+    }
+
+    let helper_name = IniCstSection::dhash_helper_commandlist_name(prefix.as_deref(), cid);
+    let existing_helper_idx = ini
+        .sections
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(&helper_name));
+
+    let mut blocks_to_append = Vec::new();
+    let mut queued_blocks: HashSet<Vec<String>> = HashSet::new();
+    for block in blocks {
+        let normalized = block.normalized_trimmed_lines();
+        if normalized.is_empty() || !queued_blocks.insert(normalized) {
+            continue;
+        }
+        let in_comp = section_contains_normalized_block(&ini.sections[sec_idx].lines, block);
+        let in_helper =
+            existing_helper_idx.is_some_and(|hidx| section_contains_normalized_block(&ini.sections[hidx].lines, block));
+        if !in_comp && !in_helper {
+            blocks_to_append.push(block.clone());
+        }
+    }
+
+    let mut modified = false;
+    let mut target_sec_idx = sec_idx;
+    if !blocks_to_append.is_empty() {
+        let mut rendered = Vec::new();
+        for block in &blocks_to_append {
+            rendered.extend(block.to_lines_with_base_indent(""));
+        }
+        if !rendered.is_empty() {
+            if let Some(hidx) = existing_helper_idx {
+                let helper = &mut ini.sections[hidx];
+                while helper.lines.last().is_some_and(|l| l.trim().is_empty()) {
+                    helper.lines.pop();
+                }
+                helper.lines.extend(rendered);
+                helper.lines.push(String::new());
+            } else {
+                let mut new_sec = IniCstSection::new(&helper_name);
+                new_sec.lines = rendered;
+                new_sec.lines.push(String::new());
+                let insert_pos = ini
+                    .sections
+                    .iter()
+                    .position(|s| s.is_filter_section())
+                    .unwrap_or(ini.sections.len());
+                ini.sections.insert(insert_pos, new_sec);
+                if insert_pos <= target_sec_idx {
+                    target_sec_idx += 1;
+                }
+            }
+            modified = true;
+        }
+    }
+
+    let mut comp_view = crate::domain::sections::ComponentSectionView {
+        section: &mut ini.sections[target_sec_idx],
+        component_id: cid,
+        component_prefix: prefix,
+    };
+    if comp_view.wire_multi_trigger_helper(&helper_name) {
+        modified = true;
+    }
+    modified
 }
 
 pub(crate) fn section_reaches_filter_binding_local(ini: &IniCstDocument, start_sec: &IniCstSection) -> bool {
@@ -633,11 +836,12 @@ pub fn sync_lifecycle_commands_for_owned_prefix(
                             && val.trim().to_ascii_lowercase().starts_with("ps-t"))
                 })
             });
-    let protected_vars = if trigger_checks_ps_t {
+    let mut protected_vars = if trigger_checks_ps_t {
         collect_remaining_override_vars(ini)
     } else {
         HashSet::new()
     };
+    protected_vars.extend(collect_filter_guard_vars(ini));
 
     if doc_has_cleanup {
         if let Some(mut cleanup_view) = ini.as_command_list_mut(&cleanup_name) {
@@ -950,9 +1154,13 @@ pub fn ensure_filters_and_bind_to_components_with_index(
         transform_this_for_filter(&mut block, &filter_name);
 
         for &cid in target_cids {
-            if let Some(mut comp_view) = ini.as_component_mut(cid) {
-                if !comp_view.has_filter_binding(&filter_name)
-                    && comp_view.inject_dhash_blocks(std::slice::from_ref(&block))
+            if let Some(sec_idx) = ini
+                .sections
+                .iter()
+                .position(|s| IniCstSection::parse_component_header(&s.name) == Some((None, cid)))
+            {
+                if !component_or_helper_has_filter_binding(ini, sec_idx, &filter_name)
+                    && inject_dhash_blocks_for_component(ini, sec_idx, std::slice::from_ref(&block))
                 {
                     modified = true;
                 }

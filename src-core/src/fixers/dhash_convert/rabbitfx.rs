@@ -118,10 +118,23 @@ impl RabbitFxShadowIndex {
     }
 }
 
+pub(super) struct StaleLightmapSection {
+    pub(super) cid: u32,
+    pub(super) has_other_unconverted_tsr: bool,
+    pub(super) lightmap_lines: Vec<(usize, String)>,
+    pub(super) set_textures_indices: Vec<usize>,
+    pub(super) null_clear_indices: Vec<usize>,
+    pub(super) null_submit_helper_calls: Vec<(usize, String)>,
+}
+
 pub(super) struct StagedRabbitFxPlan {
     pub(super) by_section: HashMap<usize, StagedRabbitFxSection>,
     pub(super) drop_set_textures_lines: HashMap<usize, HashSet<usize>>,
     pub(super) orphan_set_textures: HashMap<usize, (u32, Vec<usize>)>,
+    pub(super) stale_lightmap_sections: HashMap<usize, StaleLightmapSection>,
+    pub(super) pure_null_submit_helpers: HashMap<String, PureNullSubmitHelper>,
+    pub(super) direct_callers: HashMap<String, Vec<usize>>,
+    pub(super) consumed_submit_helpers: HashMap<String, HashSet<usize>>,
     pub(super) owned_filters: HashSet<(u32, String, String)>,
     pub(super) owned_slots: HashSet<(u32, u32)>,
     pub(super) shadow_index: RabbitFxShadowIndex,
@@ -421,10 +434,10 @@ fn build_relocated_control_flow_block(
     ControlFlowBlock { statements }
 }
 
-struct PureNullSubmitHelper {
-    sec_idx: usize,
-    cid: u32,
-    drop_line_indices: Vec<usize>,
+pub(super) struct PureNullSubmitHelper {
+    pub(super) sec_idx: usize,
+    pub(super) cid: u32,
+    pub(super) drop_line_indices: Vec<usize>,
 }
 
 fn is_set_textures_run_line(line: &str) -> bool {
@@ -616,6 +629,63 @@ pub(super) fn detect_residual_rabbitfx_warnings(
     (remaining_set_textures, texture_tag_guards)
 }
 
+fn is_draw_skipped_dead_component(sec: &crate::domain::cst::IniCstSection) -> bool {
+    let mut has_handling_skip = false;
+    for line in &sec.lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        if is_active_draw_line(line) {
+            return false;
+        }
+        let (Some(k), Some(v), _) = parse_line_ref(line) else {
+            continue;
+        };
+        let key_low = k.trim().to_ascii_lowercase();
+        let val_trim = v.trim();
+        if key_low == "handling" && val_trim.eq_ignore_ascii_case("skip") {
+            has_handling_skip = true;
+            continue;
+        }
+        if key_low == "run" {
+            let allowed = val_trim.eq_ignore_ascii_case("CommandListMergeSkeleton")
+                || val_trim.eq_ignore_ascii_case("Commandlist\\RabbitFX\\SetTextures");
+            if !allowed {
+                return false;
+            }
+        }
+    }
+    has_handling_skip
+}
+
+fn collect_dead_component_rabbitfx_drops(
+    sec: &crate::domain::cst::IniCstSection,
+    analysis: &ModAnalysis,
+) -> Option<HashSet<usize>> {
+    let dead_cid = sec.component_id()?;
+    if !analysis.section_matches_host_prefix(sec)
+        || !analysis
+            .owned_component_sections
+            .contains(&sec.name.to_ascii_lowercase())
+        || analysis.active_components.contains(&dead_cid)
+        || !is_draw_skipped_dead_component(sec)
+    {
+        return None;
+    }
+    let mut drops = HashSet::new();
+    let mut has_set_textures = false;
+    for (idx, line) in sec.lines.iter().enumerate() {
+        if is_set_textures_run_line(line) {
+            has_set_textures = true;
+            drops.insert(idx);
+        } else if !matches!(parse_rabbitfx_tsr_line(line), ParsedRabbitFxLine::Ignore) {
+            drops.insert(idx);
+        }
+    }
+    (has_set_textures && !drops.is_empty()).then_some(drops)
+}
+
 pub(super) fn stage_rabbitfx(
     ini: &IniCstDocument,
     index: &CharacterDHashIndex,
@@ -624,6 +694,7 @@ pub(super) fn stage_rabbitfx(
     let mut by_section: HashMap<usize, StagedRabbitFxSection> = HashMap::new();
     let mut drop_set_textures_lines: HashMap<usize, HashSet<usize>> = HashMap::new();
     let mut orphan_set_textures: HashMap<usize, (u32, Vec<usize>)> = HashMap::new();
+    let mut stale_lightmap_sections: HashMap<usize, StaleLightmapSection> = HashMap::new();
     let mut owned_filters: HashSet<(u32, String, String)> = HashSet::new();
     let mut owned_slots: HashSet<(u32, u32)> = HashSet::new();
     let mut shadow_index = RabbitFxShadowIndex::default();
@@ -658,6 +729,9 @@ pub(super) fn stage_rabbitfx(
             .active_component_id(sec)
             .or_else(|| strict_helpers.get(&sec_idx).copied())
         else {
+            if let Some(dead_drops) = collect_dead_component_rabbitfx_drops(sec, analysis) {
+                drop_set_textures_lines.entry(sec_idx).or_default().extend(dead_drops);
+            }
             continue;
         };
         let set_textures_indices: Vec<usize> = sec
@@ -696,6 +770,7 @@ pub(super) fn stage_rabbitfx(
 
         let mut staged_lines: Vec<StagedRabbitFxLine> = Vec::new();
         let mut null_clear_indices: Vec<usize> = Vec::new();
+        let mut stale_lightmap_lines: Vec<(usize, String)> = Vec::new();
         let mut has_unconverted_tsr = false;
         let mut has_relocated = false;
         let mut has_any_rabbitfx_resource = false;
@@ -742,7 +817,11 @@ pub(super) fn stage_rabbitfx(
                 .filter(|t| !t.is_shared && !t.no_dhash && !t.dh.is_empty())
                 .collect();
             if candidates.is_empty() {
-                has_unconverted_tsr = true;
+                if role_code == "L" {
+                    stale_lightmap_lines.push((idx, res_low));
+                } else {
+                    has_unconverted_tsr = true;
+                }
                 continue;
             }
 
@@ -833,6 +912,7 @@ pub(super) fn stage_rabbitfx(
             }
         }
 
+        let effective_has_unconverted = has_unconverted_tsr || !stale_lightmap_lines.is_empty();
         if !staged_lines.is_empty() {
             let source_lines = if has_relocated {
                 let skip_idx = handling_skip_idx.unwrap_or(0);
@@ -848,7 +928,7 @@ pub(super) fn stage_rabbitfx(
                     source_lines,
                 },
             );
-            if !has_unconverted_tsr {
+            if !effective_has_unconverted {
                 let drops = drop_set_textures_lines.entry(sec_idx).or_default();
                 drops.extend(set_textures_indices);
                 drops.extend(null_clear_indices);
@@ -856,36 +936,189 @@ pub(super) fn stage_rabbitfx(
                     drops.insert(call_idx);
                     consumed_submit_helpers.entry(helper_low).or_default().insert(sec_idx);
                 }
+                continue;
             }
         } else if sec.component_id().is_some()
             && !set_textures_indices.is_empty()
-            && !has_unconverted_tsr
+            && !effective_has_unconverted
             && !has_any_rabbitfx_resource
             && !has_external_rabbitfx_setter
         {
             orphan_set_textures.insert(sec_idx, (cid, set_textures_indices));
+            continue;
+        }
+
+        if !stale_lightmap_lines.is_empty() {
+            stale_lightmap_sections.insert(
+                sec_idx,
+                StaleLightmapSection {
+                    cid,
+                    has_other_unconverted_tsr: has_unconverted_tsr,
+                    lightmap_lines: stale_lightmap_lines,
+                    set_textures_indices,
+                    null_clear_indices,
+                    null_submit_helper_calls,
+                },
+            );
         }
     }
 
-    for (helper_low, helper_info) in &pure_null_submit_helpers {
-        let all_callers_consumed = direct_callers.get(helper_low).is_some_and(|callers| {
+    StagedRabbitFxPlan {
+        by_section,
+        drop_set_textures_lines,
+        orphan_set_textures,
+        stale_lightmap_sections,
+        pure_null_submit_helpers,
+        direct_callers,
+        consumed_submit_helpers,
+        owned_filters,
+        owned_slots,
+        shadow_index,
+    }
+}
+
+fn parse_rhs_resource_lower(v: &str) -> Option<String> {
+    let mut rhs = v.trim();
+    if let Some(rest) = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(rhs, "ref ") {
+        rhs = rest.trim();
+    }
+    let tok = rhs.trim_matches('"').split_whitespace().next().unwrap_or("");
+    let low = tok.to_ascii_lowercase();
+    low.starts_with("resource").then_some(low)
+}
+
+fn collect_existing_filter_resources(sec: &crate::domain::cst::IniCstSection) -> HashSet<String> {
+    sec.lines
+        .iter()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') {
+                return None;
+            }
+            let (Some(k), Some(v), _) = parse_line_ref(line) else {
+                return None;
+            };
+            let kl = k.trim().to_ascii_lowercase();
+            (kl.starts_with("ps-t[") && kl.ends_with(']')).then(|| parse_rhs_resource_lower(v))?
+        })
+        .collect()
+}
+
+fn collect_texture_override_resources(ini: &IniCstDocument) -> HashSet<String> {
+    ini.iter_texture_overrides()
+        .filter(|sec| sec.component_id().is_none())
+        .flat_map(|sec| sec.lines.iter())
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') {
+                return None;
+            }
+            let (Some(k), Some(v), _) = parse_line_ref(line) else {
+                return None;
+            };
+            let kl = k.trim().to_ascii_lowercase();
+            (kl == "this" || kl.starts_with("ps-t")).then(|| parse_rhs_resource_lower(v))?
+        })
+        .collect()
+}
+
+pub(super) fn finalize_rabbitfx_pruning(
+    ini: &IniCstDocument,
+    analysis: &ModAnalysis,
+    prior_owned_filters: &HashSet<(u32, String, String)>,
+    pattern_a_owned_filters: &HashSet<(u32, String, String)>,
+    pattern_a_converted_by_cid: &HashMap<u32, HashSet<String>>,
+    staged_rfx: &mut StagedRabbitFxPlan,
+) {
+    let comp_has_filter = |cid: u32| -> bool {
+        analysis.existing_component_filters.iter().any(|(c, _, _)| *c == cid)
+            || prior_owned_filters.iter().any(|(c, _, _)| *c == cid)
+            || pattern_a_owned_filters.iter().any(|(c, _, _)| *c == cid)
+    };
+
+    // 1. Prune stale/legacy `Resource\RabbitFX\Lightmap = ref ResourceX` when config has no
+    //    convertible `type: L` target for that component AND `ResourceX` is provably redundant:
+    //    either already bound via dHash (`ps-t[Filter*]` / Pattern A) or backed by an existing
+    //    `[TextureOverride*]` (e.g. `no_dhash` KeepLegacy or legacy `RabbitFxFixer` copy).
+    let override_res = if staged_rfx.stale_lightmap_sections.is_empty() {
+        HashSet::new()
+    } else {
+        collect_texture_override_resources(ini)
+    };
+    for (sec_idx, stale) in std::mem::take(&mut staged_rfx.stale_lightmap_sections) {
+        if !comp_has_filter(stale.cid) {
+            continue;
+        }
+        let existing_res = collect_existing_filter_resources(&ini.sections[sec_idx]);
+        let pat_a_res = pattern_a_converted_by_cid.get(&stale.cid);
+
+        let pruned_indices: Vec<usize> = stale
+            .lightmap_lines
+            .iter()
+            .filter_map(|(line_idx, res_low)| {
+                let covered = existing_res.contains(res_low)
+                    || pat_a_res.is_some_and(|s| s.contains(res_low))
+                    || override_res.contains(res_low);
+                covered.then_some(*line_idx)
+            })
+            .collect();
+        if pruned_indices.is_empty() {
+            continue;
+        }
+        let drops = staged_rfx.drop_set_textures_lines.entry(sec_idx).or_default();
+        let all_pruned = pruned_indices.len() == stale.lightmap_lines.len();
+        drops.extend(pruned_indices);
+        if all_pruned && !stale.has_other_unconverted_tsr {
+            drops.extend(stale.set_textures_indices);
+            drops.extend(stale.null_clear_indices);
+            for (call_idx, helper_low) in stale.null_submit_helper_calls {
+                drops.insert(call_idx);
+                staged_rfx
+                    .consumed_submit_helpers
+                    .entry(helper_low)
+                    .or_default()
+                    .insert(sec_idx);
+            }
+        }
+    }
+
+    // 2. Prune orphan `run = Commandlist\RabbitFX\SetTextures` when its component owns dHash
+    //    filter bindings and has zero active `Resource\RabbitFX\*` assignments anywhere in the file.
+    for (sec_idx, (cid, indices)) in std::mem::take(&mut staged_rfx.orphan_set_textures) {
+        if comp_has_filter(cid) {
+            staged_rfx
+                .drop_set_textures_lines
+                .entry(sec_idx)
+                .or_default()
+                .extend(indices);
+        }
+    }
+
+    // 3. Drop pure-null submit helpers once all callers have been consumed.
+    for (helper_low, helper_info) in &staged_rfx.pure_null_submit_helpers {
+        let all_callers_consumed = staged_rfx.direct_callers.get(helper_low).is_some_and(|callers| {
             !callers.is_empty()
                 && callers.iter().all(|caller_idx| {
-                    consumed_submit_helpers
+                    staged_rfx
+                        .consumed_submit_helpers
                         .get(helper_low)
                         .is_some_and(|consumed| consumed.contains(caller_idx))
                 })
         });
         if all_callers_consumed {
-            drop_set_textures_lines
+            staged_rfx
+                .drop_set_textures_lines
                 .entry(helper_info.sec_idx)
                 .or_default()
                 .extend(helper_info.drop_line_indices.iter().copied());
         }
     }
 
-    let (remaining_set_textures, texture_tag_guards) =
-        detect_residual_rabbitfx_warnings(ini, &drop_set_textures_lines, &orphan_set_textures);
+    let (remaining_set_textures, texture_tag_guards) = detect_residual_rabbitfx_warnings(
+        ini,
+        &staged_rfx.drop_set_textures_lines,
+        &staged_rfx.orphan_set_textures,
+    );
     if !remaining_set_textures.is_empty() {
         log::warn!(
             "RabbitFX TSR `SetTextures` remains active in sections [{}]; this mod still requires RabbitFX TSR or manual adjustment for custom/shared/auxiliary channels.",
@@ -897,15 +1130,6 @@ pub(super) fn stage_rabbitfx(
             "RabbitFX texture-tag guards (1718.3/1718.4/1718.6) remain in sections [{}]; disabling RabbitFX TSR may cause textures in those sections to fall back to vanilla.",
             texture_tag_guards.join(", ")
         );
-    }
-
-    StagedRabbitFxPlan {
-        by_section,
-        drop_set_textures_lines,
-        orphan_set_textures,
-        owned_filters,
-        owned_slots,
-        shadow_index,
     }
 }
 

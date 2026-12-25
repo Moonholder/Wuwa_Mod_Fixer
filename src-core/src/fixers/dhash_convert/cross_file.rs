@@ -194,7 +194,6 @@ pub(crate) fn hoist_companion_overrides_in_package(
     }
 
     struct CompanionSnapshot {
-        doc_idx: usize,
         ini: IniCstDocument,
         comp_dir: std::path::PathBuf,
         comp_ns: Option<String>,
@@ -203,14 +202,11 @@ pub(crate) fn hoist_companion_overrides_in_package(
     }
 
     let mut hosts_by_char: BTreeMap<String, Vec<HostDocMeta>> = BTreeMap::new();
-    let mut companion_indices: Vec<usize> = Vec::new();
+    let mut companions_by_char: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut companion_doc_set: BTreeSet<usize> = BTreeSet::new();
 
     for (doc_idx, doc) in workspace.docs.iter().enumerate() {
         if doc.read_error.is_some() {
-            continue;
-        }
-        if collect_host_components(&doc.ini).0.is_empty() {
-            companion_indices.push(doc_idx);
             continue;
         }
         for char_name in &doc_chars[doc_idx] {
@@ -219,6 +215,11 @@ pub(crate) fn hoist_companion_overrides_in_package(
             };
             let (all_cids, drawn_cids) = collect_host_components_for_config(&doc.ini, config);
             if all_cids.is_empty() {
+                // A doc with no host components belonging to `char_name` (even if it contains
+                // unrelated/skip-only component headers for foreign hashes) acts as a companion
+                // override file for `char_name`.
+                companions_by_char.entry(char_name.clone()).or_default().push(doc_idx);
+                companion_doc_set.insert(doc_idx);
                 continue;
             }
             let active_cids = if !drawn_cids.is_empty() {
@@ -234,14 +235,14 @@ pub(crate) fn hoist_companion_overrides_in_package(
         }
     }
 
-    if hosts_by_char.is_empty() || companion_indices.is_empty() {
+    if hosts_by_char.is_empty() || companion_doc_set.is_empty() {
         return false;
     }
 
     // Snapshot companion INIs before iterating hosts so sibling characters sharing a companion INI
     // all observe the complete override set without nondeterministic cross-character starvation.
-    let mut comp_snapshots: Vec<CompanionSnapshot> = Vec::with_capacity(companion_indices.len());
-    for comp_idx in companion_indices {
+    let mut comp_snapshots: BTreeMap<usize, CompanionSnapshot> = BTreeMap::new();
+    for comp_idx in companion_doc_set {
         let comp_path = workspace.docs[comp_idx].path.clone();
         let comp_dir = workspace.docs[comp_idx].mod_dir.clone();
         let ini = workspace.docs[comp_idx].ini.clone();
@@ -255,20 +256,22 @@ pub(crate) fn hoist_companion_overrides_in_package(
             Some(&comp_path),
             true,
         );
-        comp_snapshots.push(CompanionSnapshot {
-            doc_idx: comp_idx,
-            ini,
-            comp_dir,
-            comp_ns,
-            comp_consts,
-            inv,
-        });
+        comp_snapshots.insert(
+            comp_idx,
+            CompanionSnapshot {
+                ini,
+                comp_dir,
+                comp_ns,
+                comp_consts,
+                inv,
+            },
+        );
     }
 
     let mut any_modified = false;
     let mut dirty_docs: BTreeSet<usize> = BTreeSet::new();
-    let mut comp_residuals: BTreeMap<usize, HashMap<String, ControlFlowBlock>> = BTreeMap::new();
-    let mut comp_removals: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
+    let mut comp_residuals: BTreeMap<usize, HashMap<usize, ControlFlowBlock>> = BTreeMap::new();
+    let mut comp_removals: BTreeMap<usize, HashSet<usize>> = BTreeMap::new();
 
     for (char_name, host_metas) in &hosts_by_char {
         let Some(config) = configs.get(char_name) else {
@@ -304,11 +307,13 @@ pub(crate) fn hoist_companion_overrides_in_package(
             continue;
         }
 
-        for snap in &comp_snapshots {
-            let comp_idx = snap.doc_idx;
-            if !doc_chars[comp_idx].iter().any(|c| c == char_name) {
+        let Some(char_comp_indices) = companions_by_char.get(char_name) else {
+            continue;
+        };
+        for &comp_idx in char_comp_indices {
+            let Some(snap) = comp_snapshots.get(&comp_idx) else {
                 continue;
-            }
+            };
 
             let comp_ini_snapshot = &snap.ini;
             let comp_dir = &snap.comp_dir;
@@ -319,7 +324,6 @@ pub(crate) fn hoist_companion_overrides_in_package(
 
             struct StagedCompanionOverride<'a> {
                 sec_idx: usize,
-                sec_low: String,
                 is_lod_override: bool,
                 match_priority: i32,
                 target: &'a crate::config::ResolvedDHashTarget,
@@ -333,7 +337,12 @@ pub(crate) fn hoist_companion_overrides_in_package(
             }
 
             let mut staged_overrides: Vec<StagedCompanionOverride<'_>> = Vec::new();
-            for (sec_idx, sec) in comp_ini_snapshot.iter_texture_overrides().enumerate() {
+            for (sec_idx, sec) in comp_ini_snapshot
+                .sections
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_texture_override())
+            {
                 let sec_low = sec.name.to_ascii_lowercase();
                 let OverridePlan::ConvertPatternA {
                     target,
@@ -398,7 +407,6 @@ pub(crate) fn hoist_companion_overrides_in_package(
                 let match_priority = sec.match_priority();
                 staged_overrides.push(StagedCompanionOverride {
                     sec_idx,
-                    sec_low,
                     is_lod_override,
                     match_priority,
                     target,
@@ -531,26 +539,56 @@ pub(crate) fn hoist_companion_overrides_in_package(
                         let allow_early_bone_cb =
                             crate::domain::asset_inventory::ini_uses_early_bone_cb_components(host_doc, config);
                         for &cid in &eligible_cids {
-                            host_doc.for_each_component_in_prefix_mut(None, cid, |mut comp_view| {
-                                if !crate::domain::asset_inventory::component_section_belongs_to_config_with_early(
-                                    comp_view.section,
-                                    config,
-                                    allow_early_bone_cb,
-                                ) {
-                                    return;
-                                }
-                                if !comp_view.has_filter_binding(&filter_name)
-                                    && comp_view.inject_dhash_blocks(std::slice::from_ref(&block))
+                            let target_names: Vec<String> = host_doc
+                                .sections
+                                .iter()
+                                .filter(|sec| {
+                                    crate::domain::cst::IniCstSection::parse_component_header(&sec.name)
+                                        == Some((None, cid))
+                                        && crate::domain::asset_inventory::component_section_belongs_to_config_with_early(
+                                            sec,
+                                            config,
+                                            allow_early_bone_cb,
+                                        )
+                                })
+                                .map(|sec| sec.name.clone())
+                                .collect();
+                            for sec_name in target_names {
+                                if let Some(sec_idx) = host_doc
+                                    .sections
+                                    .iter()
+                                    .position(|s| s.name.eq_ignore_ascii_case(&sec_name))
                                 {
-                                    host_modified = true;
+                                    if !crate::domain::dhash_lifecycle::component_or_helper_has_filter_binding(
+                                        host_doc,
+                                        sec_idx,
+                                        &filter_name,
+                                    ) && crate::domain::dhash_lifecycle::inject_dhash_blocks_for_component(
+                                        host_doc,
+                                        sec_idx,
+                                        std::slice::from_ref(&block),
+                                    ) {
+                                        host_modified = true;
+                                    }
+                                    if let Some(updated_idx) = host_doc
+                                        .sections
+                                        .iter()
+                                        .position(|s| s.name.eq_ignore_ascii_case(&sec_name))
+                                    {
+                                        let mut comp_view = crate::domain::sections::ComponentSectionView {
+                                            section: &mut host_doc.sections[updated_idx],
+                                            component_id: cid,
+                                            component_prefix: None,
+                                        };
+                                        if ov.removed_obj_detected && comp_view.ensure_object_detected_flag() {
+                                            host_modified = true;
+                                        }
+                                        if ov.removed_active && comp_view.ensure_active_flag() {
+                                            host_modified = true;
+                                        }
+                                    }
                                 }
-                                if ov.removed_obj_detected && comp_view.ensure_object_detected_flag() {
-                                    host_modified = true;
-                                }
-                                if ov.removed_active && comp_view.ensure_active_flag() {
-                                    host_modified = true;
-                                }
-                            });
+                            }
                         }
                     }
 
@@ -575,30 +613,27 @@ pub(crate) fn hoist_companion_overrides_in_package(
                         comp_residuals
                             .entry(comp_idx)
                             .or_default()
-                            .insert(ov.sec_low, ov.residual_cf);
+                            .insert(ov.sec_idx, ov.residual_cf);
                     } else {
-                        comp_removals.entry(comp_idx).or_default().insert(ov.sec_low);
+                        comp_removals.entry(comp_idx).or_default().insert(ov.sec_idx);
                     }
                 }
             }
         }
     }
 
-    for snap in comp_snapshots {
-        let comp_idx = snap.doc_idx;
+    for (comp_idx, _snap) in comp_snapshots {
         let residuals = comp_residuals.remove(&comp_idx).unwrap_or_default();
         let removals = comp_removals.remove(&comp_idx).unwrap_or_default();
         if !residuals.is_empty() || !removals.is_empty() {
             let comp_doc = &mut workspace.docs[comp_idx].ini;
-            if !residuals.is_empty() {
-                for sec in comp_doc.iter_texture_overrides_mut() {
-                    if let Some(residual) = residuals.get(&sec.name.to_ascii_lowercase()) {
-                        sec.apply_control_flow(residual);
-                    }
+            for (sec_idx, residual) in &residuals {
+                if let Some(sec) = comp_doc.sections.get_mut(*sec_idx) {
+                    sec.apply_control_flow(residual);
                 }
             }
             if !removals.is_empty() {
-                comp_doc.retain_sections(|s| !removals.contains(&s.name.to_ascii_lowercase()));
+                comp_doc.retain_sections_by_index(|idx, _| !removals.contains(&idx));
             }
             workspace.docs[comp_idx].mark_ini_modified();
             workspace.docs[comp_idx].record_applied_fixer("DHashConvertFixer");
@@ -3936,6 +3971,149 @@ filename = Textures/conflict_b.dds
         assert!(!modified_again, "second pass must be strictly idempotent");
         assert_eq!(ws.docs[0].ini.to_string(), target_text);
         assert_eq!(ws.docs[1].ini.to_string(), src1_text);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hoist_companion_with_foreign_skip_components_and_duplicate_override_names() {
+        use crate::config::{Replacement, TextureMeta, TextureNode};
+        use crate::domain::options::FixerOptions;
+        use crate::domain::package::ModPackage;
+        use crate::fixers::slot_fix::SlotFixSession;
+
+        let base = std::env::temp_dir().join(format!("wmf_hoist_foreign_skip_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Textures")).unwrap();
+        std::fs::write(base.join("Textures/Diffuse.dds"), b"DDS ").unwrap();
+        std::fs::write(base.join("Textures/Normal.dds"), b"DDS ").unwrap();
+
+        let host_ini = r#"[Constants]
+global $object_detected = 0
+
+[TextureOverrideComponent3]
+hash = 7e400733
+match_first_index = 75930
+match_index_count = 97926
+$object_detected = 1
+drawindexed = 100, 0, 0
+
+[TextureOverrideComponent6]
+hash = 7e400733
+match_first_index = 301470
+match_index_count = 7344
+$object_detected = 1
+drawindexed = 200, 0, 0
+"#;
+
+        let comp_ini = r#"[TextureOverrideComponent0.A]
+hash = 34c0d81d
+handling = skip
+
+[ResourceDiffuse]
+filename = Textures/Diffuse.dds
+
+[ResourceNormal]
+filename = Textures/Normal.dds
+
+[TextureOverrideTexture1]
+hash = 179ec8b9
+if $object_detected
+    this = ResourceDiffuse
+endif
+
+[TextureOverrideTexture1]
+hash = deadbeef
+if $object_detected
+    this = ResourceNormal
+endif
+
+[TextureOverrideTexture17]
+hash = cecc13eb
+if $object_detected
+    this = ResourceNormal
+endif
+"#;
+
+        let p_host = base.join("mod.ini");
+        let p_comp = base.join("1.ini");
+        std::fs::write(&p_host, host_ini).unwrap();
+        std::fs::write(&p_comp, comp_ini).unwrap();
+
+        let configs = HashMap::from([(
+            "Lynae".to_string(),
+            CharacterConfig {
+                main_hashes: vec![Replacement {
+                    old: vec!["0c33d628".to_string()],
+                    new: "7e400733".to_string(),
+                }],
+                textures: HashMap::from([
+                    (
+                        "179ec8b9".to_string(),
+                        TextureNode {
+                            meta: Some(TextureMeta {
+                                id: vec![3],
+                                slot: Some(vec![3]),
+                                ..Default::default()
+                            }),
+                            dh: vec![DHashEntry::parse("6dd796f6ac4a4e6a:7s").unwrap()],
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "cecc13eb".to_string(),
+                        TextureNode {
+                            meta: Some(TextureMeta {
+                                id: vec![6],
+                                slot: Some(vec![0, 4]),
+                                ..Default::default()
+                            }),
+                            dh: vec![DHashEntry::parse("d4a6c2d672dbc84a:7u").unwrap()],
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+        )]);
+
+        let pkg = ModPackage {
+            root_dir: base.clone(),
+            ini_files: vec![p_host.clone(), p_comp.clone()],
+        };
+        let mut opts = FixerOptions::default();
+        opts.enable_dhash_convert = true;
+        let shared = Arc::new(HashMap::new());
+        let dhash_indices = Arc::new(HashMap::from([(
+            "Lynae".to_string(),
+            Arc::new(CharacterDHashIndex::build(configs.get("Lynae").unwrap(), &shared)),
+        )]));
+        let slot_session = SlotFixSession::default();
+        let mut ws = PackageWorkspace::load(&pkg, opts, None, &slot_session, shared, dhash_indices);
+        let doc_chars = vec![vec!["Lynae".to_string()], vec!["Lynae".to_string()]];
+
+        assert!(
+            hoist_companion_overrides_in_package(&mut ws, &configs, &doc_chars),
+            "companion INI with foreign skip-only component headers must still hoist character overrides"
+        );
+
+        let host_out = ws.docs[0].ini.to_string();
+        let comp_out = ws.docs[1].ini.to_string();
+        assert!(host_out.contains("6dd796f6ac4a4e6a"));
+        assert!(host_out.contains("d4a6c2d672dbc84a"));
+        assert!(host_out.contains("Textures/Diffuse.dds"));
+        assert!(host_out.contains("Textures/Normal.dds"));
+
+        // Foreign skip component and unconvertible duplicate [TextureOverrideTexture1] must stay intact.
+        assert!(comp_out.contains("[TextureOverrideComponent0.A]"));
+        assert!(comp_out.contains("hash = deadbeef"));
+        assert!(!comp_out.contains("hash = 179ec8b9"));
+        assert!(!comp_out.contains("hash = cecc13eb"));
+
+        // Pass 2 must be strictly idempotent.
+        assert!(!hoist_companion_overrides_in_package(&mut ws, &configs, &doc_chars));
+        assert_eq!(ws.docs[0].ini.to_string(), host_out);
+        assert_eq!(ws.docs[1].ini.to_string(), comp_out);
 
         let _ = std::fs::remove_dir_all(&base);
     }

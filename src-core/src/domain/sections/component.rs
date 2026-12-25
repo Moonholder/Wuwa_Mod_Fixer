@@ -313,35 +313,65 @@ impl<'a> ComponentSectionView<'a> {
         self.section.has_any_filter_binding()
     }
 
-    fn find_dhash_injection_anchor(&self) -> (usize, String) {
+    fn find_dhash_injection_anchors(&self) -> Vec<(usize, String)> {
         let skip_idx = self.find_handling_skip_index();
+        let matches_run = |idx: usize, line: &str, target: &str| -> bool {
+            if skip_idx.is_some_and(|s| idx <= s) {
+                return false;
+            }
+            let (k, v, _) = parse_line_ref(line);
+            matches!((k, v), (Some(key), Some(val))
+                if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(target))
+        };
         let find_run = |target: &str| -> Option<usize> {
-            self.section.lines.iter().enumerate().position(|(idx, line)| {
-                if skip_idx.is_some_and(|s| idx <= s) {
-                    return false;
-                }
-                let (k, v, _) = parse_line_ref(line);
-                matches!((k, v), (Some(key), Some(val))
-                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(target))
-            })
+            self.section
+                .lines
+                .iter()
+                .enumerate()
+                .position(|(idx, line)| matches_run(idx, line, target))
         };
 
         // Insert Pattern A and relocated bindings after shared-resource/trigger/RabbitFX setup
         // (strictly after `handling = skip` when present) and right before drawindexed so
         // SnapshotInitialTextures and RabbitFX\SetTextures observe unmutated ps-t slots.
+        // When a component invokes `CommandListTriggerResourceOverrides` multiple times
+        // (multi-sub-pass `$texture_id` + BackupTexture/RestoreTexture switching) or places
+        // the trigger after `CommandListOverrideSharedResources`, inject right after each
+        // trigger site so per-pass variables and texture backups are respected.
         let override_shared = self.override_shared_commandlist();
         let trigger_cmd = self.trigger_commandlist();
-        if let Some(idx) = find_run(&override_shared) {
-            let indent = Self::line_indent(&self.section.lines[idx]);
-            return (idx + 1, indent);
+        let trigger_indices: Vec<usize> = self
+            .section
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| matches_run(idx, line, &trigger_cmd).then_some(idx))
+            .collect();
+        let override_shared_idx = find_run(&override_shared);
+
+        if trigger_indices.len() >= 2 {
+            return trigger_indices
+                .into_iter()
+                .map(|idx| (idx + 1, Self::line_indent(&self.section.lines[idx])))
+                .collect();
         }
-        if let Some(idx) = find_run(&trigger_cmd) {
+        if let Some(&trig_idx) = trigger_indices.first() {
+            if let Some(ovr_idx) = override_shared_idx {
+                if ovr_idx > trig_idx {
+                    let indent = Self::line_indent(&self.section.lines[ovr_idx]);
+                    return vec![(ovr_idx + 1, indent)];
+                }
+            }
+            let indent = Self::line_indent(&self.section.lines[trig_idx]);
+            return vec![(trig_idx + 1, indent)];
+        }
+        if let Some(idx) = override_shared_idx {
             let indent = Self::line_indent(&self.section.lines[idx]);
-            return (idx + 1, indent);
+            return vec![(idx + 1, indent)];
         }
         if let Some(idx) = find_run("Commandlist\\RabbitFX\\SetTextures") {
             let indent = Self::line_indent(&self.section.lines[idx]);
-            return (idx + 1, indent);
+            return vec![(idx + 1, indent)];
         }
         if let Some(idx) = self.section.lines.iter().enumerate().position(|(idx, line)| {
             if skip_idx.is_some_and(|s| idx <= s) {
@@ -361,7 +391,7 @@ impl<'a> ComponentSectionView<'a> {
             } else {
                 idx
             };
-            return (insert_idx, indent);
+            return vec![(insert_idx, indent)];
         }
 
         let min_idx = skip_idx.map(|s| s + 1).unwrap_or(0);
@@ -389,24 +419,153 @@ impl<'a> ComponentSectionView<'a> {
             .rev()
             .find_map(|l| parse_line_ref(l).0.map(|_| Self::line_indent(l)))
             .unwrap_or_default();
-        (insert_idx, indent)
+        vec![(insert_idx, indent)]
     }
 
-    /// Injects converted `ps-t[Filter*] = ref ...` control flow blocks in order.
+    /// Returns all line indices of `run = <trigger_cmd>` strictly after `handling = skip`
+    /// (when present) if this component invokes Trigger at least twice (multi-pass switching).
+    pub fn multi_trigger_indices(&self) -> Vec<usize> {
+        let skip_idx = self.find_handling_skip_index();
+        let trigger_cmd = self.trigger_commandlist();
+        let indices: Vec<usize> = self
+            .section
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                if skip_idx.is_some_and(|s| idx <= s) {
+                    return None;
+                }
+                let (k, v, _) = parse_line_ref(line);
+                matches!((k, v), (Some(key), Some(val))
+                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(&trigger_cmd))
+                .then_some(idx)
+            })
+            .collect();
+        if indices.len() >= 2 { indices } else { Vec::new() }
+    }
+
+    fn is_texture_restore_line(line: &str) -> bool {
+        let (Some(k), Some(v), _) = parse_line_ref(line) else {
+            return false;
+        };
+        let key_low = k.trim().to_ascii_lowercase();
+        let val_low = v.trim().to_ascii_lowercase();
+        if key_low == "run" || Self::is_post_run_key(&key_low) {
+            return val_low == "restoreinitialtextures"
+                || val_low == "commandlistrestoretexture"
+                || (val_low.contains("restore") && val_low.contains("texture"));
+        }
+        if Self::is_direct_ps_slot_key(&key_low) {
+            return val_low.contains("resourcebackup") || val_low.contains("resourceinitial");
+        }
+        false
+    }
+
+    fn is_texture_backup_run(line: &str) -> bool {
+        let (Some(k), Some(v), _) = parse_line_ref(line) else {
+            return false;
+        };
+        if !k.trim().eq_ignore_ascii_case("run") {
+            return false;
+        }
+        let val_low = v.trim().to_ascii_lowercase();
+        val_low == "commandlistbackuptexture" || (val_low.contains("backup") && val_low.contains("texture"))
+    }
+
+    fn next_active_line_idx(&self, after_idx: usize) -> Option<usize> {
+        ((after_idx + 1)..self.section.lines.len()).find(|&i| {
+            let trimmed = self.section.lines[i].trim();
+            !trimmed.is_empty() && !trimmed.starts_with(';')
+        })
+    }
+
+    fn prev_active_line_idx(&self, before_idx: usize) -> Option<usize> {
+        (0..before_idx).rev().find(|&i| {
+            let trimmed = self.section.lines[i].trim();
+            !trimmed.is_empty() && !trimmed.starts_with(';')
+        })
+    }
+
+    /// Wires `run = <helper_name>` immediately after each `CommandListTriggerResourceOverrides`
+    /// call in a multi-trigger component. If two consecutive triggers have no texture restore
+    /// between them, inserts `run = RestoreInitialTextures` before the subsequent trigger
+    /// (or its immediately preceding `CommandListBackupTexture`) so dHash filters observe
+    /// unmutated original game textures on every sub-pass.
+    pub fn wire_multi_trigger_helper(&mut self, helper_name: &str) -> bool {
+        let trigger_indices = self.multi_trigger_indices();
+        if trigger_indices.len() < 2 {
+            return false;
+        }
+        let mut modified = false;
+        for pos in (0..trigger_indices.len()).rev() {
+            let trig_idx = trigger_indices[pos];
+            let trig_indent = Self::line_indent(&self.section.lines[trig_idx]);
+
+            // 1. Ensure `run = <helper_name>` right after `trig_idx`.
+            let already_wired = self.next_active_line_idx(trig_idx).is_some_and(|next_idx| {
+                let (k, v, _) = parse_line_ref(&self.section.lines[next_idx]);
+                matches!((k, v), (Some(key), Some(val))
+                    if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case(helper_name))
+            });
+            if !already_wired {
+                self.section
+                    .lines
+                    .insert(trig_idx + 1, format!("{}run = {}", trig_indent, helper_name));
+                modified = true;
+            }
+
+            // 2. For subsequent sub-passes, ensure original ps-t* were restored since the previous trigger.
+            if pos > 0 {
+                let prev_trig = trigger_indices[pos - 1];
+                let has_restore_between = self.section.lines[(prev_trig + 1)..trig_idx]
+                    .iter()
+                    .any(|line| Self::is_texture_restore_line(line));
+                if !has_restore_between {
+                    let insert_before = self
+                        .prev_active_line_idx(trig_idx)
+                        .filter(|&prev_idx| {
+                            prev_idx > prev_trig && Self::is_texture_backup_run(&self.section.lines[prev_idx])
+                        })
+                        .unwrap_or(trig_idx);
+                    let already_restored = self.prev_active_line_idx(insert_before).is_some_and(|p| {
+                        let (k, v, _) = parse_line_ref(&self.section.lines[p]);
+                        matches!((k, v), (Some(key), Some(val))
+                            if key.eq_ignore_ascii_case("run")
+                                && val.trim().eq_ignore_ascii_case("RestoreInitialTextures"))
+                    });
+                    if !already_restored {
+                        let insert_indent = Self::line_indent(&self.section.lines[insert_before]);
+                        self.section
+                            .lines
+                            .insert(insert_before, format!("{}run = RestoreInitialTextures", insert_indent));
+                        modified = true;
+                    }
+                }
+            }
+        }
+        modified
+    }
+
+    /// Injects converted `ps-t[Filter*] = ref ...` control flow blocks in order at every
+    /// applicable trigger/setup anchor.
     pub fn inject_dhash_blocks(&mut self, blocks: &[ControlFlowBlock]) -> bool {
         if blocks.is_empty() {
             return false;
         }
-        let (insert_idx, base_indent) = self.find_dhash_injection_anchor();
-        let mut rendered = Vec::new();
-        for block in blocks {
-            rendered.extend(block.to_lines_with_base_indent(&base_indent));
+        let anchors = self.find_dhash_injection_anchors();
+        let mut injected = false;
+        for (insert_idx, base_indent) in anchors.into_iter().rev() {
+            let mut rendered = Vec::new();
+            for block in blocks {
+                rendered.extend(block.to_lines_with_base_indent(&base_indent));
+            }
+            if !rendered.is_empty() {
+                self.section.lines.splice(insert_idx..insert_idx, rendered);
+                injected = true;
+            }
         }
-        if rendered.is_empty() {
-            return false;
-        }
-        self.section.lines.splice(insert_idx..insert_idx, rendered);
-        true
+        injected
     }
 
     fn is_direct_ps_slot_key(key: &str) -> bool {
@@ -774,6 +933,11 @@ impl<'a> ComponentSectionView<'a> {
     /// in the same control-flow block, so `CheckTextureOverride = ps-t*` still observes original game textures.
     pub fn ensure_trigger_before_texture_mutations(&mut self, protected_vars: &HashSet<String>) -> bool {
         let trigger_name = self.trigger_commandlist();
+        // Multi-pass components (e.g. per-sub-draw `$texture_id` + BackupTexture/Trigger/RestoreTexture)
+        // intentionally invoke Trigger multiple times after per-pass setup; never hoist them.
+        if self.count_run_target(&trigger_name) > 1 {
+            return false;
+        }
         let find_run = |target: &str| -> Option<usize> {
             self.section.lines.iter().position(|line| {
                 let (k, v, _) = parse_line_ref(line);

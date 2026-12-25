@@ -38,7 +38,7 @@ use pattern_b::{
     stage_pattern_b,
 };
 use ps_dispatch::{materialize_ps_dispatch, stage_ps_dispatch};
-use rabbitfx::{RabbitFxSectionPlan, materialize_rabbitfx, stage_rabbitfx};
+use rabbitfx::{RabbitFxSectionPlan, finalize_rabbitfx_pruning, materialize_rabbitfx, stage_rabbitfx};
 
 pub struct DHashConvertFixer;
 
@@ -521,20 +521,23 @@ fn build_conversion_plan(
         }
     }
 
-    // Prune orphan `run = Commandlist\RabbitFX\SetTextures` when its component owns dHash
-    // filter bindings and has zero active `Resource\RabbitFX\*` assignments anywhere in the file.
-    for (sec_idx, (cid, indices)) in staged_rfx.orphan_set_textures {
-        let comp_has_filter = analysis.existing_component_filters.iter().any(|(c, _, _)| *c == cid)
-            || prior_owned_filters.iter().any(|(c, _, _)| *c == cid)
-            || staged_a.pattern_a_owned_filters.iter().any(|(c, _, _)| *c == cid);
-        if comp_has_filter {
-            staged_rfx
-                .drop_set_textures_lines
-                .entry(sec_idx)
-                .or_default()
-                .extend(indices);
+    let mut pattern_a_converted_by_cid: HashMap<u32, HashSet<String>> = HashMap::new();
+    for ov in &staged_a.overrides {
+        for &cid in &ov.host_cids {
+            let set = pattern_a_converted_by_cid.entry(cid).or_default();
+            for res in &ov.resources {
+                set.insert(res.to_ascii_lowercase());
+            }
         }
     }
+    finalize_rabbitfx_pruning(
+        ini,
+        analysis,
+        &prior_owned_filters,
+        &staged_a.pattern_a_owned_filters,
+        &pattern_a_converted_by_cid,
+        &mut staged_rfx,
+    );
 
     let (rabbitfx_sections, mut per_component_queue) =
         materialize_rabbitfx(staged_rfx.by_section, staged_rfx.drop_set_textures_lines, filter_reg);
@@ -892,28 +895,33 @@ fn apply_conversion_plan(
     }
 
     for (cid, items) in plan.per_component_queue {
-        ini.for_each_component_in_prefix_mut(host_prefix, cid, |mut comp_view| {
-            if !analysis
-                .owned_component_sections
-                .contains(&comp_view.section.name.to_ascii_lowercase())
-            {
-                return;
-            }
-            let mut blocks_to_inject = Vec::new();
-            let mut queued_blocks: HashSet<Vec<String>> = HashSet::new();
-            for item in &items {
-                let normalized = item.block.normalized_trimmed_lines();
-                if !normalized.is_empty()
-                    && queued_blocks.insert(normalized)
-                    && !comp_view.contains_normalized_block(&item.block)
-                {
-                    blocks_to_inject.push(item.block.clone());
+        let blocks: Vec<crate::domain::control_flow::ControlFlowBlock> =
+            items.into_iter().map(|item| item.block).collect();
+        let target_names: Vec<String> = ini
+            .sections
+            .iter()
+            .filter_map(|sec| {
+                let (sec_pref, sec_cid) = crate::domain::cst::IniCstSection::parse_component_header(&sec.name)?;
+                let pref_match = match (sec_pref, host_prefix) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                };
+                (pref_match
+                    && sec_cid == cid
+                    && analysis
+                        .owned_component_sections
+                        .contains(&sec.name.to_ascii_lowercase()))
+                .then(|| sec.name.clone())
+            })
+            .collect();
+        for sec_name in target_names {
+            if let Some(sec_idx) = ini.sections.iter().position(|s| s.name.eq_ignore_ascii_case(&sec_name)) {
+                if crate::domain::dhash_lifecycle::inject_dhash_blocks_for_component(ini, sec_idx, &blocks) {
+                    modified = true;
                 }
             }
-            if comp_view.inject_dhash_blocks(&blocks_to_inject) {
-                modified = true;
-            }
-        });
+        }
     }
 
     if !plan.residual_updates.is_empty() {

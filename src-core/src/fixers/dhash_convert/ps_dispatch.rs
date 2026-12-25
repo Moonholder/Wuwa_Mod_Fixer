@@ -43,6 +43,7 @@ pub(super) struct StagedPsDispatchGroup {
     pub(super) indent: String,
     pub(super) drop_lines: Vec<usize>,
     pub(super) emissions: Vec<StagedPsDispatchEmission>,
+    pub(super) verbatim_lines: Vec<(usize, String)>,
 }
 
 #[derive(Default)]
@@ -198,10 +199,17 @@ fn parse_ps_cond_expr(expr: &str, local_fis: &[f64], saw_ps: &mut bool) -> bool 
     if lhs.contains('=') || rhs.contains('=') {
         return false;
     }
-    let num = if lhs.trim().eq_ignore_ascii_case("ps") {
-        rhs.trim().parse::<f64>().ok()
-    } else if rhs.trim().eq_ignore_ascii_case("ps") {
-        lhs.trim().parse::<f64>().ok()
+    let l = lhs.trim();
+    let r = rhs.trim();
+    if (l.eq_ignore_ascii_case("draw_type") && r.parse::<i64>().is_ok())
+        || (r.eq_ignore_ascii_case("draw_type") && l.parse::<i64>().is_ok())
+    {
+        return true;
+    }
+    let num = if l.eq_ignore_ascii_case("ps") || l.eq_ignore_ascii_case("vs") {
+        r.parse::<f64>().ok()
+    } else if r.eq_ignore_ascii_case("ps") || r.eq_ignore_ascii_case("vs") {
+        l.parse::<f64>().ok()
     } else {
         None
     };
@@ -353,6 +361,148 @@ fn find_ps_dispatch_blocks(lines: &[String], local_fis: &[f64]) -> Vec<PsDispatc
     }
 
     blocks
+}
+
+#[derive(Debug, Clone)]
+enum NestedShaderLine {
+    Binding {
+        binding: PsBindingLine,
+        dedented_indent: String,
+    },
+    KeepDedented {
+        line_idx: usize,
+        rendered: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct NestedShaderGuardBlock {
+    start_idx: usize,
+    endif_idx: usize,
+    lines: Vec<NestedShaderLine>,
+}
+
+fn dedent_one_level(line: &str, outer_indent: &str) -> String {
+    if let Some(rest) = line.strip_prefix(outer_indent) {
+        let trimmed_one = rest
+            .strip_prefix("    ")
+            .or_else(|| rest.strip_prefix('\t'))
+            .or_else(|| rest.strip_prefix("  "))
+            .unwrap_or(rest);
+        format!("{outer_indent}{trimmed_one}")
+    } else {
+        line.to_string()
+    }
+}
+
+/// Finds single-branch local shader-guarded blocks (`if vs/ps == <local_fi> [&& draw_type == N]`)
+/// whose body consists exclusively of convertible `ps-t<N> = [ref] Resource*` bindings and
+/// optional nested user-variable `if`/`elif`/`else`/`endif` toggles.
+fn find_nested_shader_guard_blocks(lines: &[String], local_fis: &[f64]) -> Vec<NestedShaderGuardBlock> {
+    if local_fis.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        match CfKeyword::parse(&lines[i]) {
+            Some(CfKeyword::If(cond)) if depth == 0 && parse_local_ps_dispatch_cond(cond, local_fis) => {
+                let start_idx = i;
+                let outer_indent: String = lines[i]
+                    .chars()
+                    .take_while(|c| c.is_whitespace() && *c != '\r' && *c != '\n')
+                    .collect();
+                let mut inner_depth = 1usize;
+                let mut valid = true;
+                let mut has_binding = false;
+                let mut items = Vec::new();
+                let mut j = i + 1;
+                let mut endif_idx = None;
+                while j < lines.len() {
+                    match CfKeyword::parse(&lines[j]) {
+                        Some(CfKeyword::If(_)) => {
+                            inner_depth += 1;
+                            items.push(NestedShaderLine::KeepDedented {
+                                line_idx: j,
+                                rendered: dedent_one_level(&lines[j], &outer_indent),
+                            });
+                        }
+                        Some(CfKeyword::Elif(_) | CfKeyword::Else) => {
+                            if inner_depth == 1 {
+                                valid = false;
+                            } else {
+                                items.push(NestedShaderLine::KeepDedented {
+                                    line_idx: j,
+                                    rendered: dedent_one_level(&lines[j], &outer_indent),
+                                });
+                            }
+                        }
+                        Some(CfKeyword::Endif) => {
+                            inner_depth -= 1;
+                            if inner_depth == 0 {
+                                endif_idx = Some(j);
+                                break;
+                            }
+                            items.push(NestedShaderLine::KeepDedented {
+                                line_idx: j,
+                                rendered: dedent_one_level(&lines[j], &outer_indent),
+                            });
+                        }
+                        None => {
+                            let trimmed = lines[j].trim();
+                            if trimmed.is_empty() || trimmed.starts_with(';') {
+                                items.push(NestedShaderLine::KeepDedented {
+                                    line_idx: j,
+                                    rendered: dedent_one_level(&lines[j], &outer_indent),
+                                });
+                            } else if is_active_draw_command(&lines[j]) {
+                                valid = false;
+                            } else if let Some((slot_id, _, res_name, comment)) = parse_convertible_slot_line(&lines[j])
+                            {
+                                has_binding = true;
+                                let dedented = dedent_one_level(&lines[j], &outer_indent);
+                                let dedented_indent: String = dedented
+                                    .chars()
+                                    .take_while(|c| c.is_whitespace() && *c != '\r' && *c != '\n')
+                                    .collect();
+                                items.push(NestedShaderLine::Binding {
+                                    binding: PsBindingLine {
+                                        line_idx: j,
+                                        slot_id,
+                                        res_name,
+                                        comment,
+                                    },
+                                    dedented_indent,
+                                });
+                            } else {
+                                valid = false;
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+                if let Some(end) = endif_idx {
+                    if valid && has_binding {
+                        out.push(NestedShaderGuardBlock {
+                            start_idx,
+                            endif_idx: end,
+                            lines: items,
+                        });
+                    }
+                    i = end + 1;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            Some(CfKeyword::If(_)) => depth += 1,
+            Some(CfKeyword::Endif) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 fn srgb_match_score(branch: &PsDispatchBranch, cid: u32, index: &CharacterDHashIndex, analysis: &ModAnalysis) -> usize {
@@ -562,16 +712,24 @@ pub(super) fn stage_ps_dispatch(
     }
 
     let mut blocks_by_sec: HashMap<usize, Vec<PsDispatchBlock>> = HashMap::new();
+    let mut nested_by_sec: HashMap<usize, Vec<NestedShaderGuardBlock>> = HashMap::new();
     for (sec_idx, sec) in ini.sections.iter().enumerate() {
-        if analysis.effective_component_id(sec).is_none() {
+        let cids = analysis.effective_component_ids(sec);
+        if cids.is_empty() {
             continue;
         }
-        let blocks = find_ps_dispatch_blocks(&sec.lines, &local_fis);
-        if !blocks.is_empty() {
-            blocks_by_sec.insert(sec_idx, blocks);
+        if cids.len() == 1 {
+            let blocks = find_ps_dispatch_blocks(&sec.lines, &local_fis);
+            if !blocks.is_empty() {
+                blocks_by_sec.insert(sec_idx, blocks);
+            }
+        }
+        let nested = find_nested_shader_guard_blocks(&sec.lines, &local_fis);
+        if !nested.is_empty() {
+            nested_by_sec.insert(sec_idx, nested);
         }
     }
-    if blocks_by_sec.is_empty() {
+    if blocks_by_sec.is_empty() && nested_by_sec.is_empty() {
         return StagedPsDispatchPlan::default();
     }
 
@@ -733,6 +891,7 @@ pub(super) fn stage_ps_dispatch(
                 indent: first_blk.indent.clone(),
                 drop_lines,
                 emissions,
+                verbatim_lines: Vec::new(),
             });
         }
 
@@ -741,7 +900,176 @@ pub(super) fn stage_ps_dispatch(
         }
     }
 
+    stage_nested_shader_guard_blocks(
+        ini,
+        index,
+        analysis,
+        pending_slots,
+        rabbitfx_shadow,
+        format_dispatch_claimed_lines,
+        &res_binds_non_r8,
+        &claimed_override_dhashes,
+        nested_by_sec,
+        &mut plan,
+    );
+
     plan
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_nested_shader_guard_blocks(
+    ini: &IniCstDocument,
+    index: &CharacterDHashIndex,
+    analysis: &ModAnalysis,
+    pending_slots: &HashSet<(String, String)>,
+    rabbitfx_shadow: &RabbitFxShadowIndex,
+    format_dispatch_claimed_lines: &HashMap<usize, HashSet<usize>>,
+    res_binds_non_r8: &HashSet<String>,
+    claimed_override_dhashes: &HashSet<String>,
+    mut nested_by_sec: HashMap<usize, Vec<NestedShaderGuardBlock>>,
+    plan: &mut StagedPsDispatchPlan,
+) {
+    for (sec_idx, sec) in ini.sections.iter().enumerate() {
+        let Some(nested_blocks) = nested_by_sec.remove(&sec_idx) else {
+            continue;
+        };
+        let cids = analysis.effective_component_ids(sec);
+        if cids.is_empty() {
+            continue;
+        }
+        let sec_low = sec.name.to_ascii_lowercase();
+        let fd_claimed = format_dispatch_claimed_lines.get(&sec_idx);
+        let scope = ScopeTree::parse(&sec.lines);
+
+        for blk in nested_blocks {
+            let already_claimed = plan
+                .claimed_lines
+                .get(&sec_idx)
+                .is_some_and(|s| (blk.start_idx..=blk.endif_idx).any(|li| s.contains(&li)));
+            if already_claimed || (blk.start_idx..=blk.endif_idx).any(|li| fd_claimed.is_some_and(|s| s.contains(&li)))
+            {
+                continue;
+            }
+            stage_single_nested_guard_block(
+                sec_idx,
+                sec,
+                &sec_low,
+                &cids,
+                &scope,
+                blk,
+                index,
+                analysis,
+                pending_slots,
+                rabbitfx_shadow,
+                res_binds_non_r8,
+                claimed_override_dhashes,
+                plan,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_single_nested_guard_block(
+    sec_idx: usize,
+    sec: &crate::domain::cst::IniCstSection,
+    sec_low: &str,
+    cids: &[u32],
+    scope: &ScopeTree,
+    blk: NestedShaderGuardBlock,
+    index: &CharacterDHashIndex,
+    analysis: &ModAnalysis,
+    pending_slots: &HashSet<(String, String)>,
+    rabbitfx_shadow: &RabbitFxShadowIndex,
+    res_binds_non_r8: &HashSet<String>,
+    claimed_override_dhashes: &HashSet<String>,
+    plan: &mut StagedPsDispatchPlan,
+) {
+    let mut pending_groups: Vec<StagedPsDispatchGroup> = Vec::new();
+    let mut verbatim_lines: Vec<(usize, String)> = Vec::new();
+    let mut blk_owned_slots: Vec<(u32, u32)> = Vec::new();
+    let mut blk_owned_filters: Vec<(u32, String, String)> = Vec::new();
+    let mut blk_converted_res: Vec<String> = Vec::new();
+
+    for item in &blk.lines {
+        match item {
+            NestedShaderLine::KeepDedented { line_idx, rendered } => {
+                verbatim_lines.push((*line_idx, rendered.clone()));
+            }
+            NestedShaderLine::Binding {
+                binding,
+                dedented_indent,
+            } => {
+                let res_low = binding.res_name.to_ascii_lowercase();
+                if pending_slots.contains(&(sec_low.to_string(), format!("ps-t{}", binding.slot_id)))
+                    || rabbitfx_shadow.shadows_slot(sec_idx, &sec.lines, scope, binding.line_idx, binding.slot_id)
+                    || analysis.resources.missing_resources.contains(&res_low)
+                {
+                    return;
+                }
+                let anchor_section = analysis.existing_sections.get(&res_low).cloned();
+                let comment_suffix = binding
+                    .comment
+                    .as_deref()
+                    .map(|c| format!(" {}", c))
+                    .unwrap_or_default();
+                let mut line_emissions = Vec::new();
+                let mut seen = HashSet::new();
+                for &cid in cids {
+                    let Some(entries) = resolve_binding_entries(
+                        cid,
+                        binding,
+                        true,
+                        index,
+                        analysis,
+                        res_binds_non_r8,
+                        claimed_override_dhashes,
+                    ) else {
+                        return;
+                    };
+                    blk_owned_slots.push((cid, binding.slot_id));
+                    for entry in entries {
+                        blk_owned_filters.push((cid, entry.fmt_upper.clone(), entry.dh_low.clone()));
+                        if seen.insert((entry.fmt_upper.clone(), entry.dh_low.clone())) {
+                            line_emissions.push(StagedPsDispatchEmission {
+                                res_name: binding.res_name.clone(),
+                                anchor_section: anchor_section.clone(),
+                                comment_suffix: comment_suffix.clone(),
+                                entry,
+                            });
+                        }
+                    }
+                }
+                if line_emissions.is_empty() {
+                    return;
+                }
+                blk_converted_res.push(res_low);
+                pending_groups.push(StagedPsDispatchGroup {
+                    replace_line_idx: binding.line_idx,
+                    indent: dedented_indent.clone(),
+                    drop_lines: Vec::new(),
+                    emissions: line_emissions,
+                    verbatim_lines: Vec::new(),
+                });
+            }
+        }
+    }
+    if pending_groups.is_empty() {
+        return;
+    }
+
+    pending_groups[0].drop_lines.push(blk.start_idx);
+    pending_groups[0].drop_lines.push(blk.endif_idx);
+    pending_groups[0].verbatim_lines = verbatim_lines;
+
+    plan.claimed_lines
+        .entry(sec_idx)
+        .or_default()
+        .extend(blk.start_idx..=blk.endif_idx);
+    plan.owned_slots.extend(blk_owned_slots);
+    plan.owned_filters.extend(blk_owned_filters);
+    plan.converted_resources.extend(blk_converted_res);
+    plan.by_section.entry(sec_idx).or_default().extend(pending_groups);
 }
 
 pub(super) fn materialize_ps_dispatch(
@@ -774,6 +1102,9 @@ pub(super) fn materialize_ps_dispatch(
                 drop_lines.insert(group.replace_line_idx);
             } else {
                 line_replacements.insert(group.replace_line_idx, rendered);
+            }
+            for (li, text) in group.verbatim_lines {
+                line_replacements.insert(li, vec![text]);
             }
             drop_lines.extend(group.drop_lines);
         }

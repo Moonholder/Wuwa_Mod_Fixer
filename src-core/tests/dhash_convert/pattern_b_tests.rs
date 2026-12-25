@@ -5250,3 +5250,318 @@ endif
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pattern_b_skips_slot_already_nulled_on_dominating_path() {
+    let dir = std::env::temp_dir().join(format!("wmf_prior_null_slot_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/other_3.dds"), 99);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "bcd329eb".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                slot: Some(vec![7]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("a763a9e9661baf27:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $swapvar_toggle_29 = 0
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t7
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent3]
+hash = 4705b82b
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    ps-t7 = null
+    if $swapvar_toggle_29 == 0
+        ps-t7 = ref Resource_Texture_other_3
+    endif
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[Resource_Texture_other_3]
+filename = Textures/other_3.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    convert_document_with_dir(&mut doc, &cfg, &HashMap::new(), &HashSet::new(), Some(&dir));
+    let out = doc.to_string();
+
+    assert!(out.contains("ps-t7 = ref Resource_Texture_other_3"), "{out}");
+    assert!(!out.contains("ps-t[Filter"), "{out}");
+    assert!(!out.contains("[Filter_Texture_other_3]"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pattern_b_skips_conditional_srgb_resource_bound_to_linear_unorm_slot() {
+    let dir = std::env::temp_dir().join(format!("wmf_cond_srgb_mismatch_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/other_3.dds"), 99);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "0d9d3a97".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                slot: Some(vec![7]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("18d88b8739264796:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $swapvar_toggle_23 = 0
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t7
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent3]
+hash = 9bb8b247
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    if $swapvar_toggle_23 == 0
+        ps-t7 = ref Resource_Texture_other_3
+        ps-t8 = ref Resource_Texture_other_3
+    else
+        ps-t8 = null
+    endif
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[Resource_Texture_other_3]
+filename = Textures/other_3.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    convert_document_with_dir(&mut doc, &cfg, &HashMap::new(), &HashSet::new(), Some(&dir));
+    let out = doc.to_string();
+
+    assert!(out.contains("ps-t7 = ref Resource_Texture_other_3"), "{out}");
+    assert!(!out.contains("ps-t[Filter"), "{out}");
+    assert!(!out.contains("[Filter_Texture_other_3]"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pattern_b_unwraps_shared_helper_vs_draw_type_guard_with_nested_toggle() {
+    let dir = std::env::temp_dir().join(format!("wmf_shared_helper_vs_guard_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/normal.dds"), 98);
+    write_test_dx10_dds(&dir.join("Textures/other_2.dds"), 99);
+    std::fs::write(dir.join("Textures/other_1.jpg"), b"fakejpg").unwrap();
+    write_test_dx10_dds(&dir.join("Textures/main.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/main_flower.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/other_3.dds"), 99);
+
+    let mut textures = HashMap::new();
+    for (h, id, typ, slot, dh) in [
+        ("c3n00001", 3, "N", 0, "1111111111111111:7u"),
+        ("c3l00001", 3, "L", 1, "2222222222222222:3u"),
+        ("c3m00001", 3, "M", 2, "3333333333333333:r8"),
+        ("c3d00001", 3, "D", 3, "4444444444444444:7s"),
+        ("c3o00001", 3, "", 7, "5555555555555555:7s"),
+        ("c7n00001", 7, "N", 0, "6666666666666666:7u"),
+        ("c7l00001", 7, "L", 1, "7777777777777777:3u"),
+        ("c7m00001", 7, "M", 2, "8888888888888888:r8"),
+        ("c7d00001", 7, "D", 3, "9999999999999999:7s"),
+    ] {
+        textures.insert(
+            h.to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![id],
+                    type_: typ.to_string(),
+                    slot: Some(vec![slot]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse(dh).unwrap()],
+                ..Default::default()
+            },
+        );
+    }
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $swapvar_toggle_29 = 0
+
+[ShaderOverrideVS]
+hash = 7063a29e3f10134e
+filter_index = 114514.1
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[CommandListSetTexture]
+if vs == 114514.1 && draw_type == 2
+    ps-t0 = ref Resource_Texture_normal
+    ps-t1 = ref Resource_Texture_other_2
+    ps-t2 = ref Resource_Texture_other_1
+    if $swapvar_toggle_29 == 0
+        ps-t3 = ref Resource_Texture_main_flower
+    else
+        ps-t3 = ref Resource_Texture_main
+    endif
+endif
+
+[TextureOverrideComponent3]
+hash = 4705b82b
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandListSetTexture
+    ps-t7 = null
+    if $swapvar_toggle_29 == 0
+        ps-t7 = ref Resource_Texture_other_3
+    endif
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideComponent7]
+hash = 4705b82b
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandListSetTexture
+    drawindexed = 50, 100, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[Resource_Texture_normal]
+filename = Textures/normal.dds
+[Resource_Texture_other_2]
+filename = Textures/other_2.dds
+[Resource_Texture_other_1]
+filename = Textures/other_1.jpg
+[Resource_Texture_main]
+filename = Textures/main.dds
+[Resource_Texture_main_flower]
+filename = Textures/main_flower.dds
+[Resource_Texture_other_3]
+filename = Textures/other_3.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    let helper_pos = out.find("[CommandListSetTexture]").unwrap();
+    let comp3_pos = out.find("[TextureOverrideComponent3]").unwrap();
+    let helper_body = &out[helper_pos..comp3_pos];
+
+    // Outer stale VS guard is unwrapped while inner user toggle is preserved.
+    assert!(!helper_body.contains("vs == 114514.1"), "{helper_body}");
+    assert!(helper_body.contains("if $swapvar_toggle_29 == 0"), "{helper_body}");
+    assert!(helper_body.contains("else"), "{helper_body}");
+    assert!(helper_body.contains("endif"), "{helper_body}");
+
+    // Both C3 and C7 dHashes are emitted for all 4 slots (N/L/M/D).
+    for dh in [
+        "1111111111111111",
+        "2222222222222222",
+        "3333333333333333",
+        "4444444444444444",
+        "6666666666666666",
+        "7777777777777777",
+        "8888888888888888",
+        "9999999999999999",
+    ] {
+        assert!(out.contains(dh), "missing dHash {dh} in:\n{out}");
+    }
+    assert_eq!(
+        helper_body.matches("= ref Resource_Texture_normal").count(),
+        2,
+        "{helper_body}"
+    );
+    assert_eq!(
+        helper_body.matches("= ref Resource_Texture_other_2").count(),
+        2,
+        "{helper_body}"
+    );
+    assert_eq!(
+        helper_body.matches("= ref Resource_Texture_other_1").count(),
+        2,
+        "{helper_body}"
+    );
+    assert_eq!(
+        helper_body.matches("= ref Resource_Texture_main_flower").count(),
+        2,
+        "{helper_body}"
+    );
+    assert_eq!(
+        helper_body.matches("= ref Resource_Texture_main\n").count(),
+        2,
+        "{helper_body}"
+    );
+
+    // Component3 `ps-t7` remains native because `ps-t7 = null` dominates it.
+    assert!(out.contains("ps-t7 = ref Resource_Texture_other_3"), "{out}");
+    assert!(!out.contains("5555555555555555"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
