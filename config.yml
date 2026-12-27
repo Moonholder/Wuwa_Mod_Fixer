@@ -1,7 +1,7 @@
 version:
   min_required_version: 4.0.0
-  current_version: 4.0.0
-  latest_program_version: 4.0.3
+  current_version: 4.0.1
+  latest_program_version: 4.0.4
   update_url: https://github.com/Moonholder/Wuwa_Mod_Fixer/releases/latest
   support_url_cn: https://support.jix.de5.net
   support_url_intl: https://ko-fi.com/moonholder
@@ -36,11 +36,15 @@ lang:
       * 默认开启 dHash 新版体系转换：自动迁移旧版 Hash、硬编码 ps-t 槽位及旧版 RabbitFX 纹理替换，跨版本/画质/LOD 自动适配
       * 修复主角/皮肤及其表情
       * 修复琳奈皮肤（LynaeSkin1）版本更新后的模型失效与骨骼错位
+      * 修复卡卡罗（Calcharo）版本更新后的模型、表情及大招上身贴图
+      * 新增绯雪皮肤（HiyukiSkin1）与莫宁皮肤（MornyeSkin1）dHash 配置
     en: |+
       Fix Update: Please update XXMI to the latest version (XXMI-DLL v1.4.6+ & latest WWMI Package recommended).
       * dHash conversion enabled by default: migrates legacy hashes, hardcoded ps-t slots, and RabbitFX texture swaps into cross-patch, quality-agnostic, and LOD-invariant Filters
       * Fixed Rover / skins and their facial expressions
       * Fixed Lynae's skin (LynaeSkin1) mod breakage and skeleton vertex group shifts
+      * Fixed Calcharo mod breakage, facial expressions, and ult torso textures
+      * Added dHash configs for Hiyuki's skin (HiyukiSkin1) and Mornye's skin (MornyeSkin1)
 
   intro_note:
     zh: |+
