@@ -460,7 +460,9 @@ fn build_conversion_plan(
         prior_owned_filters.extend(b.owned_filters.iter().cloned());
         for sec in b.by_section.values() {
             for line in &sec.lines {
-                prior_converted_resources.insert(line.res_name.to_ascii_lowercase());
+                if !line.is_null_unbind {
+                    prior_converted_resources.insert(line.res_name.to_ascii_lowercase());
+                }
             }
         }
     }
@@ -507,6 +509,9 @@ fn build_conversion_plan(
     if let Some(ref b) = staged_b {
         for sec in b.by_section.values() {
             for line in &sec.lines {
+                if line.is_null_unbind {
+                    continue;
+                }
                 for item in &line.entries {
                     filter_reg.record_resource_usage(&item.fmt_upper, &item.dh_low, &line.res_name);
                 }
