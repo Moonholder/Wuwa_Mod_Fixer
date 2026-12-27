@@ -495,13 +495,30 @@ pub fn inject_dhash_blocks_for_component(
     };
     let prefix = prefix_ref.map(str::to_string);
 
-    let is_multi_trigger = {
+    let (is_multi_trigger, common_trigger_guards) = {
         let comp_view = crate::domain::sections::ComponentSectionView {
             section: &mut ini.sections[sec_idx],
             component_id: cid,
             component_prefix: prefix.clone(),
         };
-        !comp_view.multi_trigger_indices().is_empty()
+        let multi_indices = comp_view.multi_trigger_indices();
+        if multi_indices.is_empty() {
+            (false, HashSet::new())
+        } else {
+            let mut iter = multi_indices.into_iter();
+            let mut common = iter
+                .next()
+                .map(|idx| comp_view.enclosing_if_conditions_at(idx))
+                .unwrap_or_default();
+            for idx in iter {
+                let conds = comp_view.enclosing_if_conditions_at(idx);
+                common.retain(|c| conds.contains(c));
+                if common.is_empty() {
+                    break;
+                }
+            }
+            (true, common)
+        }
     };
 
     if !is_multi_trigger {
@@ -510,16 +527,7 @@ pub fn inject_dhash_blocks_for_component(
             component_id: cid,
             component_prefix: prefix,
         };
-        let mut blocks_to_inject = Vec::new();
-        let mut queued_blocks: HashSet<Vec<String>> = HashSet::new();
-        for block in blocks {
-            let normalized = block.normalized_trimmed_lines();
-            if !normalized.is_empty() && queued_blocks.insert(normalized) && !comp_view.contains_normalized_block(block)
-            {
-                blocks_to_inject.push(block.clone());
-            }
-        }
-        return comp_view.inject_dhash_blocks(&blocks_to_inject);
+        return comp_view.inject_dhash_blocks(blocks);
     }
 
     let helper_name = IniCstSection::dhash_helper_commandlist_name(prefix.as_deref(), cid);
@@ -531,15 +539,17 @@ pub fn inject_dhash_blocks_for_component(
     let mut blocks_to_append = Vec::new();
     let mut queued_blocks: HashSet<Vec<String>> = HashSet::new();
     for block in blocks {
-        let normalized = block.normalized_trimmed_lines();
+        let mut effective = block.clone();
+        effective.strip_redundant_outer_guards(&common_trigger_guards);
+        let normalized = effective.normalized_trimmed_lines();
         if normalized.is_empty() || !queued_blocks.insert(normalized) {
             continue;
         }
-        let in_comp = section_contains_normalized_block(&ini.sections[sec_idx].lines, block);
-        let in_helper =
-            existing_helper_idx.is_some_and(|hidx| section_contains_normalized_block(&ini.sections[hidx].lines, block));
+        let in_comp = section_contains_normalized_block(&ini.sections[sec_idx].lines, &effective);
+        let in_helper = existing_helper_idx
+            .is_some_and(|hidx| section_contains_normalized_block(&ini.sections[hidx].lines, &effective));
         if !in_comp && !in_helper {
-            blocks_to_append.push(block.clone());
+            blocks_to_append.push(effective);
         }
     }
 

@@ -2083,3 +2083,248 @@ filename = Textures/Body.dds
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn missing_file_duplicate_override_never_clobbers_live_pattern_a_filter() {
+    let (cfg, shared) = make_test_config_and_shared();
+    let dir = std::env::temp_dir().join(format!(
+        "wmf_missing_dup_override_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/LiveA.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/LiveB.dds"), 99);
+
+    // Case 1: missing-file override BEFORE live conditional override (same hash).
+    // Case 2: live unconditional override BEFORE missing-file override (same hash).
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 91cff509
+run = CommandListTriggerResourceOverrides
+drawindexed = 100, 0, 0
+run = CommandListCleanupSharedResources
+
+[TextureOverrideComponent3]
+hash = 91cff509
+run = CommandListTriggerResourceOverrides
+drawindexed = 100, 100, 0
+run = CommandListCleanupSharedResources
+
+[ResourceMissing0]
+filename = Textures/Missing0.dds
+
+[TextureOverrideMissingBeforeLive]
+hash = fc6b51c6
+match_priority = 0
+this = ResourceMissing0
+
+[ResourceLiveA]
+filename = Textures/LiveA.dds
+
+[ResourceLiveB]
+filename = Textures/LiveB.dds
+
+[TextureOverrideLiveConditional]
+hash = fc6b51c6
+match_priority = 0
+if $color == 0
+    this = ResourceLiveA
+else
+    this = ResourceLiveB
+endif
+
+[TextureOverrideLiveBeforeMissing]
+hash = af2d362b
+match_priority = 0
+this = ResourceLiveA
+
+[ResourceMissing3]
+filename = Textures/Missing3.dds
+
+[TextureOverrideMissingAfterLive]
+hash = af2d362b
+match_priority = 0
+this = ResourceMissing3
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    assert!(
+        !out.contains("= null"),
+        "dead missing-file duplicate must not emit null:\n{out}"
+    );
+    assert!(out.contains("ps-t[Filter_C0_L_e5a4d607] = ref ResourceLiveA"), "{out}");
+    assert!(out.contains("ps-t[Filter_C0_L_e5a4d607] = ref ResourceLiveB"), "{out}");
+    assert!(out.contains("ps-t[FilterLiveA] = ref ResourceLiveA"), "{out}");
+    assert!(!out.contains("[TextureOverrideMissingBeforeLive]"), "{out}");
+    assert!(!out.contains("[TextureOverrideMissingAfterLive]"), "{out}");
+    assert!(InvariantVerifier::verify(&doc).is_clean());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &shared,
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merged_mod_redundant_enclosing_guards_are_stripped_on_injection() {
+    let cfg = CharacterConfig {
+        textures: HashMap::from([
+            (
+                "fc6b51c6".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![0],
+                        type_: "D".to_string(),
+                        slot: Some(vec![0]),
+                        ..Default::default()
+                    }),
+                    dh: vec![DHashEntry::parse("e5a4d60731b89012:7s").unwrap()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "af2d362b".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![0],
+                        type_: "N".to_string(),
+                        slot: Some(vec![1]),
+                        ..Default::default()
+                    }),
+                    dh: vec![DHashEntry::parse("6c65c9e69684a58d:7u").unwrap()],
+                    ..Default::default()
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "wmf_redundant_enclosing_guards_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/Tex0.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/Tex1.dds"), 99);
+
+    let ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t0
+CheckTextureOverride = ps-t1
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent0]
+hash = 91cff509
+if $\\baizhi_nude_7in1\\Master\\swapvar==1
+    if $\\]\\Master\\swapvar==0
+        $object_detected = 1
+        if $mod_enabled
+            handling = skip
+            run = CommandListTriggerResourceOverrides
+            if ResourceMergedSkeleton !== null
+                drawindexed = 100, 0, 0
+            endif
+            run = CommandListCleanupSharedResources
+        endif
+    endif
+endif
+
+[TextureOverrideTex0]
+hash = fc6b51c6
+match_priority = 0
+if $\\baizhi_nude_7in1\\Master\\swapvar==1
+    if $\\]\\Master\\swapvar==0
+        if $object_detected
+            this = ResourceTex0
+        endif
+    endif
+endif
+
+[TextureOverrideTex1]
+hash = af2d362b
+match_priority = 0
+if $\\baizhi_nude_7in1\\Master\\swapvar==1
+    if $\\]\\Master\\swapvar==0
+        if $object_detected
+            this = ResourceTex1
+        endif
+    endif
+endif
+
+[ResourceTex0]
+filename = Textures/Tex0.dds
+
+[ResourceTex1]
+filename = Textures/Tex1.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+    let comp_start = out.find("[TextureOverrideComponent0]").unwrap();
+    let comp_end = out[comp_start + 1..]
+        .find("\n[")
+        .map(|o| comp_start + 1 + o)
+        .unwrap_or(out.len());
+    let comp_body = &out[comp_start..comp_end];
+
+    // Outer enclosing guards must appear only once (the original wrapper), never duplicated before drawindexed.
+    assert_eq!(
+        comp_body.matches("if $\\baizhi_nude_7in1\\Master\\swapvar==1").count(),
+        1,
+        "{comp_body}"
+    );
+    assert_eq!(
+        comp_body.matches("if $\\]\\Master\\swapvar==0").count(),
+        1,
+        "{comp_body}"
+    );
+    assert!(comp_body.contains("ps-t[FilterTex0] = ref ResourceTex0"), "{comp_body}");
+    assert!(comp_body.contains("ps-t[FilterTex1] = ref ResourceTex1"), "{comp_body}");
+    assert!(InvariantVerifier::verify(&doc).is_clean());
+
+    // Pass 2 must be strictly idempotent against the stripped bare bindings.
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

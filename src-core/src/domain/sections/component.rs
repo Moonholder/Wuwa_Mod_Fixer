@@ -547,23 +547,84 @@ impl<'a> ComponentSectionView<'a> {
         modified
     }
 
+    /// Returns normalized positive `if`/`elif` conditions currently active on the control-flow
+    /// stack dominating `line_idx`.
+    pub fn enclosing_if_conditions_at(&self, line_idx: usize) -> HashSet<String> {
+        let mut stack: Vec<Option<String>> = Vec::new();
+        let limit = line_idx.min(self.section.lines.len());
+        for line in &self.section.lines[..limit] {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') {
+                continue;
+            }
+            let mut words = trimmed.split_whitespace();
+            let first = words.next().unwrap_or("").to_ascii_lowercase();
+            let second = words.next().map(str::to_ascii_lowercase);
+            match first.as_str() {
+                "if" => {
+                    let norm = ControlFlowBlock::normalize_condition_for_guard_match(trimmed[2..].trim());
+                    stack.push((!norm.is_empty()).then_some(norm));
+                }
+                "elif" => {
+                    let norm = ControlFlowBlock::normalize_condition_for_guard_match(trimmed[4..].trim());
+                    if let Some(top) = stack.last_mut() {
+                        *top = (!norm.is_empty()).then_some(norm);
+                    }
+                }
+                "else" if second.as_deref() == Some("if") => {
+                    let after_else = trimmed[4..].trim_start();
+                    let norm = ControlFlowBlock::normalize_condition_for_guard_match(after_else[2..].trim());
+                    if let Some(top) = stack.last_mut() {
+                        *top = (!norm.is_empty()).then_some(norm);
+                    }
+                }
+                "else" => {
+                    if let Some(top) = stack.last_mut() {
+                        *top = None;
+                    }
+                }
+                "endif" => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+        }
+        stack.into_iter().flatten().collect()
+    }
+
     /// Injects converted `ps-t[Filter*] = ref ...` control flow blocks in order at every
-    /// applicable trigger/setup anchor.
+    /// applicable trigger/setup anchor, stripping outer `if` guards already guaranteed true
+    /// at each anchor and skipping blocks already present in the section.
     pub fn inject_dhash_blocks(&mut self, blocks: &[ControlFlowBlock]) -> bool {
         if blocks.is_empty() {
             return false;
         }
         let anchors = self.find_dhash_injection_anchors();
-        let mut injected = false;
-        for (insert_idx, base_indent) in anchors.into_iter().rev() {
+        let mut planned_injections: Vec<(usize, Vec<String>)> = Vec::new();
+        for (insert_idx, base_indent) in anchors {
+            let enclosing = self.enclosing_if_conditions_at(insert_idx);
+            let mut queued_for_anchor: HashSet<Vec<String>> = HashSet::new();
             let mut rendered = Vec::new();
             for block in blocks {
-                rendered.extend(block.to_lines_with_base_indent(&base_indent));
+                let mut effective = block.clone();
+                effective.strip_redundant_outer_guards(&enclosing);
+                let normalized = effective.normalized_trimmed_lines();
+                if normalized.is_empty()
+                    || !queued_for_anchor.insert(normalized)
+                    || self.contains_normalized_block(&effective)
+                {
+                    continue;
+                }
+                rendered.extend(effective.to_lines_with_base_indent(&base_indent));
             }
             if !rendered.is_empty() {
-                self.section.lines.splice(insert_idx..insert_idx, rendered);
-                injected = true;
+                planned_injections.push((insert_idx, rendered));
             }
+        }
+        let mut injected = false;
+        for (insert_idx, rendered) in planned_injections.into_iter().rev() {
+            self.section.lines.splice(insert_idx..insert_idx, rendered);
+            injected = true;
         }
         injected
     }

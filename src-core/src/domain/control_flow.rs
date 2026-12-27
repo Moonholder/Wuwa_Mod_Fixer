@@ -1,5 +1,7 @@
 // src-core/src/domain/control_flow.rs
 
+use std::collections::HashSet;
+
 use crate::infra::ini_syntax::parse_line_ref;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -791,6 +793,72 @@ impl ControlFlowBlock {
         }
         any_stripped
     }
+
+    /// Normalizes an `if`/`elif` condition for structural equality comparison
+    /// (strips trailing inline comments, lowercases, and ignores whitespace).
+    pub fn normalize_condition_for_guard_match(cond: &str) -> String {
+        let without_comment = cond.split(';').next().unwrap_or(cond);
+        without_comment
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// Recursively unwraps single-branch `if <cond> ... endif` blocks whose normalized
+    /// condition is already guaranteed true by an enclosing guard at the injection site.
+    /// Blocks with `elif` or `else` branches are never unwrapped.
+    pub fn strip_redundant_outer_guards(&mut self, enclosing_conditions: &HashSet<String>) -> bool {
+        if enclosing_conditions.is_empty() {
+            return false;
+        }
+        Self::strip_redundant_guards_recursive(&mut self.statements, enclosing_conditions)
+    }
+
+    fn strip_redundant_guards_recursive(stmts: &mut Vec<Statement>, enclosing_conditions: &HashSet<String>) -> bool {
+        let mut any_stripped = false;
+        let mut i = 0;
+        while i < stmts.len() {
+            let is_redundant = match &stmts[i] {
+                Statement::IfBlock { branches, else_branch } => {
+                    branches.len() == 1
+                        && else_branch.is_none()
+                        && enclosing_conditions
+                            .contains(&Self::normalize_condition_for_guard_match(&branches[0].condition))
+                }
+                _ => false,
+            };
+
+            if is_redundant {
+                if let Statement::IfBlock { mut branches, .. } = stmts.remove(i) {
+                    let mut inner = branches.remove(0).body;
+                    Self::strip_redundant_guards_recursive(&mut inner, enclosing_conditions);
+                    let inner_len = inner.len();
+                    for (offset, stmt) in inner.into_iter().enumerate() {
+                        stmts.insert(i + offset, stmt);
+                    }
+                    i += inner_len;
+                    any_stripped = true;
+                    continue;
+                }
+            }
+
+            if let Statement::IfBlock { branches, else_branch } = &mut stmts[i] {
+                for b in branches {
+                    if Self::strip_redundant_guards_recursive(&mut b.body, enclosing_conditions) {
+                        any_stripped = true;
+                    }
+                }
+                if let Some(e) = else_branch {
+                    if Self::strip_redundant_guards_recursive(e, enclosing_conditions) {
+                        any_stripped = true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        any_stripped
+    }
 }
 
 #[cfg(test)]
@@ -836,6 +904,54 @@ mod tests {
         let stripped = block.strip_outer_object_detected();
         assert!(stripped);
         assert_eq!(block.to_lines(), vec!["    this = ResourceCustomTex".to_string()]);
+    }
+
+    #[test]
+    fn test_strip_redundant_outer_guards_nested_and_preserves_inner() {
+        let lines = vec![
+            "if $\\baizhi_nude_7in1\\Master\\swapvar == 1".to_string(),
+            "    if $\\]\\Master\\swapvar==0".to_string(),
+            "        if $inner_toggle == 1".to_string(),
+            "            ps-t[FilterTexture0] = ref ResourceTexture0".to_string(),
+            "        endif".to_string(),
+            "    endif".to_string(),
+            "endif".to_string(),
+        ];
+        let enclosing: HashSet<String> = [
+            ControlFlowBlock::normalize_condition_for_guard_match("$\\baizhi_nude_7in1\\Master\\swapvar==1"),
+            ControlFlowBlock::normalize_condition_for_guard_match("$\\]\\Master\\swapvar == 0"),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut block = ControlFlowBlock::parse(&lines);
+        assert!(block.strip_redundant_outer_guards(&enclosing));
+        assert_eq!(
+            block.normalized_trimmed_lines(),
+            vec![
+                "if $inner_toggle == 1",
+                "ps-t[FilterTexture0] = ref ResourceTexture0",
+                "endif",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_strip_redundant_outer_guards_keeps_elif_else_blocks() {
+        let lines = vec![
+            "if $swapvar == 1".to_string(),
+            "    ps-t[FilterTexture0] = ref ResourceTexture0".to_string(),
+            "else".to_string(),
+            "    ps-t[FilterTexture0] = ref ResourceTexture1".to_string(),
+            "endif".to_string(),
+        ];
+        let enclosing: HashSet<String> = [ControlFlowBlock::normalize_condition_for_guard_match("$swapvar==1")]
+            .into_iter()
+            .collect();
+
+        let mut block = ControlFlowBlock::parse(&lines);
+        assert!(!block.strip_redundant_outer_guards(&enclosing));
+        assert_eq!(block.to_lines(), lines);
     }
 
     #[test]

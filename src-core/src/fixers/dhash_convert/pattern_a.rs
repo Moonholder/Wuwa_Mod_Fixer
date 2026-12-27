@@ -351,6 +351,8 @@ pub(super) fn stage_pattern_a(
         || !prior_converted_resources.is_empty();
 
     if has_active_filters {
+        let live_owned_filters: HashSet<(u32, String, String)> =
+            prior_owned_filters.union(&pattern_a_owned_filters).cloned().collect();
         for (sec_idx, sec, fallback) in deferred_missing_nulls {
             let sec_low = sec.name.to_ascii_lowercase();
             if let OverridePlan::ConvertPatternA {
@@ -364,10 +366,20 @@ pub(super) fn stage_pattern_a(
                 removed_active,
             } = *fallback
             {
-                // Skip emitting a Pattern A `null` filter on components where Pattern B
-                // preserves a surviving direct `ps-tN = [ref] <Res>` binding on that slot;
-                // otherwise the unconditional `null` filter wipes out the live binding against the snapshot.
+                // Skip emitting a Pattern A `null` filter on components where a live Pattern A/B
+                // binding already owns that slot or filter; otherwise the unconditional `null`
+                // filter wipes out or suppresses the live texture binding.
                 let comp_slots = analysis.texture_slots_by_hash.get(&target.canonical_hash);
+                let target_filter_keys: Vec<(String, String)> =
+                    select_target_entries(target, &sec_low, &override_owned_dhashes)
+                        .into_iter()
+                        .map(|e| {
+                            (
+                                expand_dxgi_format_code(&e.format).trim().to_ascii_uppercase(),
+                                e.dhash.trim().to_ascii_lowercase(),
+                            )
+                        })
+                        .collect();
                 let filtered_host_cids: Vec<u32> = host_cids
                     .iter()
                     .copied()
@@ -376,10 +388,15 @@ pub(super) fn stage_pattern_a(
                             .and_then(|m| m.get(&cid))
                             .map(|v| v.as_slice())
                             .or(legacy_slots.as_deref());
-                        !slots.is_some_and(|s| {
+                        let preserved_by_direct = slots.is_some_and(|s| {
                             s.iter()
                                 .any(|slot| prior_preserved_direct_slots.contains(&(cid, *slot)))
-                        })
+                        });
+                        let owned_by_live_filter = !target_filter_keys.is_empty()
+                            && target_filter_keys
+                                .iter()
+                                .all(|(fmt, dh)| live_owned_filters.contains(&(cid, fmt.clone(), dh.clone())));
+                        !preserved_by_direct && !owned_by_live_filter
                     })
                     .collect();
                 if filtered_host_cids.is_empty() {
@@ -400,7 +417,7 @@ pub(super) fn stage_pattern_a(
                     analysis,
                     &override_owned_dhashes,
                     prior_null_unbind_slots,
-                    prior_owned_filters,
+                    &live_owned_filters,
                     target,
                     filtered_host_cids,
                     legacy_slots,
