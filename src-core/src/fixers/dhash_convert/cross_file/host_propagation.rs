@@ -136,6 +136,7 @@ fn extract_host_filter_nodes(
     }
 
     let mut stack = vec![Frame::Root(Vec::new())];
+    let mut seen_draw = false;
     for line in lines {
         let code = line.split(';').next().unwrap_or("").trim();
         if code.is_empty() {
@@ -209,6 +210,21 @@ fn extract_host_filter_nodes(
                     }
                 }
             }
+            continue;
+        }
+        if let (Some(k), v, _) = parse_line_ref(line) {
+            let key_low = k.trim().to_ascii_lowercase();
+            if matches!(
+                key_low.as_str(),
+                "drawindexed" | "draw" | "drawauto" | "drawindexedinstanced"
+            ) || (key_low == "run"
+                && v.is_some_and(|val| val.trim().to_ascii_lowercase().starts_with("customshader")))
+            {
+                seen_draw = true;
+                continue;
+            }
+        }
+        if seen_draw {
             continue;
         }
         if let Some((filter_raw, _, res_raw)) = parse_filter_ref_line(line) {

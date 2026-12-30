@@ -445,7 +445,7 @@ impl<'a> ComponentSectionView<'a> {
         if indices.len() >= 2 { indices } else { Vec::new() }
     }
 
-    fn is_texture_restore_line(line: &str) -> bool {
+    pub(crate) fn is_texture_restore_line(line: &str) -> bool {
         let (Some(k), Some(v), _) = parse_line_ref(line) else {
             return false;
         };
@@ -725,7 +725,7 @@ impl<'a> ComponentSectionView<'a> {
                 && v.is_some_and(|val| val.trim().to_ascii_lowercase().starts_with("commandlist\\rabbitfx\\")))
     }
 
-    fn find_handling_skip_index(&self) -> Option<usize> {
+    pub(crate) fn find_handling_skip_index(&self) -> Option<usize> {
         self.section.lines.iter().position(|line| {
             let (k, v, _) = parse_line_ref(line);
             k.is_some_and(|key| key.eq_ignore_ascii_case("handling"))

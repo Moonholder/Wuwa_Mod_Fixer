@@ -1120,3 +1120,523 @@ filename = Textures/A1U.dds
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sequential_filter_commandlists_shadowed_default_and_embedded_state_peers() {
+    let dir = std::env::temp_dir().join(format!("wmf_hiyuki_three_bugs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/c3_m.dds"), 61);
+    write_test_dx10_dds(&dir.join("Textures/c3_m_alt.dds"), 61);
+    write_test_dx10_dds(&dir.join("Textures/c5_d_a.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/c5_d_b.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/c5_d_shoes.dds"), 99);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "88cf890d".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "M".to_string(),
+                slot: Some(vec![2]),
+                state: Some("normal".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("3808129524204198:r8").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "d835bd5b".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "M".to_string(),
+                slot: Some(vec![2]),
+                state: Some("ult".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("380c089564204158:r8").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "22f7e214".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![5],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                state: Some("normal".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("43c7ad9a2bae2f1e:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "4aa60446".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![5],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                state: Some("ult".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("f313e9aa2eae2916:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $key_5 = 0
+
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = vs-cb3
+
+[CommandListCleanupSharedResources]
+vb0 = ref ResourceBypassVB0
+
+[TextureOverrideComponent3]
+hash = 91cff509
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandListSetTexturesComponent3
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[TextureOverrideComponent5]
+hash = 91cff509
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    run = CommandListSetTexturesComponent5
+    drawindexed = 100, 0, 0
+    run = CommandListSetTexturesComponent5_2
+    drawindexed = 50, 100, 0
+    run = CommandListSetTexturesComponent5_Shoes
+    drawindexed = 40, 150, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[CommandListSetTexturesComponent3]
+if $object_detected == 1
+    ps-t2 = ref ResourceTexture_88cf890d
+    if $key_5 == 2
+        ps-t2 = ref ResourceTexture_88cf890d_alt
+    endif
+endif
+
+[CommandListSetTexturesComponent5]
+if $object_detected == 1
+    ps-t3 = ref ResourceTexture_22f7e214_a
+endif
+
+[CommandListSetTexturesComponent5_2]
+if $object_detected == 1
+    ps-t3 = ref ResourceTexture_22f7e214_b
+endif
+
+[CommandListSetTexturesComponent5_Shoes]
+if $object_detected == 1
+    ps-t3 = ref ResourceTexture_22f7e214_shoes
+endif
+
+[ResourceTexture_88cf890d]
+filename = Textures/c3_m.dds
+[ResourceTexture_88cf890d_alt]
+filename = Textures/c3_m_alt.dds
+[ResourceTexture_22f7e214_a]
+filename = Textures/c5_d_a.dds
+[ResourceTexture_22f7e214_b]
+filename = Textures/c5_d_b.dds
+[ResourceTexture_22f7e214_shoes]
+filename = Textures/c5_d_shoes.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    // 1. Sequential filter-binding CommandList passes in Component5 get `RestoreInitialTextures` between them.
+    let c5_start = out.find("[TextureOverrideComponent5]").unwrap();
+    let c5_end = out[c5_start..].find("\n[").map(|o| c5_start + o).unwrap_or(out.len());
+    let c5_body = &out[c5_start..c5_end];
+    assert!(
+        c5_body.contains("run = RestoreInitialTextures\n    run = CommandListSetTexturesComponent5_2"),
+        "{c5_body}"
+    );
+    assert!(
+        c5_body.contains("run = RestoreInitialTextures\n    run = CommandListSetTexturesComponent5_Shoes"),
+        "{c5_body}"
+    );
+
+    // 2. Dominating default in Component3 is deferred after `endif` so `$key_5 == 2` matches first.
+    let cl3_start = out.find("[CommandListSetTexturesComponent3]").unwrap();
+    let cl3_end = out[cl3_start..].find("\n[").map(|o| cl3_start + o).unwrap_or(out.len());
+    let cl3_body = &out[cl3_start..cl3_end];
+    let alt_pos = cl3_body.find("ResourceTexture_88cf890d_alt").unwrap();
+    let def_pos = cl3_body.find("ResourceTexture_88cf890d\n").unwrap();
+    let endif_pos = cl3_body.find("    endif").unwrap();
+    assert!(alt_pos < endif_pos && endif_pos < def_pos, "{cl3_body}");
+
+    // 3. Embedded normal-hash resources expand to both `normal` and `ult` peer filters without inflated confidence.
+    assert!(out.contains("match_dhash = 3808129524204198"), "{out}");
+    assert!(out.contains("match_dhash = 380c089564204158"), "{out}");
+    assert!(out.contains("match_dhash = 43c7ad9a2bae2f1e"), "{out}");
+    assert!(out.contains("match_dhash = f313e9aa2eae2916"), "{out}");
+    assert!(!out.contains("match_confidence ="), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unwraps_nested_native_format_guard_and_converts_instance_valid_slots() {
+    let dir = std::env::temp_dir().join(format!(
+        "wmf_nested_fmt_guard_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/c3_d_a.dds"), 99); // BC7_UNORM_SRGB
+    write_test_dx10_dds(&dir.join("Textures/c3_d_b.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/c3_fx.dds"), 98); // BC7_UNORM (against 7s target)
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "1cf10f04".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                state: Some("normal".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("13932b368e83b422:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "0b71b442".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                state: Some("ult".to_string()),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("152747b686823422:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "44f6cee1".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                slot: Some(vec![7]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("0000200000000000:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "5d109d68".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                slot: Some(vec![8]),
+                ..Default::default()
+            }),
+            dh: vec![DHashEntry::parse("fb78746151495a7a:3u").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $instance_valid = 1
+global $object_detected = 0
+global $key_5 = 0
+global $slot_original_format_t3 = 0
+global $slot_original_format_t5 = 0
+
+[TextureOverrideComponent3]
+hash = 91cff509
+$object_detected = 1
+if $mod_enabled && $instance_valid
+    if ResourceMergedSkeleton !== null
+        handling = skip
+        $slot_original_format_t3 = ps-t3->Format
+        $slot_original_format_t5 = ps-t5->Format
+        run = CommandListSetTexturesComponent3
+        ps-t7 = ref ResourceTexture_3_6
+        ps-t8 = null
+        drawindexed = 100, 0, 0
+    endif
+endif
+
+[CommandListSetTexturesComponent3]
+if $object_detected == 1
+    if $slot_original_format_t3 == DXGI_FORMAT_BC7_UNORM_SRGB
+        if $key_5 == 2
+            ps-t3 = ref ResourceTexture_1cf10f04_a
+        else if $key_5 == 4
+            ps-t3 = ref ResourceTexture_1cf10f04_a
+        else
+            ps-t3 = ref ResourceTexture_1cf10f04_b
+        endif
+    endif
+    if $slot_original_format_t5 == DXGI_FORMAT_BC7_UNORM
+        if $key_5 == 1
+            ps-t5 = ref ResourceTexture_missing_fx
+        endif
+    endif
+endif
+
+[ResourceTexture_1cf10f04_a]
+filename = Textures/c3_d_a.dds
+[ResourceTexture_1cf10f04_b]
+filename = Textures/c3_d_b.dds
+[ResourceTexture_3_6]
+filename = Textures/c3_fx.dds
+[ResourceTexture_missing_fx]
+filename = Textures/does_not_exist.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    // 1. Fully converted nested-if format guard on t3 is unwrapped while preserving inner `if $key_5` branches.
+    let cl3_start = out.find("[CommandListSetTexturesComponent3]").unwrap();
+    let cl3_end = out[cl3_start..].find("\n[").map(|o| cl3_start + o).unwrap_or(out.len());
+    let cl3_body = &out[cl3_start..cl3_end];
+    assert!(
+        !cl3_body.contains("if $slot_original_format_t3"),
+        "expected converted nested format guard on t3 to unwrap:\n{cl3_body}"
+    );
+    assert_eq!(
+        cl3_body.matches("ResourceTexture_1cf10f04_a").count(),
+        4,
+        "both `$key_5 == 2` and `$key_5 == 4` branches must retain their normal+ult filter binds:\n{cl3_body}"
+    );
+    // 2. Unconverted nested-if format guard on t5 (missing resource) stays intact.
+    assert!(
+        cl3_body.contains("if $slot_original_format_t5 == DXGI_FORMAT_BC7_UNORM"),
+        "unconverted nested guard on t5 must remain:\n{cl3_body}"
+    );
+
+    // 3. `$instance_valid` is treated as boilerplate, so BC7_UNORM on slot 7 and `ps-t8 = null` both convert.
+    let c3_start = out.find("[TextureOverrideComponent3]").unwrap();
+    let c3_end = out[c3_start..].find("\n[").map(|o| c3_start + o).unwrap_or(out.len());
+    let c3_body = &out[c3_start..c3_end];
+    assert!(
+        !c3_body.contains("ps-t7 = ref ResourceTexture_3_6"),
+        "slot 7 BC7_UNORM under $instance_valid should convert:\n{c3_body}"
+    );
+    assert!(
+        !c3_body.contains("ps-t8 = null"),
+        "slot 8 null unbind should convert:\n{c3_body}"
+    );
+    assert!(c3_body.contains("] = ref ResourceTexture_3_6"), "{c3_body}");
+    assert!(c3_body.contains("] = null"), "{c3_body}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_slot_save_restore_bracket_and_post_draw_override_preserve_pattern_a() {
+    let dir = std::env::temp_dir().join(format!(
+        "wmf_local_bracket_preserve_pa_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("Textures")).unwrap();
+    write_test_dx10_dds(&dir.join("Textures/Components-3 t=5d60bf24.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/Components-3 t=5d60bf24_HH.dds"), 99);
+    write_test_dx10_dds(&dir.join("Textures/Components-3 t=ef4a0b26.dds"), 99);
+
+    let mut textures = HashMap::new();
+    textures.insert(
+        "1cf10f04".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                state: Some("normal".to_string()),
+                ..Default::default()
+            }),
+            replace: vec!["5d60bf24".to_string()],
+            dh: vec![DHashEntry::parse("13932b368e83b422:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    textures.insert(
+        "0b71b442".to_string(),
+        TextureNode {
+            meta: Some(TextureMeta {
+                id: vec![3],
+                type_: "D".to_string(),
+                slot: Some(vec![3]),
+                state: Some("ult".to_string()),
+                ..Default::default()
+            }),
+            replace: vec!["ef4a0b26".to_string()],
+            dh: vec![DHashEntry::parse("152747b686823422:7s").unwrap()],
+            ..Default::default()
+        },
+    );
+    let cfg = CharacterConfig {
+        textures,
+        ..Default::default()
+    };
+
+    let ini = "\
+[Constants]
+global $mod_enabled = 1
+global $object_detected = 0
+global $color1 = 0
+global $color2 = 0
+global $toushi = 0
+
+[TextureOverrideComponent3]
+hash = 91cff509
+$object_detected = 1
+if $mod_enabled
+    handling = skip
+    drawindexed = 20460, 104790, 0
+    if $toushi == 0
+        ResourceMaskDiffuseRef = ref ps-t3
+        if $color1 == 3
+            ps-t3 = ResourceTexture11
+        endif
+        drawindexed = 6504, 258141, 0
+        ps-t3 = ResourceMaskDiffuseRef
+    endif
+endif
+
+[TextureOverrideTexture11]
+hash = 1cf10f04
+if $object_detected
+    if $color1 == 0
+        this = ResourceTexture11
+    elif $color1 == 3
+        this = ResourceTexture11_HH
+    endif
+endif
+
+[TextureOverrideTexture36]
+hash = 0b71b442
+if $object_detected
+    if $color2 == 0
+        this = ResourceTexture36
+    endif
+endif
+
+[ResourceMaskDiffuseRef]
+[ResourceTexture11]
+filename = Textures/Components-3 t=5d60bf24.dds
+[ResourceTexture11_HH]
+filename = Textures/Components-3 t=5d60bf24_HH.dds
+[ResourceTexture36]
+filename = Textures/Components-3 t=ef4a0b26.dds
+";
+    let mut doc = IniCstDocument::parse(ini);
+    assert!(convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let out = doc.to_string();
+
+    let c3_start = out.find("[TextureOverrideComponent3]").unwrap();
+    let c3_end = out[c3_start..].find("\n[").map(|o| c3_start + o).unwrap_or(out.len());
+    let c3_body = &out[c3_start..c3_end];
+
+    assert!(
+        c3_body.contains("= ref ResourceTexture11_HH"),
+        "normal Pattern A diffuse was suppressed:\n{c3_body}"
+    );
+    assert!(
+        c3_body.contains("= ref ResourceTexture36"),
+        "ult Pattern A diffuse was suppressed:\n{c3_body}"
+    );
+    assert!(
+        c3_body.contains("ResourceMaskDiffuseRef = ref ps-t3")
+            && c3_body.contains("ps-t3 = ResourceTexture11")
+            && c3_body.contains("ps-t3 = ResourceMaskDiffuseRef"),
+        "local save/override/restore bracket should stay intact:\n{c3_body}"
+    );
+    assert!(!out.contains("[TextureOverrideTexture11]"), "{out}");
+    assert!(!out.contains("[TextureOverrideTexture36]"), "{out}");
+
+    let report = InvariantVerifier::verify(&doc);
+    assert!(report.is_clean(), "{}", report.format_summary());
+    assert!(!convert_document_with_dir(
+        &mut doc,
+        &cfg,
+        &HashMap::new(),
+        &HashSet::new(),
+        Some(&dir),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

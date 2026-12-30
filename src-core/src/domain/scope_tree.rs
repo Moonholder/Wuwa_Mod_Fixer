@@ -118,6 +118,9 @@ pub fn is_boilerplate_component_guard(expr: &str) -> bool {
                 | "$active"
                 | "$active == 1"
                 | "$active != 0"
+                | "$instance_valid"
+                | "$instance_valid == 1"
+                | "$instance_valid != 0"
                 | "resourcemergedskeleton !== null"
                 | "resourcemergedskeleton != null"
         ) {
@@ -258,6 +261,40 @@ impl ScopeTree {
             (Some(la), Some(lb)) => la.branch_path == lb.branch_path,
             _ => false,
         }
+    }
+
+    /// Returns true if two lines lie in mutually exclusive branches of a shared enclosing `if`.
+    pub fn are_mutually_exclusive(&self, a: usize, b: usize) -> bool {
+        let (Some(la), Some(lb)) = (self.lines.get(a), self.lines.get(b)) else {
+            return false;
+        };
+        la.branch_path
+            .iter()
+            .zip(lb.branch_path.iter())
+            .any(|(&(if_a, br_a), &(if_b, br_b))| if_a == if_b && br_a != br_b)
+    }
+
+    /// If `child_idx` is strictly dominated by `parent_idx` inside one or more nested `if` blocks,
+    /// returns the `endif` line index of the outermost `if ... endif` block at `parent_idx`'s depth
+    /// that begins after `parent_idx` and encloses `child_idx`.
+    pub fn enclosing_endif_at_parent_depth(&self, parent_idx: usize, child_idx: usize) -> Option<usize> {
+        if !self.dominates(parent_idx, child_idx) {
+            return None;
+        }
+        let parent_depth = self.lines[parent_idx].depth;
+        if self.lines[child_idx].depth <= parent_depth {
+            return None;
+        }
+        for idx in (child_idx + 1)..self.lines.len() {
+            let info = &self.lines[idx];
+            if info.kind == LineCfKind::Endif && info.depth == parent_depth {
+                return Some(idx);
+            }
+            if info.depth < parent_depth {
+                return None;
+            }
+        }
+        None
     }
 
     /// Returns true if two lines sit in mutually exclusive branches of a shared enclosing `if`.

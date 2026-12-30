@@ -17,17 +17,19 @@ use super::{
     },
 };
 
+use candidates::{
+    are_distinct_state_peers, collect_valid_pattern_a_target_resources, expand_embedded_hash_state_peers,
+    filter_pattern_a_claimed_peers, intersect_enclosing_slot_formats, narrow_by_guard_formats,
+    resolve_embedded_hash_target,
+};
 pub(super) use candidates::{
     collapse_state_variant_candidates, dxgi_compression_family, is_incompatible_float_hint, is_incompatible_srgb_hint,
     is_resource_compatible_with_r8, select_form_b_candidates, select_form_b_entry_matches,
 };
-use candidates::{
-    collect_valid_pattern_a_target_resources, filter_pattern_a_claimed_peers, intersect_enclosing_slot_formats,
-    narrow_by_guard_formats, resolve_embedded_hash_target,
-};
 use syntax::{
     SectionGuardContext, guard_block_has_cross_branch_filter_conflict, has_later_direct_slot_binding,
-    index_guard_blocks_by_line, is_before_mod_enabled_guard, is_slot_nulled_before, is_slot_restoring_line,
+    has_reachable_draw_before, index_guard_blocks_by_line, is_before_mod_enabled_guard,
+    is_in_local_slot_save_restore_bracket, is_slot_nulled_before, is_slot_restoring_line,
     parse_direct_ps_slot_unbind_parts,
 };
 pub(super) use syntax::{
@@ -252,7 +254,11 @@ pub(super) fn stage_pattern_b(
                                 && !is_incompatible_float_hint(fmt_hint, &fmt_upper)
                         })
                 }) {
-                vec![embedded]
+                let mut expanded = expand_embedded_hash_state_peers(embedded, cid, slot_id, index);
+                if let Some(ref info) = branch_info {
+                    expanded = state_ctx.narrow_candidates_for_branch(expanded, info);
+                }
+                expanded
             } else {
                 resolve_ctx
                     .resolve_slot(cid, slot_id, &enclosing_scopes, &res_low, true, branch_info.as_ref())
@@ -300,8 +306,10 @@ pub(super) fn stage_pattern_b(
                 continue;
             }
             if let Some((null_slot, indent, comment)) = parse_direct_ps_slot_unbind_parts(line) {
+                let is_post_draw_in_component =
+                    is_direct_component && has_reachable_draw_before(&sec.lines, &scope, idx);
                 prior_nulls.push((idx, null_slot));
-                if scope.is_unconditional_at(idx) {
+                if scope.is_unconditional_at(idx) && !is_post_draw_in_component {
                     owned_slots.insert((cid, null_slot));
                     null_unbind_slots.insert((cid, null_slot));
                 }
@@ -344,7 +352,9 @@ pub(super) fn stage_pattern_b(
                                 continue;
                             }
                             let semantic_name = FilterRegistry::semantic_target_name(target, &dh_low);
-                            owned_filters.insert((cid, fmt_upper.clone(), dh_low.clone()));
+                            if !is_post_draw_in_component {
+                                owned_filters.insert((cid, fmt_upper.clone(), dh_low.clone()));
+                            }
                             staged_entries.push(StagedPatternBEntry {
                                 entry,
                                 fmt_upper,
@@ -379,6 +389,19 @@ pub(super) fn stage_pattern_b(
             let Some((slot_id, indent, res_name, comment)) = parse_convertible_slot_line(line) else {
                 continue;
             };
+            let is_post_draw_in_component = is_direct_component && has_reachable_draw_before(&sec.lines, &scope, idx);
+            let has_pattern_a_for_slot = index
+                .resolve_by_component_slot(cid, slot_id)
+                .iter()
+                .any(|t| pattern_a_target_resources.contains_key(&t.canonical_hash));
+            if (is_post_draw_in_component || has_pattern_a_for_slot)
+                && is_in_local_slot_save_restore_bracket(&sec.lines, &scope, idx, slot_id)
+            {
+                // Local save/override/restore bracket (`ResourceSaved = ref ps-tN` ... `ps-tN = ResourceSaved`)
+                // temporarily overrides an already-bound texture for a single sub-mesh draw. Keep it as a direct
+                // slot override without claiming component-level Pattern A ownership.
+                continue;
+            }
             if is_slot_nulled_before(&scope, &prior_nulls, &restore_indices, idx, slot_id) {
                 // `ps-t<slot_id>` was already cleared to `null` on a dominating path with no
                 // intervening texture restore; a dHash filter can never match `null`, so keep
@@ -424,7 +447,10 @@ pub(super) fn stage_pattern_b(
                 continue;
             }
 
-            let guard_block_idx = line_to_block.get(&idx).copied();
+            let guard_block_idx = line_to_block
+                .get(&idx)
+                .copied()
+                .filter(|&bi| !guard_blocks[bi].has_nested_if);
             let enclosing_scopes = guard_ctx
                 .map(|ctx| ctx.enclosing_scopes_for_line(idx))
                 .unwrap_or_default();
@@ -465,13 +491,20 @@ pub(super) fn stage_pattern_b(
             };
 
             let mut effective_slot_id = slot_id;
-            let (mut candidates, mut narrowed_by_exact_match) = if let Some(embedded) =
+            let (mut candidates, mut narrowed_by_exact_match, expanded_from_embedded) = if let Some(embedded) =
                 resolve_embedded_hash_target(&res_name, &res_low, &res_filenames, index)
                     .filter(|t| has_compatible_entry(&[*t]))
             {
-                (vec![embedded], false)
+                let mut expanded = expand_embedded_hash_state_peers(embedded, cid, slot_id, index);
+                expanded.retain(|t| has_compatible_entry(&[*t]));
+                if let Some(ref info) = branch_info {
+                    expanded = state_ctx.narrow_candidates_for_branch(expanded, info);
+                }
+                let was_expanded = expanded.len() > 1;
+                (expanded, false, was_expanded)
             } else {
-                resolve_for_slot(slot_id)
+                let (cands, narrowed) = resolve_for_slot(slot_id);
+                (cands, narrowed, false)
             };
             let mut shared_across_branches = branch_info.as_ref().is_some_and(|info| {
                 super::state_trigger::sibling_branch_has_resource(&sec.lines, info.sibling_range, &res_low)
@@ -506,8 +539,13 @@ pub(super) fn stage_pattern_b(
             }
 
             // Deterministic boundary: inside custom conditional branches, multi-candidate `(cid, slot)`
-            // bindings cannot be disambiguated without guessing branch-to-form semantics, so stay native.
-            if candidates.is_empty() || (!is_unconditional && !shared_across_branches && candidates.len() > 1) {
+            // bindings cannot be disambiguated without guessing branch-to-form semantics, so stay native
+            // -- unless all candidates are distinct-state peers (e.g. `normal` + `ult`) for the same
+            // semantic slot, where only the active game state's texture can match at runtime.
+            let distinct_state_peers = expanded_from_embedded && are_distinct_state_peers(&candidates);
+            if candidates.is_empty()
+                || (!is_unconditional && !shared_across_branches && !distinct_state_peers && candidates.len() > 1)
+            {
                 preserved_direct_slots.insert((cid, effective_slot_id));
                 continue;
             }
@@ -587,8 +625,11 @@ pub(super) fn stage_pattern_b(
                         continue;
                     }
                     let semantic_name = FilterRegistry::semantic_target_name(target, &dh_low);
-                    owned_filters.insert((cid, fmt_upper.clone(), dh_low.clone()));
+                    if !is_post_draw_in_component {
+                        owned_filters.insert((cid, fmt_upper.clone(), dh_low.clone()));
+                    }
                     if is_direct_component
+                        && !is_post_draw_in_component
                         && is_unconditional
                         && candidates.len() == 1
                         && !target.is_shared
@@ -626,9 +667,11 @@ pub(super) fn stage_pattern_b(
                     );
                 }
             } else {
-                // Claim Pattern A precedence only when Pattern B actually converts a target
-                // belonging to this component (not a cross-component embedded-hash texture).
-                if candidates.iter().any(|t| t.is_shared || t.component_ids.contains(&cid)) {
+                // Claim Pattern A precedence only for pre-draw component-level bindings that convert
+                // a target belonging to this component (never post-draw sub-mesh overrides).
+                if !is_post_draw_in_component
+                    && candidates.iter().any(|t| t.is_shared || t.component_ids.contains(&cid))
+                {
                     owned_slots.insert((cid, effective_slot_id));
                 }
                 let drop_prev_wmf = idx > 0
@@ -650,7 +693,16 @@ pub(super) fn stage_pattern_b(
             }
         }
 
-        if !staged_lines.is_empty() || !drop_lines.is_empty() {
+        let has_unwrappable_nested_guard = guard_blocks.iter().any(|b| {
+            b.has_nested_if
+                && b.branches.len() == 1
+                && !b.branches[0].active_body_lines.is_empty()
+                && b.branches[0]
+                    .active_body_lines
+                    .iter()
+                    .all(|&li| parse_materialized_filter_key(&sec.lines[li]).is_some())
+        });
+        if !staged_lines.is_empty() || !drop_lines.is_empty() || has_unwrappable_nested_guard {
             by_section.insert(
                 sec_idx,
                 StagedPatternBSection {
@@ -850,6 +902,29 @@ pub(super) fn materialize_pattern_b(
             }
         }
 
+        // Unwrap single-branch native format guards containing nested `if` blocks once every
+        // active non-control-flow statement inside them is converted to a dHash filter (or dropped).
+        for block in &section_stage.guard_blocks {
+            if !block.has_nested_if || block.branches.len() != 1 {
+                continue;
+            }
+            let branch = &block.branches[0];
+            if branch.active_body_lines.is_empty() {
+                continue;
+            }
+            let all_converted = branch.active_body_lines.iter().all(|li| {
+                line_replacements.contains_key(li)
+                    || drop_lines.contains(li)
+                    || parse_materialized_filter_key(&sec_lines[*li]).is_some()
+            });
+            if all_converted {
+                drop_lines.insert(block.start_idx);
+                drop_lines.insert(block.endif_idx);
+            }
+        }
+
+        defer_shadowed_dominating_defaults(&sec_lines, &scope, &mut line_replacements, &mut drop_lines);
+
         if !line_replacements.is_empty() || !drop_lines.is_empty() {
             section_plans.insert(
                 sec_idx,
@@ -861,6 +936,108 @@ pub(super) fn materialize_pattern_b(
         }
     }
     section_plans
+}
+
+fn parse_materialized_filter_key(line: &str) -> Option<String> {
+    let (Some(k), _, _) = parse_line_ref(line) else {
+        return None;
+    };
+    let key_low = k.trim().to_ascii_lowercase();
+    let fname = key_low.strip_prefix("ps-t[")?.strip_suffix(']')?.trim();
+    (!fname.is_empty()).then(|| fname.to_string())
+}
+
+fn has_restore_between(lines: &[String], a: usize, b: usize) -> bool {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    if hi <= lo + 1 {
+        return false;
+    }
+    lines[(lo + 1)..hi].iter().any(|l| is_slot_restoring_line(l))
+}
+
+/// Preserves last-write-wins semantics when a dominating default `ps-tN = ref Default` sits
+/// before a nested `if / elif` chain overriding the same slot. Because dHash filter bindings are
+/// first-write-wins, moving the default after the enclosing `endif` lets specific branch overrides
+/// match first while the default still catches any unmatched path.
+fn defer_shadowed_dominating_defaults(
+    sec_lines: &[String],
+    scope: &ScopeTree,
+    line_replacements: &mut HashMap<usize, Vec<String>>,
+    drop_lines: &mut HashSet<usize>,
+) {
+    let mut filter_sites: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, line) in sec_lines.iter().enumerate() {
+        if drop_lines.contains(&idx) || line_replacements.contains_key(&idx) {
+            continue;
+        }
+        if let Some(fname) = parse_materialized_filter_key(line) {
+            filter_sites.entry(fname).or_default().push(idx);
+        }
+    }
+    for (&idx, repls) in line_replacements.iter() {
+        for r in repls {
+            if let Some(fname) = parse_materialized_filter_key(r) {
+                filter_sites.entry(fname).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut repl_indices: Vec<usize> = line_replacements.keys().copied().collect();
+    repl_indices.sort_unstable();
+
+    let mut deferred_to_endif: Vec<(usize, String)> = Vec::new();
+    for prev_idx in repl_indices {
+        let Some(orig_repls) = line_replacements.get(&prev_idx) else {
+            continue;
+        };
+        let mut kept: Vec<String> = Vec::with_capacity(orig_repls.len());
+        let mut moved_any = false;
+        for repl_line in orig_repls {
+            let target_endif = parse_materialized_filter_key(repl_line).and_then(|fname| {
+                let sites = filter_sites.get(&fname)?;
+                sites
+                    .iter()
+                    .copied()
+                    .filter(|&child_idx| {
+                        child_idx > prev_idx
+                            && !syntax::has_draw_boundary_between(sec_lines, prev_idx, child_idx)
+                            && !has_restore_between(sec_lines, prev_idx, child_idx)
+                    })
+                    .filter_map(|child_idx| scope.enclosing_endif_at_parent_depth(prev_idx, child_idx))
+                    .filter(|&endif_idx| {
+                        !syntax::has_draw_boundary_between(sec_lines, prev_idx, endif_idx)
+                            && !has_restore_between(sec_lines, prev_idx, endif_idx)
+                    })
+                    .max()
+            });
+            if let Some(endif_idx) = target_endif {
+                deferred_to_endif.push((endif_idx, repl_line.clone()));
+                moved_any = true;
+            } else {
+                kept.push(repl_line.clone());
+            }
+        }
+        if moved_any {
+            if kept.is_empty() {
+                line_replacements.remove(&prev_idx);
+                drop_lines.insert(prev_idx);
+            } else {
+                line_replacements.insert(prev_idx, kept);
+            }
+        }
+    }
+
+    for (endif_idx, deferred_line) in deferred_to_endif {
+        let entry = line_replacements
+            .entry(endif_idx)
+            .or_insert_with(|| vec![sec_lines[endif_idx].clone()]);
+        if !entry
+            .iter()
+            .any(|l| l.trim().eq_ignore_ascii_case(deferred_line.trim()))
+        {
+            entry.push(deferred_line);
+        }
+    }
 }
 
 #[cfg(test)]

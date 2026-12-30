@@ -12,6 +12,7 @@ use crate::{
         control_flow::ControlFlowBlock,
         cst::{IniCstDocument, IniCstSection},
         filter_registry::FilterRegistry,
+        scope_tree::ScopeTree,
         symbol_graph::SymbolGraph,
     },
     infra::ini_syntax::parse_line_ref,
@@ -632,6 +633,166 @@ pub(crate) fn section_reaches_filter_binding_local(ini: &IniCstDocument, start_s
     false
 }
 
+fn extract_ps_filter_name_low(line: &str) -> Option<String> {
+    let (Some(k), _, _) = parse_line_ref(line) else {
+        return None;
+    };
+    let key_low = k.trim().to_ascii_lowercase();
+    let fname = key_low.strip_prefix("ps-t[")?.strip_suffix(']')?.trim();
+    (!fname.is_empty()).then(|| fname.to_string())
+}
+
+fn is_draw_boundary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(';') {
+        return false;
+    }
+    let (Some(k), v, _) = parse_line_ref(line) else {
+        return false;
+    };
+    let key_low = k.trim().to_ascii_lowercase();
+    matches!(
+        key_low.as_str(),
+        "drawindexed" | "draw" | "drawauto" | "drawindexedinstanced"
+    ) || (key_low == "run" && v.is_some_and(|val| val.trim().to_ascii_lowercase().starts_with("customshader")))
+}
+
+fn collect_reachable_filter_names_local(
+    by_name: &HashMap<String, &IniCstSection>,
+    start_low: &str,
+    skip_names: &HashSet<String>,
+) -> HashSet<String> {
+    let Some(&start_sec) = by_name.get(start_low) else {
+        return HashSet::new();
+    };
+    let mut filters = HashSet::new();
+    let mut visited = HashSet::from([start_low.to_string()]);
+    let mut queue = std::collections::VecDeque::from([start_sec]);
+    while let Some(cur) = queue.pop_front() {
+        for line in &cur.lines {
+            if let Some(fname) = extract_ps_filter_name_low(line) {
+                filters.insert(fname);
+                continue;
+            }
+            let (Some(k), Some(v), _) = parse_line_ref(line) else {
+                continue;
+            };
+            if !k.trim().eq_ignore_ascii_case("run") {
+                continue;
+            }
+            let target_low = v.trim().to_ascii_lowercase();
+            if target_low.contains('\\') || skip_names.contains(&target_low) {
+                continue;
+            }
+            if let Some(&next_sec) = by_name.get(&target_low) {
+                if visited.insert(target_low) {
+                    queue.push_back(next_sec);
+                }
+            }
+        }
+    }
+    filters
+}
+
+/// Inserts `run = RestoreInitialTextures` before subsequent `run = <CommandList>` calls within
+/// a component section whenever an earlier non-exclusive filter pass already mutated `ps-t*`
+/// (and either a draw boundary occurred or the two passes bind overlapping filter names) with no
+/// dominating texture restore in between.
+fn ensure_restore_between_sequential_filter_passes(
+    sec: &mut IniCstSection,
+    reachable_by_sec: &HashMap<String, HashSet<String>>,
+    skip_names: &HashSet<String>,
+) -> bool {
+    let skip_idx = {
+        let (pref, cid) = match IniCstSection::parse_component_header(&sec.name) {
+            Some((p, c)) => (p.map(str::to_string), c),
+            None => return false,
+        };
+        let view = crate::domain::sections::ComponentSectionView {
+            section: sec,
+            component_id: cid,
+            component_prefix: pref,
+        };
+        view.find_handling_skip_index()
+    };
+    let start_line = skip_idx.map_or(0, |i| i + 1);
+    let scope = ScopeTree::parse(&sec.lines);
+    let mut prior_filter_sites: Vec<(usize, HashSet<String>)> = Vec::new();
+    let mut restore_sites: Vec<usize> = Vec::new();
+    let mut insert_before: Vec<usize> = Vec::new();
+
+    for (idx, line) in sec.lines.iter().enumerate().skip(start_line) {
+        if crate::domain::sections::ComponentSectionView::is_texture_restore_line(line) {
+            restore_sites.push(idx);
+            continue;
+        }
+        if let Some(fname) = extract_ps_filter_name_low(line) {
+            prior_filter_sites.push((idx, HashSet::from([fname])));
+            continue;
+        }
+        let (Some(k), Some(v), _) = parse_line_ref(line) else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("run") {
+            continue;
+        }
+        let target_low = v.trim().to_ascii_lowercase();
+        if target_low.contains('\\') || skip_names.contains(&target_low) || target_low.starts_with("customshader") {
+            continue;
+        }
+        let Some(cur_filters) = reachable_by_sec.get(&target_low) else {
+            continue;
+        };
+        if cur_filters.is_empty() {
+            continue;
+        }
+
+        let needs_restore = prior_filter_sites.iter().any(|(prev_idx, prev_filters)| {
+            if scope.are_mutually_exclusive(*prev_idx, idx) {
+                return false;
+            }
+            let has_dominating_restore = restore_sites
+                .iter()
+                .any(|&r_idx| r_idx > *prev_idx && r_idx < idx && scope.dominates(r_idx, idx));
+            if has_dominating_restore {
+                return false;
+            }
+            let has_draw = sec.lines[(*prev_idx + 1)..idx].iter().any(|l| is_draw_boundary_line(l));
+            has_draw || !prev_filters.is_disjoint(cur_filters)
+        });
+
+        if needs_restore {
+            let prev_active_is_restore = (start_line..idx)
+                .rev()
+                .find(|&i| {
+                    let t = sec.lines[i].trim();
+                    !t.is_empty() && !t.starts_with(';')
+                })
+                .is_some_and(|p| {
+                    scope.same_branch(p, idx)
+                        && crate::domain::sections::ComponentSectionView::is_texture_restore_line(&sec.lines[p])
+                });
+            if !prev_active_is_restore {
+                insert_before.push(idx);
+                restore_sites.push(idx);
+            }
+        }
+        prior_filter_sites.push((idx, cur_filters.clone()));
+    }
+
+    if insert_before.is_empty() {
+        return false;
+    }
+    for idx in insert_before.into_iter().rev() {
+        let indent: String = sec.lines[idx]
+            .chars()
+            .take_while(|c| c.is_whitespace() && *c != '\r' && *c != '\n')
+            .collect();
+        sec.lines.insert(idx, format!("{indent}run = RestoreInitialTextures"));
+    }
+    true
+}
+
 fn collect_doc_component_groups(ini: &IniCstDocument) -> Vec<(Option<String>, Vec<u32>)> {
     let mut groups: Vec<(Option<String>, Vec<u32>)> = Vec::new();
     for sec in &ini.sections {
@@ -983,6 +1144,47 @@ pub fn sync_lifecycle_commands_for_owned_prefix(
                 if (has_filters || calls_cleanup)
                     && comp_view.ensure_unmanaged_dhash_lifecycle(true, has_filters && !calls_cleanup)
                 {
+                    modified = true;
+                }
+            });
+        }
+    }
+
+    let skip_names: HashSet<String> = HashSet::from([
+        trigger_name.to_ascii_lowercase(),
+        cleanup_name.to_ascii_lowercase(),
+        "restoreinitialtextures".to_string(),
+        "snapshotinitialtextures".to_string(),
+    ]);
+    let reachable_by_sec: HashMap<String, HashSet<String>> = {
+        let by_name: HashMap<String, &IniCstSection> = ini
+            .sections
+            .iter()
+            .map(|s| (s.name.trim().to_ascii_lowercase(), s))
+            .collect();
+        by_name
+            .keys()
+            .filter(|k| !skip_names.contains(*k))
+            .map(|k| {
+                (
+                    k.clone(),
+                    collect_reachable_filter_names_local(&by_name, k, &skip_names),
+                )
+            })
+            .filter(|(_, f)| !f.is_empty())
+            .collect()
+    };
+    if !reachable_by_sec.is_empty() {
+        for &cid in all_components {
+            ini.for_each_component_in_prefix_mut(prefix, cid, |comp_view| {
+                if is_pure_format_tag_section(comp_view.section) {
+                    return;
+                }
+                let sec_low = comp_view.section.name.to_ascii_lowercase();
+                if owned_sections.is_some_and(|s| !s.contains(&sec_low)) {
+                    return;
+                }
+                if ensure_restore_between_sequential_filter_passes(comp_view.section, &reachable_by_sec, &skip_names) {
                     modified = true;
                 }
             });

@@ -461,3 +461,63 @@ pub(super) fn resolve_embedded_hash_target<'a>(
     }
     Some(target)
 }
+
+/// Expands an embedded-hash target with its opposite-state peers (e.g. `normal` + `ult`)
+/// occupying the same `(cid, slot)` and texture type so mods that name resources after the
+/// `normal` hash still match during `ult` and other character states.
+pub(super) fn expand_embedded_hash_state_peers<'a>(
+    embedded: &'a ResolvedDHashTarget,
+    cid: u32,
+    slot_id: u32,
+    index: &'a CharacterDHashIndex,
+) -> Vec<&'a ResolvedDHashTarget> {
+    let mut out = vec![embedded];
+    let Some(embedded_state) = embedded.state.as_deref() else {
+        return out;
+    };
+    if !embedded.component_ids.contains(&cid) {
+        return out;
+    }
+    for peer in index.resolve_by_component_slot(cid, slot_id) {
+        if peer.canonical_hash == embedded.canonical_hash || peer.is_shared || peer.no_dhash || peer.dh.is_empty() {
+            continue;
+        }
+        let Some(peer_state) = peer.state.as_deref() else {
+            continue;
+        };
+        if peer_state.eq_ignore_ascii_case(embedded_state) {
+            continue;
+        }
+        if !embedded.meta_type.is_empty()
+            && !peer.meta_type.is_empty()
+            && !embedded.meta_type.eq_ignore_ascii_case(&peer.meta_type)
+        {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing| existing.canonical_hash == peer.canonical_hash)
+        {
+            out.push(peer);
+        }
+    }
+    out
+}
+
+/// Returns true when `candidates` consists exclusively of distinct-state peers
+/// (e.g. `normal` + `ult`) for the same semantic texture slot.
+pub(super) fn are_distinct_state_peers(candidates: &[&ResolvedDHashTarget]) -> bool {
+    if candidates.len() < 2 {
+        return false;
+    }
+    let mut seen_states: HashSet<String> = HashSet::new();
+    for t in candidates {
+        let Some(st) = t.state.as_deref() else {
+            return false;
+        };
+        if !seen_states.insert(st.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    true
+}

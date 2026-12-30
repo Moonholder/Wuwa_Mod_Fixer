@@ -50,6 +50,7 @@ pub(super) struct NativeFormatGuardBlock {
     pub(super) indent: String,
     pub(super) endif_line: String,
     pub(super) branches: Vec<NativeFormatGuardBranch>,
+    pub(super) has_nested_if: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +363,7 @@ pub(super) fn find_native_format_guard_blocks(
         current: PendingBranch,
         has_else: bool,
         has_nested_if: bool,
+        has_nested_format_guard: bool,
         has_draw: bool,
     }
 
@@ -386,6 +388,7 @@ pub(super) fn find_native_format_guard_blocks(
                     current: PendingBranch { header_idx: idx, guard },
                     has_else: false,
                     has_nested_if: false,
+                    has_nested_format_guard: false,
                     has_draw: false,
                 });
             }
@@ -410,14 +413,27 @@ pub(super) fn find_native_format_guard_blocks(
                     let body_start = top.current.header_idx + 1;
                     let last_guard = top.current.guard.take();
                     top.branches.push((top.current.header_idx, last_guard, body_start, idx));
-                    if !top.has_else && !top.has_nested_if && !top.has_draw {
+                    let top_has_any_guard = top.branches.iter().any(|(_, g, _, _)| g.is_some());
+                    if let Some(parent) = stack.last_mut() {
+                        parent.has_draw |= top.has_draw;
+                        parent.has_nested_format_guard |= top.has_nested_format_guard || top_has_any_guard;
+                    }
+                    let allow_block = !top.has_else
+                        && !top.has_draw
+                        && (!top.has_nested_if || (top.branches.len() == 1 && !top.has_nested_format_guard));
+                    if allow_block {
+                        let is_nested = top.has_nested_if;
                         let parsed_branches: Option<Vec<NativeFormatGuardBranch>> = top
                             .branches
                             .into_iter()
                             .map(|(header_idx, guard_opt, b_start, b_end)| {
                                 guard_opt.map(|_guard| {
-                                    let active_body_lines =
-                                        (b_start..b_end).filter(|&i| is_active_code_line(&lines[i])).collect();
+                                    let active_body_lines = (b_start..b_end)
+                                        .filter(|&i| {
+                                            is_active_code_line(&lines[i])
+                                                && (!is_nested || CfKeyword::parse(&lines[i]).is_none())
+                                        })
+                                        .collect();
                                     NativeFormatGuardBranch {
                                         header_idx,
                                         body_start: b_start,
@@ -434,6 +450,7 @@ pub(super) fn find_native_format_guard_blocks(
                                 indent: top.indent,
                                 endif_line: line.clone(),
                                 branches,
+                                has_nested_if: is_nested,
                             });
                         }
                     }

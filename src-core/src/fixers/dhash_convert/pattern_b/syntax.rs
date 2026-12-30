@@ -190,29 +190,90 @@ pub(super) fn index_guard_blocks_by_line(blocks: &[NativeFormatGuardBlock]) -> H
     map
 }
 
+fn is_draw_boundary_line(l: &str) -> bool {
+    let trimmed = l.trim();
+    if trimmed.is_empty() || trimmed.starts_with(';') {
+        return false;
+    }
+    let (Some(k), v, _) = parse_line_ref(l) else {
+        return false;
+    };
+    let key_low = k.trim().to_ascii_lowercase();
+    matches!(
+        key_low.as_str(),
+        "drawindexed" | "draw" | "drawauto" | "drawindexedinstanced"
+    ) || (key_low == "run"
+        && v.is_some_and(|val| {
+            let vl = val.trim().to_ascii_lowercase();
+            vl.starts_with("customshader")
+        }))
+}
+
+pub(super) fn has_reachable_draw_before(lines: &[String], scope: &ScopeTree, idx: usize) -> bool {
+    (0..idx).any(|i| is_draw_boundary_line(&lines[i]) && !scope.are_mutually_exclusive(i, idx))
+}
+
 pub(in super::super) fn has_draw_boundary_between(lines: &[String], a: usize, b: usize) -> bool {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     if hi <= lo + 1 {
         return false;
     }
-    lines[(lo + 1)..hi].iter().any(|l| {
-        let trimmed = l.trim();
-        if trimmed.is_empty() || trimmed.starts_with(';') {
-            return false;
+    lines[(lo + 1)..hi].iter().any(|l| is_draw_boundary_line(l))
+}
+
+fn parse_slot_save_handle(line: &str, slot_id: u32) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(';') {
+        return None;
+    }
+    let (Some(k), Some(v), _) = parse_line_ref(line) else {
+        return None;
+    };
+    let lhs_low = k.trim().to_ascii_lowercase();
+    if !lhs_low.starts_with("resource")
+        || lhs_low.starts_with("resourcebypasspst")
+        || lhs_low.starts_with("resourceinitial")
+    {
+        return None;
+    }
+    let rhs = v.trim();
+    let target = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(rhs, "ref ")
+        .map(str::trim)
+        .unwrap_or(rhs);
+    if target.eq_ignore_ascii_case(&format!("ps-t{slot_id}")) {
+        Some(lhs_low)
+    } else {
+        None
+    }
+}
+
+/// Returns true when `idx` sits inside a local `ResourceSaved = ref ps-tN` ... `ps-tN = [ref] ResourceSaved`
+/// bracket that temporarily overrides an already-bound slot for a local sub-mesh draw and then restores it.
+pub(super) fn is_in_local_slot_save_restore_bracket(
+    lines: &[String],
+    scope: &ScopeTree,
+    idx: usize,
+    slot_id: u32,
+) -> bool {
+    for save_idx in (0..idx).rev() {
+        if !scope.dominates(save_idx, idx) {
+            continue;
         }
-        let (Some(k), v, _) = parse_line_ref(l) else {
-            return false;
+        let Some(handle) = parse_slot_save_handle(&lines[save_idx], slot_id) else {
+            continue;
         };
-        let key_low = k.trim().to_ascii_lowercase();
-        matches!(
-            key_low.as_str(),
-            "drawindexed" | "draw" | "drawauto" | "drawindexedinstanced"
-        ) || (key_low == "run"
-            && v.is_some_and(|val| {
-                let vl = val.trim().to_ascii_lowercase();
-                vl.starts_with("customshader")
-            }))
-    })
+        for line in lines.iter().skip(idx + 1) {
+            if let Some((bound_slot, _, res_name, _)) = parse_convertible_slot_line(line) {
+                if bound_slot == slot_id && res_name.eq_ignore_ascii_case(&handle) {
+                    return true;
+                }
+            }
+            if parse_slot_save_handle(line, slot_id).is_some_and(|h| h == handle) {
+                break;
+            }
+        }
+    }
+    false
 }
 
 pub(in super::super) fn collect_existing_filter_bindings(lines: &[String]) -> HashMap<String, Vec<(usize, String)>> {

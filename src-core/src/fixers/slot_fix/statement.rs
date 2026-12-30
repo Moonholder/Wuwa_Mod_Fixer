@@ -39,6 +39,22 @@ pub fn is_override_trigger_line(code: &str) -> bool {
     lower.starts_with("checktextureoverride") || lower.starts_with("check_texture_override")
 }
 
+/// Returns true for runtime pixel-shader backup/restore statements such as
+/// `ps-t6 = ref ResourceBypassPST6` that must never be shifted or pinned by slot_fix.
+fn is_slot_backup_restore_bind(rhs: &str) -> bool {
+    let trimmed = rhs.trim();
+    let target = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("ref ") {
+        trimmed[4..].trim()
+    } else {
+        trimmed
+    };
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("resourcebypasspst")
+        || lower.starts_with("resourcebackup")
+        || lower.starts_with("resourceinitial")
+        || lower.starts_with("resourcerestore")
+}
+
 /// Recognizes the statements this engine is allowed to rewrite.
 pub fn parse_slot_statement(code: &str) -> Option<SlotStatement> {
     if is_override_trigger_line(code) {
@@ -52,9 +68,11 @@ pub fn parse_slot_statement(code: &str) -> Option<SlotStatement> {
         };
         let Some(m) = caps.get(2) else { continue };
         let is_null_clear = if idx == 0 {
-            caps.get(3)
-                .map(|eq| trimmed[eq.end()..].trim().eq_ignore_ascii_case("null"))
-                .unwrap_or(false)
+            let rhs = caps.get(3).map(|eq| trimmed[eq.end()..].trim()).unwrap_or("");
+            if is_slot_backup_restore_bind(rhs) {
+                return None;
+            }
+            rhs.eq_ignore_ascii_case("null")
         } else {
             false
         };
@@ -101,5 +119,15 @@ mod tests {
         assert!(parse_slot_statement("hash = 91cff509").is_none());
         assert!(parse_slot_statement("filename = Textures/foo.dds").is_none());
         assert!(parse_slot_statement("ps-t0 = ResourceTexture0").is_some());
+    }
+
+    #[test]
+    fn ignores_slot_backup_and_restore_resources() {
+        assert!(parse_slot_statement("ps-t6 = ref ResourceBypassPST6").is_none());
+        assert!(parse_slot_statement("ps-t7 = ref ResourceBypassPST7").is_none());
+        assert!(parse_slot_statement("ps-t8 = ref ResourceBypassPST8").is_none());
+        assert!(parse_slot_statement("ps-t6 = ResourceBackupT6").is_none());
+        assert!(parse_slot_statement("ps-t7 = ref ResourceInitialTexture7").is_none());
+        assert!(parse_slot_statement("ps-t8 = ref ResourceRestoreT8").is_none());
     }
 }
