@@ -833,6 +833,166 @@ fn dedup_same_branch_filter_bindings(lines: &mut Vec<String>) -> bool {
     true
 }
 
+/// Lowers or removes auto-inflated `match_confidence` on `[Filter*]` sections whose
+/// close-dHash peers are bound to the exact same resource/file set in `ini`.
+pub(super) fn reconcile_co_bound_filter_confidences(ini: &mut IniCstDocument, index: &CharacterDHashIndex) -> bool {
+    let mut res_to_file: HashMap<String, String> = HashMap::new();
+    for sec in &ini.sections {
+        if !sec.name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("resource")) {
+            continue;
+        }
+        if let Some(filename) = sec.get_value_ref("filename") {
+            let norm = filename
+                .trim()
+                .trim_matches('"')
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            if !norm.is_empty() {
+                res_to_file.insert(sec.name.to_ascii_lowercase(), format!("file:{}", norm));
+            }
+        }
+    }
+
+    let mut filter_name_to_spec: HashMap<String, (String, String)> = HashMap::new();
+    for sec in ini.iter_filters() {
+        let Some(fmt) = sec.get_value_ref("match_format") else {
+            continue;
+        };
+        let Some(dh) = sec.get_value_ref("match_dhash") else {
+            continue;
+        };
+        filter_name_to_spec.insert(
+            sec.name.to_ascii_lowercase(),
+            (fmt.trim().to_ascii_uppercase(), dh.trim().to_ascii_lowercase()),
+        );
+    }
+    if filter_name_to_spec.is_empty() {
+        return false;
+    }
+
+    let mut spec_to_bindings: HashMap<(String, String), std::collections::BTreeSet<String>> = HashMap::new();
+    for sec in &ini.sections {
+        if sec.is_filter_section() || sec.name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("resource")) {
+            continue;
+        }
+        for line in &sec.lines {
+            let (Some(k), Some(v), _) = crate::infra::ini_syntax::parse_line_ref(line) else {
+                continue;
+            };
+            let key_low = k.trim().to_ascii_lowercase();
+            let Some(filter_name) = key_low.strip_prefix("ps-t[").and_then(|s| s.strip_suffix(']')) else {
+                continue;
+            };
+            let Some(spec) = filter_name_to_spec.get(filter_name.trim()) else {
+                continue;
+            };
+            let clean = v.trim().trim_matches('"');
+            let res = clean
+                .strip_prefix("ref ")
+                .or_else(|| clean.strip_prefix("REF "))
+                .unwrap_or(clean)
+                .trim();
+            let token = res.split_whitespace().next().unwrap_or(res).to_ascii_lowercase();
+            if token.is_empty() || token == "null" || token == "none" || !token.starts_with("resource") {
+                continue;
+            }
+            let norm_target = res_to_file
+                .get(&token)
+                .cloned()
+                .unwrap_or_else(|| format!("res:{}", token));
+            spec_to_bindings.entry(spec.clone()).or_default().insert(norm_target);
+        }
+    }
+
+    let mut by_binding_set: HashMap<Vec<String>, HashSet<String>> = HashMap::new();
+    for (spec, binds) in &spec_to_bindings {
+        if binds.is_empty() {
+            continue;
+        }
+        let Some(target) = index.resolve_by_dhash(&spec.1) else {
+            continue;
+        };
+        if target.is_shared {
+            continue;
+        }
+        let key: Vec<String> = binds.iter().cloned().collect();
+        by_binding_set
+            .entry(key)
+            .or_default()
+            .insert(target.canonical_hash.clone());
+    }
+
+    let empty_exclusions: HashSet<&str> = HashSet::new();
+    let mut modified = false;
+    for sec in &mut ini.sections {
+        if !sec.is_filter_section() {
+            continue;
+        }
+        let Some(fmt) = sec.get_value_ref("match_format").map(|s| s.trim().to_ascii_uppercase()) else {
+            continue;
+        };
+        let Some(dh) = sec.get_value_ref("match_dhash").map(|s| s.trim().to_ascii_lowercase()) else {
+            continue;
+        };
+        let Some(existing_raw) = sec.get_value_ref("match_confidence").map(|s| s.trim().to_string()) else {
+            continue;
+        };
+        let Ok(parsed) = existing_raw.parse::<f64>() else {
+            continue;
+        };
+        let current_bps = (parsed * 10000.0).round() as u16;
+        let spec = (fmt.clone(), dh.clone());
+        let owner = match index.resolve_by_dhash(&dh) {
+            Some(o) if !o.is_shared => o,
+            _ => continue,
+        };
+        let unfiltered_bps = index.effective_confidence_bps_for_spec(&fmt, &dh, &empty_exclusions);
+
+        let excluded: HashSet<&str> = spec_to_bindings
+            .get(&spec)
+            .filter(|binds| !binds.is_empty())
+            .and_then(|binds| {
+                let binding_key: Vec<String> = binds.iter().cloned().collect();
+                by_binding_set.get(&binding_key)
+            })
+            .filter(|group| group.len() >= 2)
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(|h| h.as_str() != owner.canonical_hash.as_str())
+                    .map(String::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Never strip or lower hand-written `match_confidence` values: only relax a filter when
+        // its current value matches the exact auto-computed collision confidence AND a colliding
+        // peer is co-bound to the identical resource set in `ini`.
+        if excluded.is_empty() || unfiltered_bps != Some(current_bps) {
+            continue;
+        }
+
+        let needed_bps = index.effective_confidence_bps_for_spec(&fmt, &dh, &excluded);
+
+        match needed_bps {
+            None => {
+                if sec.remove_key("match_confidence") {
+                    modified = true;
+                }
+            }
+            Some(bps) if bps != current_bps => {
+                let conf_str = format!("{:.2}", bps as f64 / 10000.0);
+                let trimmed = conf_str.trim_end_matches('0').trim_end_matches('.');
+                sec.set_key_value("match_confidence", trimmed, "");
+                modified = true;
+            }
+            _ => {}
+        }
+    }
+
+    modified
+}
+
 fn apply_conversion_plan(
     ini: &mut IniCstDocument,
     config: &CharacterConfig,
@@ -950,6 +1110,10 @@ fn apply_conversion_plan(
         modified = true;
     }
 
+    if reconcile_co_bound_filter_confidences(ini, index) {
+        modified = true;
+    }
+
     let mut keep_slots = plan.keep_slots;
     let mut preserve_all_ps_t = plan.preserve_all_ps_t;
     if options.convert_pattern_b {
@@ -1024,5 +1188,66 @@ mod dedup_tests {
             "must preserve mutually exclusive branches"
         );
         assert!(!dedup_same_branch_filter_bindings(&mut lines));
+    }
+
+    #[test]
+    fn reconcile_drops_cobound_dist1_confidence_and_keeps_distinct_resource_confidence() {
+        use super::reconcile_co_bound_filter_confidences;
+        use crate::config::{CharacterConfig, CharacterDHashIndex, DHashEntry, TextureMeta, TextureNode};
+        use crate::domain::cst::IniCstDocument;
+        use std::collections::HashMap;
+
+        let mut cfg = CharacterConfig::default();
+        // Same-slot state variants with dist=5 (> 4-bit UHD drift budget) -> auto confidence 0.95.
+        cfg.textures.insert(
+            "22932116".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![3],
+                    type_: "D".to_string(),
+                    slot: Some(vec![3]),
+                    ..Default::default()
+                }),
+                derive: HashMap::from([("Charged".to_string(), vec!["86c4b5fd".to_string()])]),
+                dh: vec![DHashEntry::parse("75794dab59eca800:7s").unwrap()],
+                ..Default::default()
+            },
+        );
+        cfg.textures.insert(
+            "86c4b5fd".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![3],
+                    slot: Some(vec![3]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("75794dab59eca81f:7s").unwrap()],
+                ..Default::default()
+            },
+        );
+        let idx = CharacterDHashIndex::build(&cfg, &HashMap::new());
+
+        // Case 1: Co-bound to the same resource -> drop auto-inflated 0.95.
+        let mut cobound = IniCstDocument::parse(
+            "[TextureOverrideComponent3]\nhash = 8d8097bc\nps-t[FilterDiffuse] = ref ResourceDiffuse\nps-t[FilterDiffuse_2] = ref ResourceDiffuse\n\n[ResourceDiffuse]\nfilename = Textures/diffuse.dds\n\n[FilterDiffuse]\nmatch_format = BC7_UNORM_SRGB\nmatch_dhash = 75794dab59eca800\nmatch_confidence = 0.95\n\n[FilterDiffuse_2]\nmatch_format = BC7_UNORM_SRGB\nmatch_dhash = 75794dab59eca81f\nmatch_confidence = 0.95\n",
+        );
+        assert!(reconcile_co_bound_filter_confidences(&mut cobound, &idx));
+        let out_cobound = cobound.to_string();
+        assert!(!out_cobound.contains("match_confidence"), "{out_cobound}");
+        assert!(!reconcile_co_bound_filter_confidences(&mut cobound, &idx));
+
+        // Case 2: Bound to distinct resource files -> preserve 0.95.
+        let mut distinct = IniCstDocument::parse(
+            "[TextureOverrideComponent3]\nhash = 8d8097bc\nps-t[FilterDiffuse] = ref ResourceDiffuseA\nps-t[FilterDiffuse_2] = ref ResourceDiffuseB\n\n[ResourceDiffuseA]\nfilename = Textures/a.dds\n\n[ResourceDiffuseB]\nfilename = Textures/b.dds\n\n[FilterDiffuse]\nmatch_format = BC7_UNORM_SRGB\nmatch_dhash = 75794dab59eca800\nmatch_confidence = 0.95\n\n[FilterDiffuse_2]\nmatch_format = BC7_UNORM_SRGB\nmatch_dhash = 75794dab59eca81f\nmatch_confidence = 0.95\n",
+        );
+        assert!(!reconcile_co_bound_filter_confidences(&mut distinct, &idx));
+        assert_eq!(distinct.to_string().matches("match_confidence = 0.95").count(), 2);
+
+        // Case 3: Hand-written `match_confidence = 0.99` (does not match auto-computed 0.95) -> never touch.
+        let mut handwritten = IniCstDocument::parse(
+            "[TextureOverrideComponent3]\nhash = 8d8097bc\nps-t[FilterCustom] = ref ResourceDiffuse\n\n[ResourceDiffuse]\nfilename = Textures/diffuse.dds\n\n[FilterCustom]\nmatch_format = BC7_UNORM_SRGB\nmatch_dhash = 75794dab59eca800\nmatch_confidence = 0.99\n",
+        );
+        assert!(!reconcile_co_bound_filter_confidences(&mut handwritten, &idx));
+        assert!(handwritten.to_string().contains("match_confidence = 0.99"));
     }
 }

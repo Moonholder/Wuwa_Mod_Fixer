@@ -175,7 +175,34 @@ pub(crate) fn run_package_cross_file_dhash_passes(
     let propagated = propagate_host_filters_to_companion_components_in_package(workspace, doc_chars);
     let sibling_propagated =
         propagate_sibling_dhash_filters_to_textureless_components_in_package(workspace, configs, doc_chars);
-    hoisted || converted_cls || migrated_latches || propagated || sibling_propagated
+    // Sibling propagation may synthesize a deterministic `namespace = ...` on a previously
+    // un-namespaced INI, unlocking companion override hoisting/deduplication in the same pass
+    // so Pass 1 converges without requiring a second fixer run.
+    let rehoisted = if sibling_propagated {
+        hoist_companion_overrides_in_package(workspace, configs, doc_chars)
+    } else {
+        false
+    };
+    let mut reconciled = false;
+    for (doc_idx, chars) in doc_chars.iter().enumerate() {
+        if doc_idx >= workspace.docs.len() {
+            continue;
+        }
+        let mut doc_changed = false;
+        for char_name in chars {
+            let Some(dh_idx) = workspace.dhash_indices.get(char_name) else {
+                continue;
+            };
+            if super::reconcile_co_bound_filter_confidences(&mut workspace.docs[doc_idx].ini, dh_idx) {
+                doc_changed = true;
+            }
+        }
+        if doc_changed {
+            workspace.docs[doc_idx].mark_ini_modified();
+            reconciled = true;
+        }
+    }
+    hoisted || converted_cls || migrated_latches || propagated || sibling_propagated || rehoisted || reconciled
 }
 
 #[cfg(test)]
@@ -624,6 +651,382 @@ endif
         assert!(!hoist_companion_overrides_in_package(&mut ws, &configs, &doc_chars));
         assert_eq!(ws.docs[0].ini.to_string(), host_out);
         assert_eq!(ws.docs[1].ini.to_string(), comp_out);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn propagate_sibling_inherits_parent_for_missing_state_variant_and_relaxes_confidence() {
+        use crate::config::{Replacement, TextureMeta, TextureNode};
+        use crate::domain::options::FixerOptions;
+        use crate::domain::package::ModPackage;
+        use crate::domain::package_workspace::PackageWorkspace;
+        use crate::fixers::slot_fix::SlotFixSession;
+
+        let base = std::env::temp_dir().join(format!(
+            "wuwa_sibling_state_variant_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("Textures")).unwrap();
+        std::fs::write(base.join("Textures/lightmap.dds"), b"DDS ").unwrap();
+
+        // Simulate an already-converted host INI that previously only received Normal `bf997bb0`
+        // with auto-inflated `match_confidence = 0.95` and missed Charged `0c9de429`.
+        let host_ini = "\
+[CommandListTriggerResourceOverrides]
+run = SnapshotInitialTextures
+
+[CommandListCleanupSharedResources]
+run = RestoreInitialTextures
+
+[TextureOverrideComponent3]
+hash = 46159a16
+if $mod_enabled
+    handling = skip
+    run = CommandListTriggerResourceOverrides
+    ps-t[FilterSibling_2235378c] = ref ResourceSiblingTexture0
+    drawindexed = 100, 0, 0
+    run = CommandListCleanupSharedResources
+endif
+
+[ResourceSiblingTexture0]
+filename = Textures/lightmap.dds
+
+[FilterSibling_2235378c]
+match_format = BC3_UNORM
+match_dhash = 2235378c2bac7532
+match_confidence = 0.95
+";
+        let pin_ini = "\
+[TextureOverrideComponent0]
+hash = 6929dc64
+if $mod_enabled
+    handling = skip
+    ps-t[FilterP] = ref ResourceP
+    drawindexed = 50, 0, 0
+endif
+
+[ResourceP]
+filename = Textures/lightmap.dds
+
+[FilterP]
+match_format = BC3_UNORM
+match_dhash = 2235378c2bac7532
+";
+        let p_host = base.join("mod.ini");
+        let p_pin = base.join("modPin.ini");
+        std::fs::write(&p_host, host_ini).unwrap();
+        std::fs::write(&p_pin, pin_ini).unwrap();
+
+        let suisui_cfg = CharacterConfig {
+            main_hashes: vec![Replacement {
+                old: vec!["46159a16".to_string()],
+                new: "46159a16".to_string(),
+            }],
+            textures: HashMap::from([
+                (
+                    "bf997bb0".to_string(),
+                    TextureNode {
+                        meta: Some(TextureMeta {
+                            id: vec![3],
+                            type_: "L".to_string(),
+                            slot: Some(vec![1]),
+                            state: Some("normal".to_string()),
+                            ..Default::default()
+                        }),
+                        derive: HashMap::from([("Charged".to_string(), vec!["0c9de429".to_string()])]),
+                        dh: vec![DHashEntry::parse("2235378c2bac7532:3u").unwrap()],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "0c9de429".to_string(),
+                    TextureNode {
+                        meta: Some(TextureMeta {
+                            id: vec![3],
+                            type_: "L".to_string(),
+                            slot: Some(vec![2, 7]),
+                            state: Some("charged".to_string()),
+                            ..Default::default()
+                        }),
+                        dh: vec![DHashEntry::parse("2237378c2bbc7434:3u").unwrap()],
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let pin_cfg = CharacterConfig {
+            main_hashes: vec![Replacement {
+                old: vec!["6929dc64".to_string()],
+                new: "6929dc64".to_string(),
+            }],
+            textures: HashMap::from([(
+                "bf997bb0".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![0],
+                        type_: "L".to_string(),
+                        slot: Some(vec![1]),
+                        ..Default::default()
+                    }),
+                    dh: vec![DHashEntry::parse("2235378c2bac7532:3u").unwrap()],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let configs = HashMap::from([
+            ("Suisui".to_string(), suisui_cfg),
+            ("SuisuiHairpin".to_string(), pin_cfg),
+        ]);
+
+        let pkg = ModPackage {
+            root_dir: base.clone(),
+            ini_files: vec![p_host.clone(), p_pin.clone()],
+        };
+        let mut opts = FixerOptions::default();
+        opts.enable_dhash_convert = true;
+        let shared = Arc::new(HashMap::new());
+        let dhash_indices = Arc::new(HashMap::from([
+            (
+                "Suisui".to_string(),
+                Arc::new(CharacterDHashIndex::build(configs.get("Suisui").unwrap(), &shared)),
+            ),
+            (
+                "SuisuiHairpin".to_string(),
+                Arc::new(CharacterDHashIndex::build(
+                    configs.get("SuisuiHairpin").unwrap(),
+                    &shared,
+                )),
+            ),
+        ]));
+        let slot_session = SlotFixSession::default();
+        let mut ws = PackageWorkspace::load(&pkg, opts, None, &slot_session, shared, dhash_indices);
+        let doc_chars = vec![vec!["Suisui".to_string()], vec!["SuisuiHairpin".to_string()]];
+
+        assert!(run_package_cross_file_dhash_passes(&mut ws, &configs, &doc_chars));
+        let host_out = ws.docs[0].ini.to_string();
+        assert!(
+            host_out.contains("ps-t[FilterSibling_2237378c] = ref ResourceSiblingTexture0"),
+            "missing Charged state variant must inherit parent sibling resource: {host_out}"
+        );
+        assert!(
+            host_out.contains("[FilterSibling_2237378c]"),
+            "missing Charged state variant filter section: {host_out}"
+        );
+        assert!(
+            !host_out.contains("match_confidence"),
+            "co-bound Normal + Charged sibling filters must drop auto-inflated 0.95 confidence: {host_out}"
+        );
+
+        // Pass 2 must be strictly idempotent.
+        assert!(!run_package_cross_file_dhash_passes(&mut ws, &configs, &doc_chars));
+        assert_eq!(ws.docs[0].ini.to_string(), host_out);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sibling_namespace_injection_rehoists_duplicate_companion_overrides_in_single_pass() {
+        use crate::config::{CharacterConfig, Replacement, TextureMeta, TextureNode};
+        use crate::domain::options::FixerOptions;
+        use crate::domain::package::ModPackage;
+        use crate::domain::package_workspace::PackageWorkspace;
+        use crate::slot_fix::SlotFixSession;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("wuwa_rehoist_idempotent_{}_{}", std::process::id(), id));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let zani_ini = "\
+[Constants]
+global persist $t = 1
+
+[CommandListTriggerResourceOverrides]
+run = SnapshotInitialTextures
+
+[CommandListCleanupSharedResources]
+run = RestoreInitialTextures
+
+[TextureOverrideComponent2]
+hash = 11111111
+handling = skip
+run = CommandListTriggerResourceOverrides
+if $t == 0
+    ps-t[Filter_C2_D_aaaa1111] = ref ResourceBodyA
+else if $t == 1
+    ps-t[Filter_C2_D_aaaa1111] = ref ResourceBodyB
+endif
+drawindexed = 100, 0, 0
+run = CommandListCleanupSharedResources
+
+[TextureOverrideTextureBodyULTDiff]
+hash = 4b6a79a3
+if $t == 0
+    this = ResourceULTDiffA
+else if $t == 1
+    this = ResourceULTDiffB
+endif
+
+[ResourceBodyA]
+filename = BodyA.dds
+[ResourceBodyB]
+filename = BodyB.dds
+[ResourceULTDiffA]
+filename = ULTA.dds
+[ResourceULTDiffB]
+filename = ULTB.dds
+
+[Filter_C2_D_aaaa1111]
+match_format = BC7_UNORM_SRGB
+match_dhash = aaaa111122223333
+";
+        let pants_ini = "\
+[CommandListTriggerResourceOverrides]
+CheckTextureOverride = ps-t2
+
+[CommandListCleanupSharedResources]
+
+[TextureOverrideComponent2]
+hash = 33333333
+handling = skip
+run = CommandListTriggerResourceOverrides
+drawindexed = 50, 0, 0
+run = CommandListCleanupSharedResources
+";
+        let ult_ini = "\
+[Constants]
+global persist $t = 1
+
+[CommandListTriggerResourceOverrides]
+run = SnapshotInitialTextures
+
+[CommandListCleanupSharedResources]
+run = RestoreInitialTextures
+
+[TextureOverrideComponent2]
+hash = dbc0a3d1
+handling = skip
+run = CommandListTriggerResourceOverrides
+if $t == 0
+    ps-t[Filter_C2_D_8ce44a1a] = ref ResourceULTDiffA
+else if $t == 1
+    ps-t[Filter_C2_D_8ce44a1a] = ref ResourceULTDiffB
+endif
+drawindexed = 100, 0, 0
+run = CommandListCleanupSharedResources
+
+[ResourceULTDiffA]
+filename = ULTA.dds
+[ResourceULTDiffB]
+filename = ULTB.dds
+
+[Filter_C2_D_8ce44a1a]
+match_format = BC7_UNORM_SRGB
+match_dhash = 8ce44a1a9d8a9246
+";
+
+        let p_zani = base.join("Zani.ini");
+        let p_pants = base.join("ZaniPants.ini");
+        let p_ult = base.join("ZaniULT.ini");
+        std::fs::write(&p_zani, zani_ini).unwrap();
+        std::fs::write(&p_pants, pants_ini).unwrap();
+        std::fs::write(&p_ult, ult_ini).unwrap();
+        for f in ["BodyA.dds", "BodyB.dds", "ULTA.dds", "ULTB.dds"] {
+            std::fs::write(base.join(f), b"DDS ").unwrap();
+        }
+
+        let zani_cfg = CharacterConfig {
+            main_hashes: vec![
+                Replacement {
+                    old: vec!["11111111".to_string()],
+                    new: "11111111".to_string(),
+                },
+                Replacement {
+                    old: vec!["33333333".to_string()],
+                    new: "33333333".to_string(),
+                },
+            ],
+            textures: HashMap::from([(
+                "22222222".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![2],
+                        type_: "D".to_string(),
+                        slot: Some(vec![2]),
+                        ..Default::default()
+                    }),
+                    dh: vec![DHashEntry::parse("aaaa111122223333:7s").unwrap()],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let ult_cfg = CharacterConfig {
+            main_hashes: vec![Replacement {
+                old: vec!["dbc0a3d1".to_string()],
+                new: "dbc0a3d1".to_string(),
+            }],
+            textures: HashMap::from([(
+                "4b6a79a3".to_string(),
+                TextureNode {
+                    meta: Some(TextureMeta {
+                        id: vec![2],
+                        type_: "D".to_string(),
+                        slot: Some(vec![2]),
+                        ..Default::default()
+                    }),
+                    dh: vec![DHashEntry::parse("8ce44a1a9d8a9246:7s").unwrap()],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let configs = HashMap::from([("Zani".to_string(), zani_cfg), ("ZaniULT".to_string(), ult_cfg)]);
+        let pkg = ModPackage {
+            root_dir: base.clone(),
+            ini_files: vec![p_zani, p_pants, p_ult],
+        };
+        let mut opts = FixerOptions::default();
+        opts.enable_dhash_convert = true;
+        let shared = Arc::new(HashMap::new());
+        let dhash_indices = Arc::new(HashMap::from([
+            (
+                "Zani".to_string(),
+                Arc::new(CharacterDHashIndex::build(configs.get("Zani").unwrap(), &shared)),
+            ),
+            (
+                "ZaniULT".to_string(),
+                Arc::new(CharacterDHashIndex::build(configs.get("ZaniULT").unwrap(), &shared)),
+            ),
+        ]));
+        let slot_session = SlotFixSession::default();
+        let mut ws = PackageWorkspace::load(&pkg, opts, None, &slot_session, shared, dhash_indices);
+        let doc_chars = vec![
+            vec!["Zani".to_string(), "ZaniULT".to_string()],
+            vec!["Zani".to_string()],
+            vec!["ZaniULT".to_string()],
+        ];
+
+        assert!(run_package_cross_file_dhash_passes(&mut ws, &configs, &doc_chars));
+        let zani_after_p1 = ws.docs[0].ini.to_string();
+        assert!(
+            !zani_after_p1.contains("[TextureOverrideTextureBodyULTDiff]"),
+            "duplicate ZaniULT override must be pruned in Pass 1 once sibling namespace is injected: {zani_after_p1}"
+        );
+        // Pass 2 must be strictly idempotent.
+        assert!(!run_package_cross_file_dhash_passes(&mut ws, &configs, &doc_chars));
+        assert_eq!(ws.docs[0].ini.to_string(), zani_after_p1);
 
         let _ = std::fs::remove_dir_all(&base);
     }

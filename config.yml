@@ -2094,7 +2094,7 @@ characters:
       6833b08e: {meta: {id: 6, type: L, slot: [1, 7]}, replace: [6bbe6119], dh: cdfc0bc1749c0535:3u}
       dc43aacb: {meta: {id: 6, type: D, slot: [2, 8]}, replace: [7ba2b2a4], dh: 24835a6aaaea3a3a:7s}
       d606ece2: {meta: {id: 6, slot: 14}, dh: 4434020020800c16:1u}
-      80ee93bc: {meta: {id: 7, type: D, slot: 4, mc: 0.99}, replace: [ca37a23c], dh: 0c3249d4d4f42a00:7s}
+      80ee93bc: {meta: {id: 7, type: D, slot: 4}, replace: [ca37a23c], dh: 0c3249d4d4f42a00:7s}
   Mortefi:
     main_hashes:
       - {old: [7b29fedf], new: 7b29fedf}

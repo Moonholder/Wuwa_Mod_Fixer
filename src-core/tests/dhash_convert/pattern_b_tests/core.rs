@@ -321,7 +321,7 @@ fn test_dist2_confidence_and_missing_file_and_rabbitfx_order() {
             meta: Some(TextureMeta {
                 id: vec![2],
                 type_: "L".to_string(),
-                slot: Some(vec![1]),
+                slot: Some(vec![2]),
                 ..Default::default()
             }),
             dh: vec![DHashEntry::parse("338eaaf0e0b2f080:7s").unwrap()],
@@ -1034,8 +1034,9 @@ filename = Textures/L2.dds
         Some(&dir),
     ));
     let out_b = doc_b.to_string();
-    assert!(!out_b.contains("match_confidence = 0.98"));
-    assert!(out_b.contains("match_confidence = 0.85"));
+    // Co-bound sibling variants exclude each other, and `shared_textures` is a skip-list so
+    // `30bf03f4` must not inflate their confidence either.
+    assert!(!out_b.contains("match_confidence"), "{out_b}");
 
     let ini_a = "\
 [TextureOverrideComponent4]
@@ -1057,7 +1058,8 @@ filename = Textures/L2.dds
         &HashSet::new(),
         Some(&dir),
     ));
-    assert!(doc_a.to_string().contains("match_confidence = 0.98"));
+    // Same-slot sibling `d91e371b` is within the 4-bit UHD drift budget (dist=2), so it must not inflate confidence.
+    assert!(!doc_a.to_string().contains("match_confidence"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

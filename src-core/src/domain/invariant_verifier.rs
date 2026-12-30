@@ -335,6 +335,58 @@ impl InvariantVerifier {
         }
 
         // 5. Inspect component lifecycle pairing and snapshot guard ordering.
+        // Collect mesh hashes of components that actively participate in the 3A dHash lifecycle
+        // (direct `ps-t[Filter*]`, `SnapshotInitialTextures`, or `RestoreInitialTextures`).
+        // Unrelated mesh sections with a disjoint hash and no direct filter/lifecycle lines are
+        // not required to adopt 3A Snapshot/Restore merely for calling a shared CommandList.
+        let mut lifecycle_owner_hashes: HashSet<String> = HashSet::new();
+        for sec in &doc.sections {
+            let Some((comp_prefix, _)) = crate::domain::cst::IniCstSection::parse_component_header(&sec.name) else {
+                continue;
+            };
+            let Some(sec_hash) = sec
+                .get_value_ref("hash")
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+            else {
+                continue;
+            };
+            let trigger_name = crate::domain::cst::IniCstSection::trigger_commandlist_name(comp_prefix);
+            let cleanup_name = crate::domain::cst::IniCstSection::cleanup_commandlist_name(comp_prefix);
+            let trigger_has_snap = doc.get_section(&trigger_name).is_some_and(|s| {
+                s.lines.iter().any(|l| {
+                    let (k, v, _) = parse_line_ref(l);
+                    matches!((k, v), (Some(key), Some(val))
+                        if key.eq_ignore_ascii_case("run") && val.trim().eq_ignore_ascii_case("SnapshotInitialTextures"))
+                })
+            });
+            let cleanup_has_rest = doc.get_section(&cleanup_name).is_some_and(|s| {
+                s.lines.iter().any(|l| {
+                    let (k, v, _) = parse_line_ref(l);
+                    matches!((k, v), (Some(key), Some(val))
+                        if val.trim().eq_ignore_ascii_case("RestoreInitialTextures")
+                            && (key.eq_ignore_ascii_case("run") || is_post_run_key(key)))
+                })
+            });
+            let owns_lifecycle = sec.lines.iter().any(|line| {
+                let (Some(k), Some(v), _) = parse_line_ref(line) else {
+                    return false;
+                };
+                let key_low = k.trim().to_ascii_lowercase();
+                let val_trim = v.trim();
+                (key_low.starts_with("ps-t[") && key_low.ends_with(']'))
+                    || (key_low == "run"
+                        && (val_trim.eq_ignore_ascii_case("SnapshotInitialTextures")
+                            || val_trim.eq_ignore_ascii_case("RestoreInitialTextures")
+                            || (trigger_has_snap && val_trim.eq_ignore_ascii_case(&trigger_name))
+                            || (cleanup_has_rest && val_trim.eq_ignore_ascii_case(&cleanup_name))))
+                    || (is_post_run_key(k) && val_trim.eq_ignore_ascii_case("RestoreInitialTextures"))
+            });
+            if owns_lifecycle {
+                lifecycle_owner_hashes.insert(sec_hash);
+            }
+        }
+
         for sec in &doc.sections {
             let Some((comp_prefix, _)) = crate::domain::cst::IniCstSection::parse_component_header(&sec.name) else {
                 continue;
@@ -454,7 +506,15 @@ impl InvariantVerifier {
                 }
             }
 
-            if !has_filter_binding {
+            let sec_hash_low = sec
+                .get_value_ref("hash")
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty());
+            let belongs_to_lifecycle_mesh = lifecycle_owner_hashes.is_empty()
+                || sec_hash_low.as_ref().is_none_or(|h| lifecycle_owner_hashes.contains(h));
+            let has_manual_save_restore = section_has_manual_ps_t_save_restore(doc, sec);
+
+            if !has_filter_binding && belongs_to_lifecycle_mesh && !has_manual_save_restore {
                 if let (Some(g), Some(f_idx)) = (graph, file_idx) {
                     if let Some(&s_idx) = g
                         .files
@@ -474,10 +534,13 @@ impl InvariantVerifier {
                 || !direct_post_restores.is_empty()
                 || (cleanup_has_restore && calls_cleanup);
 
-            // Calling a shared `CommandListTriggerResourceOverrides` (e.g. from a LOD component that
-            // has no `ps-t[Filter*]` bindings and uses its own `CommandListCleanupSharedResourcesLOD`)
-            // only snapshots slots without mutating `ps-t*`, so it does not require `RestoreInitialTextures`.
-            let needs_lifecycle_pair = has_filter_binding || has_direct_snapshot || has_restore;
+            // Calling a shared `CommandListTriggerResourceOverrides` (e.g. from a secondary mesh component
+            // that has no `ps-t[Filter*]` bindings and uses its own cleanup list) only snapshots slots
+            // without mutating `ps-t*`, so it does not require `RestoreInitialTextures`.
+            // Likewise, a component that manually saves and restores `ps-t*` slots via `ref` resources
+            // (and has no half-paired WWMI Snapshot/Restore) already preserves texture state.
+            let needs_lifecycle_pair =
+                (has_filter_binding && !has_manual_save_restore) || has_direct_snapshot || has_restore;
             if needs_lifecycle_pair && !(has_snapshot && has_restore) {
                 violations.push(InvariantViolation {
                     severity: InvariantSeverity::Error,
@@ -496,6 +559,67 @@ impl InvariantVerifier {
 
         InvariantReport { violations }
     }
+}
+
+/// Returns true if `sec` (or local `CommandList`s it invokes) both saves at least one `ps-t<0..15>`
+/// slot into a resource (`ResourceX = ref ps-tN`) and restores that same resource back to `ps-tN`
+/// (`ps-tN = ref ResourceX`).
+fn section_has_manual_ps_t_save_restore(doc: &IniCstDocument, sec: &crate::domain::cst::IniCstSection) -> bool {
+    fn parse_ps_t_slot(token: &str) -> Option<u32> {
+        token
+            .trim()
+            .to_ascii_lowercase()
+            .strip_prefix("ps-t")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n <= 15)
+    }
+    fn strip_ref_prefix(val: &str) -> Option<&str> {
+        let trimmed = val.trim();
+        let rest = crate::infra::ini_syntax::strip_ascii_prefix_ignore_case(trimmed, "ref")?;
+        if rest.starts_with(char::is_whitespace) {
+            Some(rest.trim())
+        } else {
+            None
+        }
+    }
+    fn collect(
+        doc: &IniCstDocument,
+        cur: &crate::domain::cst::IniCstSection,
+        visited: &mut HashSet<String>,
+        saved: &mut HashSet<(String, u32)>,
+        restored: &mut HashSet<(String, u32)>,
+    ) {
+        for line in &cur.lines {
+            let (Some(k), Some(v), _) = parse_line_ref(line) else {
+                continue;
+            };
+            let key_trim = k.trim();
+            let val_trim = v.trim();
+            if key_trim.eq_ignore_ascii_case("run") || is_post_run_key(key_trim) {
+                let target_low = val_trim.to_ascii_lowercase();
+                if visited.insert(target_low) {
+                    if let Some(target_sec) = doc.get_section(val_trim) {
+                        collect(doc, target_sec, visited, saved, restored);
+                    }
+                }
+                continue;
+            }
+            let Some(ref_target) = strip_ref_prefix(val_trim) else {
+                continue;
+            };
+            if let Some(slot) = parse_ps_t_slot(key_trim) {
+                restored.insert((ref_target.to_ascii_lowercase(), slot));
+            } else if let Some(slot) = parse_ps_t_slot(ref_target) {
+                saved.insert((key_trim.to_ascii_lowercase(), slot));
+            }
+        }
+    }
+
+    let mut visited = HashSet::from([sec.name.to_ascii_lowercase()]);
+    let mut saved = HashSet::new();
+    let mut restored = HashSet::new();
+    collect(doc, sec, &mut visited, &mut saved, &mut restored);
+    !saved.is_disjoint(&restored)
 }
 
 #[cfg(test)]
@@ -710,6 +834,99 @@ match_dhash = aabbccdd11223344
         assert!(rep.violations.iter().any(|v| matches!(
             &v.kind,
             InvariantKind::SnapshotBeforeHeaderGuard { guard_key, .. } if guard_key == "handling = skip"
+        )));
+    }
+
+    #[test]
+    fn unrelated_hash_and_manual_save_restore_components_are_clean_regardless_of_name() {
+        // 1. Disjoint mesh hash (even without `_LOD` in the section name) calling a shared CommandList.
+        let disjoint_hash = IniCstDocument::parse(
+            "\
+[CommandListMaterial]
+ps-t[FilterBody] = ref ResourceBody
+
+[TextureOverrideComponent1]
+hash = 49ea4558
+run = SnapshotInitialTextures
+run = CommandListMaterial
+drawindexed = 100, 0, 0
+post run = RestoreInitialTextures
+
+[TextureOverrideComponent1_Far]
+hash = 6d2ab648
+run = CommandListMaterial
+drawindexed = 50, 0, 0
+
+[FilterBody]
+match_format = BC7_UNORM_SRGB
+match_dhash = aabbccdd11223344
+",
+        );
+        let report = InvariantVerifier::verify(&disjoint_hash);
+        assert!(report.is_clean(), "unexpected violations: {}", report.format_summary());
+
+        // 2. Same mesh hash with manual `ps-t*` save/restore CommandLists.
+        let manual_save_restore = IniCstDocument::parse(
+            "\
+[CommandListSaveBindings]
+ResourceSaved0 = ref ps-t0
+
+[CommandListRestoreBindings]
+ps-t0 = ref ResourceSaved0
+
+[CommandListMaterial]
+ps-t[FilterBody] = ref ResourceBody
+
+[TextureOverrideComponent1]
+hash = 49ea4558
+run = CommandListSaveBindings
+run = CommandListMaterial
+drawindexed = 100, 0, 0
+run = CommandListRestoreBindings
+
+[FilterBody]
+match_format = BC7_UNORM_SRGB
+match_dhash = aabbccdd11223344
+",
+        );
+        let report2 = InvariantVerifier::verify(&manual_save_restore);
+        assert!(
+            report2.is_clean(),
+            "unexpected violations: {}",
+            report2.format_summary()
+        );
+
+        // 3. Same mesh hash without Snapshot/Restore and without manual save/restore must be caught.
+        let missing_same_hash = IniCstDocument::parse(
+            "\
+[CommandListMaterial]
+ps-t[FilterBody] = ref ResourceBody
+
+[TextureOverrideComponent1]
+hash = 49ea4558
+run = SnapshotInitialTextures
+run = CommandListMaterial
+drawindexed = 100, 0, 0
+post run = RestoreInitialTextures
+
+[TextureOverrideComponent2]
+hash = 49ea4558
+run = CommandListMaterial
+drawindexed = 50, 0, 0
+
+[FilterBody]
+match_format = BC7_UNORM_SRGB
+match_dhash = aabbccdd11223344
+",
+        );
+        let rep3 = InvariantVerifier::verify(&missing_same_hash);
+        assert!(rep3.violations.iter().any(|v| matches!(
+            &v.kind,
+            InvariantKind::UnpairedSnapshotRestore {
+                section,
+                has_snapshot: false,
+                has_restore: false,
+            } if section == "TextureOverrideComponent2"
         )));
     }
 }

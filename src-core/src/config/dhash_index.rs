@@ -14,8 +14,12 @@ pub struct ResolvedDHashTarget {
     pub meta_type: String,
     pub state: Option<String>,
     pub component_ids: Vec<u32>,
+    /// `(component_id, ps-t slot)` bindings for same-slot vs cross-slot collision classification.
+    pub component_slots: Vec<(u32, u32)>,
     pub is_shared: bool,
     pub no_dhash: bool,
+    /// Canonical lowercase hashes of LOD-derived nodes (same visual texture at another resolution).
+    pub lod_derive_hashes: Vec<String>,
     /// Non-LOD derived states (e.g. `Charged`, `wet`, `injured`, `Gacha`) carrying distinct dHashes.
     pub state_variants: Vec<(String, Vec<DHashEntry>)>,
     /// Canonical lowercase hashes of non-LOD state variant nodes linked into `state_variants`.
@@ -116,6 +120,26 @@ impl CharacterDHashIndex {
                 }
             }
 
+            let lod_derive_hashes: Vec<String> = node
+                .derive
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("lod"))
+                .map(|(_, v)| v.iter().map(|h| h.trim().to_ascii_lowercase()).collect())
+                .unwrap_or_default();
+
+            let mut comp_slots: Vec<(u32, u32)> = Vec::new();
+            if let Some(meta) = &node.meta {
+                for cid in &comp_ids {
+                    if let Some(slots) = meta.slots_for_component(*cid) {
+                        for slot in slots {
+                            if !comp_slots.contains(&(*cid, slot)) {
+                                comp_slots.push((*cid, slot));
+                            }
+                        }
+                    }
+                }
+            }
+
             let target_idx = index.targets.len();
             let no_dhash = node.meta.as_ref().is_some_and(TextureMeta::is_dhash_disabled);
             let explicit_dh_bps = dh_list.iter().map(|e| e.confidence_bps).collect();
@@ -126,8 +150,10 @@ impl CharacterDHashIndex {
                 meta_type,
                 state,
                 component_ids: comp_ids.clone(),
+                component_slots: comp_slots,
                 is_shared: false,
                 no_dhash,
+                lod_derive_hashes,
                 state_variants,
                 state_variant_hashes,
             });
@@ -186,6 +212,10 @@ impl CharacterDHashIndex {
                 continue;
             };
             let sh_low = sh_key.trim().to_ascii_lowercase();
+            // Never push a duplicate shared target when the character already owns this canonical hash.
+            if index.by_hash.contains_key(&sh_low) {
+                continue;
+            }
             let target_idx = index.targets.len();
             let explicit_dh_bps = sh_node.dh.iter().map(|e| e.confidence_bps).collect();
             index.targets.push(ResolvedDHashTarget {
@@ -195,8 +225,10 @@ impl CharacterDHashIndex {
                 meta_type: String::new(),
                 state: None,
                 component_ids: Vec::new(),
+                component_slots: Vec::new(),
                 is_shared: true,
                 no_dhash: false,
+                lod_derive_hashes: Vec::new(),
                 state_variants: Vec::new(),
                 state_variant_hashes: Vec::new(),
             });
@@ -239,19 +271,35 @@ impl CharacterDHashIndex {
         let mut min_dist: Option<u32> = None;
 
         for peer in &self.targets {
-            if (!include_owner && peer.canonical_hash == owner.canonical_hash)
+            // `shared_textures` is a skip-list / un-scoped global pool (shared textures, LUTs, rarely modded)
+            // and must not inflate character-owned filter confidence.
+            if peer.is_shared
+                || (!include_owner && peer.canonical_hash == owner.canonical_hash)
                 || excluded_canonical_hashes.contains(peer.canonical_hash.as_str())
             {
                 continue;
             }
-            // Only peers coexisting on an overlapping component (or global shared pools) can collide at draw time.
-            let shares_component = peer.is_shared
-                || owner.component_ids.is_empty()
+            // Skip LOD-derived siblings (same visual texture at another resolution).
+            if owner.lod_derive_hashes.iter().any(|h| h == &peer.canonical_hash)
+                || peer.lod_derive_hashes.iter().any(|h| h == &owner.canonical_hash)
+            {
+                continue;
+            }
+            // Only peers coexisting on an overlapping component can collide at draw time.
+            let shares_component = owner.component_ids.is_empty()
                 || peer.component_ids.is_empty()
                 || owner.component_ids.iter().any(|c| peer.component_ids.contains(c));
             if !shares_component {
                 continue;
             }
+            // Same-(component, slot) peers are mutually exclusive state variants (e.g. Normal/Charged)
+            // and cannot cross-contaminate another slot in the same draw call. Because UHD vs HD
+            // quality tiers exhibit 1-4 bit natural dHash drift, raising match_confidence for
+            // same-slot peers within <= 4 bits breaks UHD matching without reliably separating states.
+            const SAME_SLOT_DRIFT_SAFE_DIST: u32 = 4;
+            let shares_slot = !owner.component_slots.is_empty()
+                && !peer.component_slots.is_empty()
+                && owner.component_slots.iter().any(|cs| peer.component_slots.contains(cs));
             for peer_entry in &peer.dh {
                 if !expand_dxgi_format_code(&peer_entry.format)
                     .to_ascii_uppercase()
@@ -264,7 +312,7 @@ impl CharacterDHashIndex {
                 };
                 let dist = (bits ^ peer_bits).count_ones();
                 // Identical 64-bit dhashes cannot be disambiguated by confidence; keep default/explicit threshold.
-                if dist == 0 {
+                if dist == 0 || (shares_slot && dist <= SAME_SLOT_DRIFT_SAFE_DIST) {
                     continue;
                 }
                 min_dist = Some(min_dist.map_or(dist, |m| m.min(dist)));
@@ -274,7 +322,8 @@ impl CharacterDHashIndex {
         let dist = min_dist?;
         let max_sim = 1.0 - (dist as f64 / 64.0);
         if max_sim >= 0.75 {
-            // Keep dist=2 at 0.98 instead of 0.99 so 1-bit runtime mip/LOD drift (63/64 = 0.9844) still matches.
+            // For distinct-slot peers on the same component, dist=1 must retain 0.99 to prevent
+            // cross-slot pollution (e.g. Aemeath C5 t4/t7 vs t9); dist>=2 stays <= 0.98.
             let bps = if dist == 1 {
                 9900
             } else {
@@ -301,6 +350,41 @@ impl CharacterDHashIndex {
             (None, Some(a)) => Some(a),
             (None, None) => None,
         }
+    }
+
+    /// Resolves effective confidence bps for a `(format, dhash)` pair while excluding
+    /// co-bound sibling canonical hashes (covering both base `dh` entries and `state_variants`).
+    pub fn effective_confidence_bps_for_spec(
+        &self,
+        fmt_upper: &str,
+        dh_low: &str,
+        excluded_canonical_hashes: &HashSet<&str>,
+    ) -> Option<u16> {
+        let target = self.resolve_by_dhash(dh_low)?;
+        if target.is_shared {
+            return None;
+        }
+        if let Some((entry_idx, entry)) = target.dh.iter().enumerate().find(|(_, e)| {
+            e.dhash.eq_ignore_ascii_case(dh_low) && expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(fmt_upper)
+        }) {
+            let auto = self.compute_peer_collision_bps(target, entry, excluded_canonical_hashes);
+            let explicit = target.explicit_dh_bps.get(entry_idx).copied().flatten();
+            return match (explicit, auto) {
+                (Some(e), Some(a)) => Some(e.max(a)),
+                (Some(e), None) => Some(e),
+                (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+        }
+        for (_, variants) in &target.state_variants {
+            if let Some(se) = variants.iter().find(|e| {
+                e.dhash.eq_ignore_ascii_case(dh_low)
+                    && expand_dxgi_format_code(&e.format).eq_ignore_ascii_case(fmt_upper)
+            }) {
+                return self.compute_peer_collision_bps_inner(target, se, excluded_canonical_hashes, true);
+            }
+        }
+        None
     }
 
     fn compute_collision_confidences(&mut self) {
@@ -532,7 +616,7 @@ mod tests {
             },
         );
         let mut shared = HashMap::new();
-        // Shared texture (`000000000000000f`, dist=4 from aaaa0000) MUST still collide with C0.
+        // `shared_textures` is a skip-list / un-scoped global pool and must NOT inflate character filter confidence.
         shared.insert(
             "dddd0000".to_string(),
             SharedTextureNode {
@@ -544,10 +628,10 @@ mod tests {
         let idx = CharacterDHashIndex::build(&cfg, &shared);
         let a = idx.resolve_by_hash("aaaa0000").unwrap();
         let b = idx.resolve_by_hash("bbbb0000").unwrap();
-        // `aaaa0000` only collides with shared `dddd0000` (dist=4, sim=0.9375 -> 0.96), NOT with C5 `bbbb0000` (dist=2 -> 0.98).
-        assert_eq!(a.dh[0].confidence_bps, Some(9600));
-        // `bbbb0000` only collides with C5 sibling `cccc0000` (dist=6 -> sim=0.90625 -> 0.93) and shared `dddd0000` (dist=2 -> 0.98), NOT C0.
-        assert_eq!(b.dh[0].confidence_bps, Some(9800));
+        // `aaaa0000` (C0) ignores both C5 `bbbb0000` and skip-list shared `dddd0000`.
+        assert_eq!(a.dh[0].confidence_bps, None);
+        // `bbbb0000` (C5) only collides with same-component C5 sibling `cccc0000` (dist=6 -> sim=0.90625 -> 0.93).
+        assert_eq!(b.dh[0].confidence_bps, Some(9300));
     }
 
     #[test]
@@ -593,5 +677,177 @@ mod tests {
             .map(|(_, list)| list)
             .unwrap();
         assert_eq!(charged_entries[0].confidence_bps, Some(9500));
+    }
+
+    #[test]
+    fn lod_derive_siblings_do_not_raise_confidence() {
+        let mut cfg = CharacterConfig::default();
+        cfg.textures.insert(
+            "80ee93bc".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![6],
+                    type_: "D".to_string(),
+                    slot: Some(vec![4]),
+                    ..Default::default()
+                }),
+                derive: HashMap::from([("LOD".to_string(), vec!["c3b2fd1a".to_string()])]),
+                dh: vec![DHashEntry::parse("0c3249d4d4f42a00:7s").unwrap()],
+                ..Default::default()
+            },
+        );
+        cfg.textures.insert(
+            "c3b2fd1a".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![6],
+                    slot: Some(vec![0, 1]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("043249d4d4f42a00:7s").unwrap()],
+                ..Default::default()
+            },
+        );
+
+        let idx = CharacterDHashIndex::build(&cfg, &HashMap::new());
+        let hi = idx.resolve_by_hash("80ee93bc").unwrap();
+        let lo = idx.resolve_by_hash("c3b2fd1a").unwrap();
+        assert_eq!(hi.dh[0].confidence_bps, None);
+        assert_eq!(lo.dh[0].confidence_bps, None);
+    }
+
+    #[test]
+    fn shared_texture_duplicate_is_skipped_when_character_owns_hash() {
+        let mut cfg = CharacterConfig::default();
+        cfg.textures.insert(
+            "8f4cd91d".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![6],
+                    slot: Some(vec![2]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("00102040c0808000:1u").unwrap()],
+                ..Default::default()
+            },
+        );
+        let mut shared = HashMap::new();
+        shared.insert(
+            "8f4cd91d".to_string(),
+            SharedTextureNode {
+                dh: vec![DHashEntry::parse("00102040c0808000:1u").unwrap()],
+                ..Default::default()
+            },
+        );
+        let idx = CharacterDHashIndex::build(&cfg, &shared);
+        assert_eq!(idx.targets.iter().filter(|t| t.canonical_hash == "8f4cd91d").count(), 1);
+    }
+
+    #[test]
+    fn same_slot_close_state_variants_do_not_raise_confidence() {
+        let mut cfg = CharacterConfig::default();
+        // Aemeath C4 Normal/Charged on same (C4, slot 3) with dist=1 must stay at default (None)
+        // so UHD 2-3 bit drift still matches instead of breaking both filters.
+        cfg.textures.insert(
+            "a576ce3e".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![4],
+                    type_: "D".to_string(),
+                    slot: Some(vec![3]),
+                    ..Default::default()
+                }),
+                derive: HashMap::from([("Charged".to_string(), vec!["a54870d2".to_string()])]),
+                dh: vec![DHashEntry::parse("fd5f57b9b5a9f13c:7s").unwrap()],
+                ..Default::default()
+            },
+        );
+        cfg.textures.insert(
+            "a54870d2".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![4],
+                    slot: Some(vec![3]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("fd5f53b9b5a9f13c:7s").unwrap()],
+                ..Default::default()
+            },
+        );
+        // Same-slot pair with dist=5 (> 4-bit UHD drift budget) still computes confidence.
+        cfg.textures.insert(
+            "11110000".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![2],
+                    slot: Some(vec![1]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("0000000000000000:7s").unwrap()],
+                ..Default::default()
+            },
+        );
+        cfg.textures.insert(
+            "22220000".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![2],
+                    slot: Some(vec![1]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("000000000000001f:7s").unwrap()],
+                ..Default::default()
+            },
+        );
+
+        let idx = CharacterDHashIndex::build(&cfg, &HashMap::new());
+        let c4_norm = idx.resolve_by_hash("a576ce3e").unwrap();
+        let c4_chg = idx.resolve_by_hash("a54870d2").unwrap();
+        assert_eq!(c4_norm.dh[0].confidence_bps, None);
+        assert_eq!(c4_chg.dh[0].confidence_bps, None);
+        assert_eq!(c4_norm.state_variants[0].1[0].confidence_bps, None);
+        assert_eq!(
+            idx.resolve_by_hash("11110000").unwrap().dh[0].confidence_bps,
+            Some(9500)
+        );
+    }
+
+    #[test]
+    fn diff_slot_dist1_retains_099_to_prevent_cross_slot_pollution() {
+        let mut cfg = CharacterConfig::default();
+        // Aemeath C5 t4/t7 vs t9: distinct slots on the same component with dist=1 must keep 0.99.
+        cfg.textures.insert(
+            "69eee297".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![5],
+                    slot: Some(vec![4, 7]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("0000000020605000:3u").unwrap()],
+                ..Default::default()
+            },
+        );
+        cfg.textures.insert(
+            "01ab5803".to_string(),
+            TextureNode {
+                meta: Some(TextureMeta {
+                    id: vec![5],
+                    slot: Some(vec![9]),
+                    ..Default::default()
+                }),
+                dh: vec![DHashEntry::parse("0000000020604000:3u").unwrap()],
+                ..Default::default()
+            },
+        );
+        let idx = CharacterDHashIndex::build(&cfg, &HashMap::new());
+        assert_eq!(
+            idx.resolve_by_hash("69eee297").unwrap().dh[0].confidence_bps,
+            Some(9900)
+        );
+        assert_eq!(
+            idx.resolve_by_hash("01ab5803").unwrap().dh[0].confidence_bps,
+            Some(9900)
+        );
     }
 }

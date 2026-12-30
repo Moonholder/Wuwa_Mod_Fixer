@@ -356,10 +356,15 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
 
             // Track already-bound (FORMAT_UPPER, dhash_lower) in this component for strict idempotency,
             // covering both local `ps-t[Filter*]` and cross-namespace `run = CommandList\...\CommandListSiblingDHash_*`.
+            // Also track sibling-propagated `(fmt, dh)` pairs separately so missing `state_variants`
+            // (e.g. `Charged` variants absent from a sibling INI) can safely inherit the parent sibling
+            // texture without hijacking local non-sibling bindings.
             let mut already_bound: HashSet<(String, String)> = HashSet::new();
+            let mut already_bound_sibling: HashSet<(String, String)> = HashSet::new();
             for (line_idx, line) in comp_sec.lines.iter().enumerate() {
                 if let Some((f_raw, f_low, _)) = parse_filter_ref_line(line) {
-                    if f_low.starts_with("filtersibling_") {
+                    let is_sibling = f_low.starts_with("filtersibling_");
+                    if is_sibling {
                         insert_idx = line_idx + 1;
                         indent = leading_whitespace(line).to_string();
                     }
@@ -367,7 +372,11 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                         if let (Some(fmt), Some(dh)) =
                             (f_sec.get_value_ref("match_format"), f_sec.get_value_ref("match_dhash"))
                         {
-                            already_bound.insert((fmt.trim().to_ascii_uppercase(), dh.trim().to_ascii_lowercase()));
+                            let key = (fmt.trim().to_ascii_uppercase(), dh.trim().to_ascii_lowercase());
+                            if is_sibling {
+                                already_bound_sibling.insert(key.clone());
+                            }
+                            already_bound.insert(key);
                         }
                     }
                 } else if let Some(run_target) = parse_sibling_dhash_run_target(line) {
@@ -427,14 +436,17 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
             };
             let mut expected: Vec<(String, String, Option<u16>)> = Vec::new();
             let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+            let mut parent_keys_by_variant: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
             for char_name in component_owners {
                 let Some(dh_idx) = workspace.dhash_indices.get(char_name) else {
                     continue;
                 };
                 for target in dh_idx.targets_for_component(cid) {
+                    let mut base_keys: Vec<(String, String)> = Vec::new();
                     for e in &target.dh {
                         let fmt_u = expand_dxgi_format_code(&e.format).to_ascii_uppercase();
                         let dh_l = e.dhash.to_ascii_lowercase();
+                        base_keys.push((fmt_u.clone(), dh_l.clone()));
                         if seen_keys.insert((fmt_u.clone(), dh_l.clone())) {
                             expected.push((fmt_u, dh_l, e.confidence_bps));
                         }
@@ -443,7 +455,14 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                         for e in variants {
                             let fmt_u = expand_dxgi_format_code(&e.format).to_ascii_uppercase();
                             let dh_l = e.dhash.to_ascii_lowercase();
-                            if seen_keys.insert((fmt_u.clone(), dh_l.clone())) {
+                            let var_key = (fmt_u.clone(), dh_l.clone());
+                            let parents = parent_keys_by_variant.entry(var_key.clone()).or_default();
+                            for bk in &base_keys {
+                                if bk != &var_key && !parents.contains(bk) {
+                                    parents.push(bk.clone());
+                                }
+                            }
+                            if seen_keys.insert(var_key) {
                                 expected.push((fmt_u, dh_l, e.confidence_bps));
                             }
                         }
@@ -453,27 +472,60 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
             if expected.is_empty() {
                 continue;
             }
+            // Process base entries before derived state-variant entries so Mode A fallback can
+            // inherit a parent propagated in the same pass regardless of alphabetical hash order.
+            expected
+                .sort_by_key(|(fmt_u, dh_l, _)| parent_keys_by_variant.contains_key(&(fmt_u.clone(), dh_l.clone())));
+
+            let lookup_external = |key: &(String, String)| -> Vec<&SiblingDHashSource> {
+                catalog
+                    .get(key)
+                    .map(|sources| {
+                        sources
+                            .iter()
+                            .filter(|s| {
+                                s.src_doc_idx != target_idx
+                                    && comp_hash_low
+                                        .as_ref()
+                                        .is_none_or(|h| !doc_comp_hashes[s.src_doc_idx].contains(h))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
 
             let mut bind_lines = Vec::new();
+            let mut propagated_mode_a: HashSet<(String, String)> = HashSet::new();
             for (fmt_u, dh_l, target_conf_bps) in expected {
-                if already_bound.contains(&(fmt_u.clone(), dh_l.clone())) {
+                let key = (fmt_u.clone(), dh_l.clone());
+                if already_bound.contains(&key) {
                     continue;
                 }
-                let Some(sources) = catalog.get(&(fmt_u.clone(), dh_l.clone())) else {
+                let direct_external = lookup_external(&key);
+                let (external, is_variant_fallback) = if !direct_external.is_empty() {
+                    (direct_external, false)
+                } else if let Some(parent_keys) = parent_keys_by_variant.get(&key) {
+                    // When a sibling INI only carries the base state (e.g. `SuisuiHairpin` carrying
+                    // Normal `bf997bb0` without Charged `0c9de429`), inherit the parent's Mode A
+                    // sibling texture if the parent itself was propagated via `FilterSibling_*`.
+                    let mut fallback = Vec::new();
+                    for pk in parent_keys {
+                        if !propagated_mode_a.contains(pk) && !already_bound_sibling.contains(pk) {
+                            continue;
+                        }
+                        let parent_ext = lookup_external(pk);
+                        if !parent_ext.is_empty() && !parent_ext.iter().any(|s| s.is_conditional) {
+                            fallback = parent_ext;
+                            break;
+                        }
+                    }
+                    if fallback.is_empty() {
+                        continue;
+                    }
+                    (fallback, true)
+                } else {
                     continue;
                 };
-                let external: Vec<&SiblingDHashSource> = sources
-                    .iter()
-                    .filter(|s| {
-                        s.src_doc_idx != target_idx
-                            && comp_hash_low
-                                .as_ref()
-                                .is_none_or(|h| !doc_comp_hashes[s.src_doc_idx].contains(h))
-                    })
-                    .collect();
-                if external.is_empty() {
-                    continue;
-                }
 
                 let unique_files: HashSet<&std::path::PathBuf> = external.iter().map(|s| &s.canonical_file).collect();
                 let unique_docs: HashSet<usize> = external.iter().map(|s| s.src_doc_idx).collect();
@@ -523,11 +575,14 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                     }
 
                     let mut filter_lines = vec![format!("match_format = {fmt_u}"), format!("match_dhash = {dh_l}")];
-                    let src_bps = src
-                        .match_confidence
-                        .as_deref()
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .map(|v| (v * 10000.0).round() as u16);
+                    let src_bps = if is_variant_fallback {
+                        None
+                    } else {
+                        src.match_confidence
+                            .as_deref()
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .map(|v| (v * 10000.0).round() as u16)
+                    };
                     let final_bps = match (target_conf_bps, src_bps) {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (Some(a), None) => Some(a),
@@ -541,7 +596,9 @@ pub(crate) fn propagate_sibling_dhash_filters_to_textureless_components_in_packa
                     filter_sec.lines = filter_lines;
                     pending_sections.push(filter_sec);
                     bind_lines.push(format!("{indent}ps-t[{filter_name}] = ref {res_name}"));
-                    already_bound.insert((fmt_u, dh_l));
+                    already_bound.insert((fmt_u.clone(), dh_l.clone()));
+                    already_bound_sibling.insert((fmt_u.clone(), dh_l.clone()));
+                    propagated_mode_a.insert((fmt_u, dh_l));
                 } else {
                     // Mode B: dynamic/conditional toggle binding 閳?delegate via source-side CommandList.
                     if unique_docs.len() != 1 {

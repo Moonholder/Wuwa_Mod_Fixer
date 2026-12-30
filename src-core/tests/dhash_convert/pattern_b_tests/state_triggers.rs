@@ -775,8 +775,9 @@ filename = Textures/EF.dds
     assert_eq!(out.matches("= ref ResourceB").count(), 1, "{out}");
     assert_eq!(out.matches("= ref ResourceN").count(), 1, "{out}");
 
-    // Both colliding lightmap filters carry symmetric 0.95 confidence.
-    assert_eq!(out.matches("match_confidence = 0.95").count(), 2, "{out}");
+    // Both lightmap filters are co-bound to the exact same resource set ({ResourceP, ResourceP_A}),
+    // so they must not inflate each other's match_confidence.
+    assert!(!out.contains("match_confidence = 0.95"), "{out}");
 
     let report = InvariantVerifier::verify(&doc);
     assert!(report.is_clean(), "{}", report.format_summary());
