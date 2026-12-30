@@ -285,8 +285,7 @@ impl ScopeTree {
         if self.lines[child_idx].depth <= parent_depth {
             return None;
         }
-        for idx in (child_idx + 1)..self.lines.len() {
-            let info = &self.lines[idx];
+        for (idx, info) in self.lines.iter().enumerate().skip(child_idx + 1) {
             if info.kind == LineCfKind::Endif && info.depth == parent_depth {
                 return Some(idx);
             }
